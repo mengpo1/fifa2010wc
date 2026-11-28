@@ -665,6 +665,11 @@ class Profile:
         """What the controls after the step give to the summary: the PB-1 figures."""
         return results.get("figures")
 
+    def diagnose_lines(self, ctx, run_dir, state, steps):
+        """Lines that `diagnose` adds for the step of this profile: fixed categories and
+        counts only. B1 adds none."""
+        return []
+
     def summary_lines(self, ctx, figures):
         """The figures of the step in the summary: the PB-1 rows."""
         if figures is None:
@@ -2854,9 +2859,10 @@ def cmd_diagnose(ctx):
     the sandbox and core-probe steps of its report, through the summary validators. It
     writes nothing and starts nothing."""
     name = ctx.args.run_folder or ""
-    if not RUN_DIR_RE.fullmatch(name):
-        raise UsageError("--run-folder takes the name of a run folder, b1-rehearse-<UTC "
-                         "time> or b1-run-<UTC time>")
+    prefix = ctx.profile.name
+    if not RUN_DIR_RE.fullmatch(name) or not name.startswith(prefix + "-"):
+        raise UsageError(f"--run-folder takes the name of a run folder, {prefix}-rehearse-<UTC "
+                         f"time> or {prefix}-run-<UTC time>")
     run_dir = os.path.join(ctx.logs, name)
     if os.path.islink(run_dir) or not os.path.isdir(run_dir):
         raise UsageError("no such run folder")
@@ -2865,8 +2871,8 @@ def cmd_diagnose(ctx):
     pids = state.get("core_probe_pids")
     pids = len(pids) if isinstance(pids, list) else None
     kinds = {n: output_kind(os.path.join(run_dir, n)) for n in DIAGNOSED_OUTPUTS}
-    lines = ["fifa2010wc B1 diagnosis: fixed categories only, no path and no output text. "
-             "Review it before sharing it (CP-5).",
+    lines = [f"fifa2010wc {ctx.profile.title} diagnosis: fixed categories only, no path and no "
+             "output text. Review it before sharing it (CP-5).",
              f"run folder: {name.split('-')[1]}, tool version "
              f"{version if _int(version) else 'invalid'}"]
     lines += [f"  {n:<24} {kinds[n]}" for n in DIAGNOSED_OUTPUTS]
@@ -2892,6 +2898,8 @@ def cmd_diagnose(ctx):
                     shown.append(f"{key} {value}")
         lines.append(f"  {step:<24} {', '.join(shown) or 'absent'}")
     lines.append(f"diagnosis: {diagnosis_of(kinds, pids)}")
+    # The profile's own diagnosis of its step (B2: the codegen outputs), read only.
+    lines += ctx.profile.diagnose_lines(ctx, run_dir, state, steps)
     print("\n".join(lines))
     return 0
 

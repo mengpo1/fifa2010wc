@@ -18,6 +18,7 @@ Run: python3 -I tools/test_b2_codegen.py, as an unprivileged user, with TMPDIR o
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -44,7 +45,8 @@ def load(path, name):
 t1 = load(os.path.join(HERE, "test_b1_extract.py"), "test_b1_extract")
 b1 = t1.b1
 b2 = load(B2_TOOL, "b2_codegen")
-B2 = b2.make_profile(b1, load(os.path.join(HERE, "address_compare.py"), "address_compare"),
+b2_compare = load(os.path.join(HERE, "address_compare.py"), "address_compare")
+B2 = b2.make_profile(b1, b2_compare,
                      load(os.path.join(HERE, "private_project.py"), "private_project"))
 SENTINEL = t1.SENTINEL
 
@@ -971,6 +973,243 @@ class RunTest(B2Fixture):
         self.assertEqual(self.tool("resume", "--run-folder", name), 1, self.output)
         self.assertIn("interrupted", self.codes(self.report("report-resume.json")))
         self.assertEqual(b1.read_state(self.run_dir)["phase"], "complete")
+
+
+# Outputs of `rexglue codegen` in the formats of ReXGlue v0.11.0, as the real tool wrote them
+# on synthetic projects (docs/J2_B2_DIAGNOSIS.md §3), with sentinel paths, made-up
+# addresses and values: none of them may reach a diagnosis.
+def log_line(level, category, message):
+    return f"2026-11-28 19:42:08.123 {level} {category:<10} t00315 {message}\n"
+
+
+SECRET_PATH = f"/{SENTINEL}/private/project"
+RUNTIME_LINES = ["module 'rexkernel' loaded from '/nix/store/x-rexglue-sdk/lib/librexkernel.so'"
+                 ", SDK build 0.11.0", "open file limit is 20000, hard limit 20000",
+                 "Guest memory mapped at virtual base 0x0000000100000000, physical base "
+                 "0x0000000200000000"]
+HEADER = ["ReXGlue v0.11.0.0-dev.unknown Recompilation Toolkit", "",
+          f"  Manifest: {SECRET_PATH}/wc2010_manifest.toml", "  Project:  wc2010",
+          "  Modules:  1 DLL", "  SDK:      0.11.0.0-dev.unknown", "", "Recompiling wc2010"]
+BINARY = ["  default.xex", "    Title ID  4D5308D2", "    Media ID  1A2B3C4D",
+          "    Version   1.0.0.0", "    Filetime  2010-03-01 12:00:00 UTC"]
+
+
+def codegen_case(stage):
+    """(stderr lines, log lines) of a run that stops at `stage`, reason included."""
+    if stage == "not-a-manifest":
+        return (["ReXGlue v0.11.0.0-dev.unknown Recompilation Toolkit", "",
+                 f"Failed: {SECRET_PATH}/wc2010_manifest.toml has no [project] section and is "
+                 "not a manifest. Pre-manifest single-file configs are no longer converted "
+                 "automatically. See docs for the layout. (after 0.0s)"], [])
+    if stage == "manifest":
+        error = f"config included file not found: config/x.toml (resolved from {SECRET_PATH})"
+        return (["ReXGlue v0.11.0.0-dev.unknown Recompilation Toolkit", "", error,
+                 "Failed: Failed to load manifest (after 0.0s)"],
+                [log_line("E", "codegen", error)])
+    if stage == "inputs":
+        return (HEADER + [f"Failed: Entrypoint XEX not found: {SECRET_PATH}/../game/default.xex"
+                          " (after 0.0s)"], [])
+    if stage == "runtime":
+        error = "Unable to reserve the 4gb guest address space."
+        return (HEADER + RUNTIME_LINES[:2] + [error, "Failed: Failed to load entrypoint XEX: "
+                                              "runtime load failed, no memory (after 0.1s)"],
+                [log_line("I", "core", RUNTIME_LINES[1]), log_line("E", "system", error)])
+    if stage == "modules":
+        error = "Unknown module magic 73796E74"
+        return (HEADER + RUNTIME_LINES + [error, "Failed: Failed to load entrypoint XEX: Failed "
+                                          "to load XEX (game:\\default.xex), cannot load "
+                                          "game:\\default.xex, status C0000002 (after 1.2s)"],
+                [log_line("I", "core", line) for line in RUNTIME_LINES[:2]]
+                + [log_line("I", "system", RUNTIME_LINES[2]), log_line("E", "system", error)])
+    if stage == "dll":
+        return (HEADER + RUNTIME_LINES + BINARY + ["Failed: Failed to load DLL module: "
+                                                   "fifadllzf (after 1.5s)"],
+                [log_line("I", "system", RUNTIME_LINES[2])])
+    if stage == "config-image":
+        return (HEADER + RUNTIME_LINES + BINARY + BINARY
+                + ["Failed: Manifest entries are in no binary image: functions 0x8C010000 "
+                   "(after 2.0s)"], [log_line("I", "system", RUNTIME_LINES[2])])
+    if stage == "analysis":
+        errors = ["Analyze: found 2 errors", "=== ANALYSIS ERRORS ===", "UnresolvedCall (2):",
+                  "  0x8C010040 from 0x8C010000: bl 0x8C010040 from 0x8C010000 has a target "
+                  "in no function", "Total: 2 errors", "Analysis failed for 'default'"]
+        return (HEADER + RUNTIME_LINES + BINARY + BINARY
+                + ["  start  default.xex", "  phase  default.xex: Register",
+                   "  phase  default.xex: Scan", "  phase  default.xex: Validate"] + errors
+                + ["Failed: Validation failed: 2 unresolved calls, 0 millicode errors "
+                   "(after 30.0s)"],
+                [log_line("E", "codegen", line) for line in errors])
+    if stage == "write":
+        error = f"Failed to write {SECRET_PATH}/../generated/default/wc2010_init.cpp"
+        return (HEADER + RUNTIME_LINES + BINARY + BINARY
+                + ["  start  default.xex", "  phase  default.xex: Validate",
+                   "  start  default.xex", "  phase  default.xex: Write", error,
+                   "Failed: Write failed for 'default' (after 60.0s)"],
+                [log_line("E", "codegen", error)])
+    if stage == "finish":
+        summary = "Codegen summary: 22 written, 0 unchanged, 0 deleted, 0 module(s) up to date"
+        return (HEADER + RUNTIME_LINES + BINARY + BINARY
+                + ["  start  default.xex", "  phase  default.xex: Write",
+                   "  done   default.xex (5.0s)", "  start  project::module_registry",
+                   "  done   project phase", summary, "Done in 90.0s."],
+                [log_line("I", "rexglue", summary)])
+    raise ValueError(stage)
+
+
+class DiagnoseTest(B2Fixture):
+    """Issue #32, comment 7244754494: a read-only diagnosis of a B2 run folder, in fixed
+    categories and counts; never a line, a path, an address, a value or a hash."""
+
+    def run_folder(self, stderr=None, log=None, stdout="", exit_code=1, extra=None,
+                   name="b2-run-20261128T194208Z"):
+        run_dir = os.path.join(self.logs, name)
+        os.mkdir(run_dir, 0o700)
+        for file, content in (("codegen.stderr", stderr), ("codegen.log", log),
+                              ("codegen.stdout", stdout)):
+            if content is None:
+                continue
+            mode = "wb" if isinstance(content, bytes) else "w"
+            with open(os.path.join(run_dir, file), mode) as f:
+                f.write(content)
+        for file, content in (extra or {}).items():
+            with open(os.path.join(run_dir, file), "w") as f:
+                f.write(content)
+        b1.write_state(run_dir, {"tool_version": b2.VERSION, "command": "run",
+                                 "phase": "complete", "binaries": [{}, {}]})
+        with open(os.path.join(run_dir, "report.json"), "w") as f:
+            json.dump({"steps": [{"step": "codegen", "exit_code": exit_code}]}, f)
+        return name
+
+    def diagnose(self, name):
+        before = t1.snapshot(self.w, skip=(self.records,))
+        self.assertEqual(self.tool("diagnose", "--run-folder", name), 0, self.output)
+        self.assertEqual(t1.snapshot(self.w, skip=(self.records,)), before, "diagnose wrote")
+        self.assertIsNone(self.recorded())
+        self.assert_undisclosed(self.output)
+        return self.output
+
+    def assert_undisclosed(self, text):
+        self.assert_shareable(text)
+        for forbidden in (SENTINEL, "/", "0x", "73796E74", "4D5308D2", "C0000002", "wc2010",
+                          "default.xex", "fifadllzf", "game:", "Title ID"):
+            self.assertNotIn(forbidden, text)
+        self.assertIsNone(re.search(r"\b[0-9A-Fa-f]{8}\b", text), text)
+
+    def test_each_stage_of_a_failure_is_named(self):
+        cases = (("not-a-manifest", "start", "manifest", "not-a-manifest", None),
+                 ("manifest", "start", "manifest", "manifest-load", None),
+                 ("inputs", "inputs", "inputs", "entry-not-found", None),
+                 ("runtime", "runtime", "runtime", "runtime-load", None),
+                 ("modules", "runtime", "modules", "entry-load", "NOT_IMPLEMENTED"),
+                 ("dll", "modules", "modules", "dll-load", None),
+                 ("config-image", "modules", "config-image", "entries-outside-image", None),
+                 ("analysis", "analysis", "analysis", "validation", None),
+                 ("write", "write", "write", "write", None))
+        for index, (stage, reached, failure, reason, status) in enumerate(cases):
+            with self.subTest(stage=stage):
+                stderr, log = codegen_case(stage)
+                name = self.run_folder("\n".join(stderr) + "\n", "".join(log),
+                                       name=f"b2-run-20261128T19410{index}Z")
+                out = self.diagnose(name)
+                self.assertIn(f"  stage reached            {reached}\n", out)
+                self.assertIn(f"  stage of the failure     {failure}\n", out)
+                self.assertIn(f"  failure reason           {reason} (stage {failure})"
+                              + (f", status {status}" if status else "") + "\n", out)
+                self.assertIn(f"codegen diagnosis: stage {failure}, reason {reason}; the cause "
+                              "is not known from these outputs", out)
+
+    def test_markers_phases_and_families_are_counted(self):
+        stderr, log = codegen_case("analysis")
+        out = self.diagnose(self.run_folder("\n".join(stderr) + "\n", "".join(log)))
+        for line in ("  codegen exit status      1",
+                     "  stderr markers           banner 1, project-header 1, recompiling 1, "
+                     "runtime-modules 1, memory-mapped 1, binary-info 2, module-start 1, "
+                     "module-done 0, project-phase 0, done 0",
+                     "  analysis phases          Register 1, Scan 1, Discover 0, GapFill 0, "
+                     "Merge 0, Validate 1, Write 0, other 0",
+                     "  log errors by family     manifest 0, runtime 0, modules 0, analysis 6, "
+                     "write 0, unclassified 0",
+                     "  log levels               E 6, other format 0",
+                     "  binaries loaded          2 of 2",
+                     "  failure lines            1"):
+            self.assertIn(line, out)
+
+    def test_a_success_reads_as_finished(self):
+        stderr, log = codegen_case("finish")
+        out = self.diagnose(self.run_folder("\n".join(stderr) + "\n", "".join(log),
+                                            exit_code=0))
+        for line in ("  stage reached            finish", "  failure reason           none",
+                     "  codegen summary lines    1", "  stage of the failure     unknown"):
+            self.assertIn(line, out)
+
+    def test_missing_partial_and_unknown_outputs(self):
+        stderr, log = codegen_case("modules")
+        cases = (
+            ("no log", "\n".join(stderr) + "\n", None,
+             ["  codegen.log              absent, lines 0",
+              "  stderr lines by family   manifest 0, runtime 0, modules 1",
+              "  stage of the failure     modules"]),
+            ("no stderr", None, "".join(log),
+             ["  codegen.stderr           absent, lines 0", "  failure reason           none",
+              "  stage of the failure     modules", "  stage reached            none"]),
+            # A cut reason keeps its stage; the status it lost is not guessed.
+            ("cut stderr", "\n".join(stderr)[:-40], "".join(log),
+             ["  codegen.stderr           partial",
+              "  failure reason           entry-load (stage modules)\n",
+              "  stage of the failure     modules"]),
+            ("not UTF-8, other format", "\n".join(stderr) + "\n",
+             "".join(log).encode() + b"\xff\xfe garbage\nfree text\n",
+             ["not UTF-8 1", "other format 2"]),
+            ("unknown reason", "\n".join(HEADER + [f"Failed: {SENTINEL} unheard of (after "
+                                                   "1.0s)"]) + "\n", "",
+             ["  failure reason           unknown", "  stage of the failure     unknown",
+              "  codegen.log              empty"]),
+            ("several failures", "Failed: Failed to load manifest (after 0.0s)\n" * 2, "",
+             ["  failure reason           several", "  failure lines            2"]),
+            ("nothing at all", None, None,
+             ["  codegen.stdout           empty", "  codegen.stderr           absent",
+              "  stage reached            none", "  stage of the failure     unknown"]))
+        for index, (label, err, log_text, expected) in enumerate(cases):
+            with self.subTest(label=label):
+                name = self.run_folder(err, log_text, name=f"b2-run-20261128T19420{index}Z")
+                out = self.diagnose(name)
+                for line in expected:
+                    self.assertIn(line, out)
+
+    def test_a_link_or_a_folder_is_not_read(self):
+        stderr, _ = codegen_case("modules")
+        name = self.run_folder(None, None)
+        run_dir = os.path.join(self.logs, name)
+        secret = os.path.join(self.w, "elsewhere.txt")
+        self.write_text(secret, "\n".join(stderr) + "\n")
+        os.symlink(secret, os.path.join(run_dir, "codegen.stderr"))
+        os.mkdir(os.path.join(run_dir, "codegen.log"))
+        out = self.diagnose(name)
+        self.assertIn("  codegen.stderr           unreadable", out)
+        self.assertIn("  codegen.log              unreadable", out)
+        self.assertIn("  failure reason           none", out)
+
+    def test_a_rehearsal_folder_and_other_steps(self):
+        name = self.run_folder(None, None, name="b2-rehearse-20261128T193716Z")
+        self.assertIn("codegen outputs: none in a rehearsal folder", self.diagnose(name))
+        for bad in ("b1-run-20261128T194208Z", "../b2-run-20261128T194208Z", "b2-run-x"):
+            with self.subTest(name=bad):
+                self.assertEqual(self.tool("diagnose", "--run-folder", bad), 2)
+
+    def test_the_scan_is_bounded(self):
+        import tempfile
+        stderr, _ = codegen_case("modules")
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "codegen.stderr"), "w") as f:
+                f.write("\n".join(stderr) + "\n")
+            saved = b2.MAX_SCAN
+            b2.MAX_SCAN = 64
+            try:
+                facts = b2.codegen_diagnosis(root, 2, b2_compare.CODEGEN_SUMMARY)
+            finally:
+                b2.MAX_SCAN = saved
+            self.assertEqual(facts["outputs"]["codegen.stderr"]["kind"], "large")
+            self.assertEqual(facts["reason"], "none")
 
 
 def real_bwrap():

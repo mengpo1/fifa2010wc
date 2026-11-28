@@ -26,8 +26,12 @@ adds only what is proper to B2:
   completeness of the generation (a valid codegen.stamp per module, every output it
   lists present, nothing unlisted) is a separate criterion.
 
-A proposal: a real run of B2 needs its own mandate (D-020). Nothing here reads a game file
-before the step, decodes, or writes outside the private folder.
+`diagnose --run-folder b2-run-<date>` reads, read only, the codegen outputs a run left and
+names the stage where codegen stopped, in fixed categories and counts (issue #32, comment
+7244754494, docs/J2_B2_DIAGNOSIS.md).
+
+A real run of B2 needs its own mandate. Nothing here reads a game file before the step,
+decodes, or writes outside the private folder.
 """
 
 import argparse
@@ -286,6 +290,299 @@ def read_stamp(path):
             for n in outputs):
         return None
     return {"fingerprint": fingerprint, "outputs": outputs}
+
+
+# --- diagnose: where a codegen run stopped (issue #32, comment 7244754494) -----------------
+# Read only, on a run folder the owner keeps. ReXGlue v0.11.0 writes each log line to the
+# log file and to stderr (src/rexglue/main.cpp:59-83, ui/ui.cpp:116-120), and the reason
+# of a failure to stderr only: "Failed: <reason> (after <seconds>s)", exit status 1
+# (main.cpp:146-153, ui/ui.cpp:198-204). The diagnosis names the stage the run reached and
+# the stage of the failure from fixed families of messages of those sources. It shows no
+# line, path, address, value or hash: only fixed names and counts. It says where the run
+# stopped, never why.
+STAGES = ("start", "manifest", "inputs", "runtime", "modules", "config-image", "analysis",
+          "write", "finish")
+DIAGNOSED_CODEGEN = ("codegen.stdout", "codegen.stderr", "codegen.log")
+MAX_SCAN = 64 << 20
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# "2026-11-28 19:50:17.227 E system     t00315 <message>" (main.cpp:74, observed).
+LOG_LINE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} ([A-Z]) +\S+ +t\d+ (.*)$")
+FAILED_LINE = re.compile(r"^Failed: (.*?)(?: \(after \d+(?:\.\d+)?s\))?$")
+STATUS_CODE = re.compile(r"\bstatus ([0-9A-Fa-f]{8})\b")
+# include/rex/kernel/types/status.h:40-89: names only, the codes are not shown.
+STATUS_NAMES = {
+    0xC0000001: "UNSUCCESSFUL", 0xC0000002: "NOT_IMPLEMENTED",
+    0xC0000003: "INVALID_INFO_CLASS", 0xC0000004: "INFO_LENGTH_MISMATCH",
+    0xC0000005: "ACCESS_VIOLATION", 0xC0000008: "INVALID_HANDLE",
+    0xC000000D: "INVALID_PARAMETER", 0xC000000F: "NO_SUCH_FILE", 0xC0000011: "END_OF_FILE",
+    0xC0000017: "NO_MEMORY", 0xC0000021: "ALREADY_COMMITTED", 0xC0000022: "ACCESS_DENIED",
+    0xC0000023: "BUFFER_TOO_SMALL", 0xC0000024: "OBJECT_TYPE_MISMATCH",
+    0xC0000033: "OBJECT_NAME_INVALID", 0xC0000034: "OBJECT_NAME_NOT_FOUND",
+    0xC0000035: "OBJECT_NAME_COLLISION", 0xC000003A: "OBJECT_PATH_NOT_FOUND",
+    0xC0000043: "SHARING_VIOLATION", 0xC0000045: "INVALID_PAGE_PROTECTION",
+    0xC000007A: "PROCEDURE_NOT_FOUND", 0xC000009A: "INSUFFICIENT_RESOURCES",
+    0xC00000A0: "MEMORY_NOT_ALLOCATED", 0xC00000BA: "FILE_IS_A_DIRECTORY",
+    0xC00000BB: "NOT_SUPPORTED", 0xC00000D4: "NOT_SAME_DEVICE",
+    0xC0000103: "NOT_A_DIRECTORY", 0xC0000135: "DLL_NOT_FOUND",
+    0xC0000139: "ENTRYPOINT_NOT_FOUND", 0xC0000225: "NOT_FOUND",
+    0xC0000262: "DRIVER_ORDINAL_NOT_FOUND", 0xC0000263: "DRIVER_ENTRYPOINT_NOT_FOUND",
+}
+# The reasons a codegen run returns, in the order of the run (reason id, stage, pattern).
+# The first that matches wins.
+REASONS = tuple((rid, stage, re.compile(pattern)) for rid, stage, pattern in (
+    # rexglue/command/codegen_command.cpp:59-66, 96-100, 137-178, 185-196
+    ("not-a-manifest", "manifest", r" has no \[project\] section and is not a manifest"),
+    ("manifest-load", "manifest", r"^Failed to load manifest$"),
+    # codegen/project_recompiler.cpp:224-332
+    ("unknown-target", "inputs", r"^Unknown --target value"),
+    ("shared-output", "inputs", r"^out_directory_path '.*' is shared by "),
+    ("hook-claimed", "inputs", r"already has a \[\[midasm_hook\]\] in the config$"),
+    ("entry-not-found", "inputs", r"^Entrypoint XEX not found: "),
+    ("game-root", "inputs", r"^\[project\]\.game_root '.*' does not resolve to a directory$"),
+    ("entry-outside-root", "inputs", r"^Entrypoint XEX '.*' resolves outside game root"),
+    ("no-tool-app", "inputs", r"^the run needs a tool app$"),
+    # project_recompiler.cpp:358-365, codegen/tool_runtime.cpp:58-80,
+    # kernel/title_state.cpp:186-202, 602-648
+    ("runtime-load", "runtime", r"^Failed to load entrypoint XEX: (runtime load failed|another "
+                                r"runtime is active|the kernel module is not running|the "
+                                r"runtime was not built|the title is already loaded)"),
+    ("entry-vfs-not-found", "modules", r"^Failed to load entrypoint XEX: Entrypoint XEX .* was "
+                                       r"not found$"),
+    ("entry-load", "modules", r"^Failed to load entrypoint XEX: Failed to load XEX \("),
+    ("shim-heap", "modules", r"^Failed to load entrypoint XEX: shim heap initialization "
+                             r"failed$"),
+    ("entry-other", "runtime", r"^Failed to load entrypoint XEX: "),
+    # project_recompiler.cpp:376-427
+    ("dll-not-found", "modules", r"^DLL XEX not found: "),
+    ("dll-outside-root", "modules", r"^DLL '.*' resolves outside game root"),
+    ("dll-load", "modules", r"^Failed to load DLL module: "),
+    ("filesystem-module", "modules", r"^the file system module is not running$"),
+    ("xex-header", "modules", r"^Cannot read the XEX header of "),
+    # project_recompiler.cpp:428-456
+    ("entries-outside-image", "config-image", r"^Manifest entries are in no binary image: "),
+    ("config-after-shared", "config-image", r"^Config invalid after the shared manifest "
+                                            r"entries: "),
+    # codegen/analyze.cpp:24-77, phase_register.cpp:695-760, phase_validate.cpp:193-200
+    ("millicode-config", "analysis", r"^function 0x[0-9A-Fa-f]{8} is millicode, which no "
+                                     r"config entry may replace$"),
+    ("pdata", "analysis", r"^(Exception DataDirectory not found|Cannot find section "
+                          r"containing PDATA|pdata entry )"),
+    ("validation", "analysis", r"^Validation failed: \d+ unresolved calls, \d+ millicode "
+                               r"errors$"),
+    # codegen_writer.cpp:268, 442-492, project_recompiler.cpp:562-703
+    ("write-blocked", "write", r"^Code generation blocked: \d+ validation errors"),
+    ("write", "write", r"^(Write failed for |Failed to write stamp for |Failed to write |"
+                       r"Failed to create output dir |Failed while writing )"),
+))
+# Families of the error and warning messages, by the stage that writes them.
+FAMILIES = tuple((name, re.compile(pattern)) for name, pattern in (
+    # codegen/manifest.cpp:68-160, codegen/config.cpp:95-520
+    ("manifest", r"^(Failed to parse manifest |Manifest |manifest |config |Failed to parse "
+                 r"config file |Missing required field|Invalid function address key|Invalid "
+                 r"\[|Function 0x[0-9A-Fa-f]{8}: |Missing '|Empty 'labels'|\[mmio\.)"),
+    # kernel/memory.cpp:220-430, 790-1800
+    ("runtime", r"^(Unable to reserve|Unable to find a continuous block|MapViews|BaseHeap::|"
+                r"PhysicalHeap::|Failed to allocate function table)"),
+    # kernel/user_module.cpp:110-180, xex_module.cpp:80-270, module_registry.cpp:200-610
+    ("modules", r"(^Unknown module magic|^File .* was not found$|XEX|^Import library |"
+                r" is not exported$|^GetProcAddress|^Recompiled module |^ModuleRegistry|"
+                r"^Failed to load shared library|^ReX(RegisterModule|GetModuleImage)|"
+                r"^InitializeFunctionTable failed|^DllMain|^UnloadUserModule)"),
+    # codegen/analyze.cpp:100-130, phase_validate.cpp:50-200
+    ("analysis", r"(^Analyze: |^=== ANALYSIS ERRORS ===$|^Analysis failed for |^Total: \d+ "
+                 r"errors$|^(UnresolvedCall|Millicode|Unknown) \(\d+\):$| from 0x"
+                 r"[0-9A-Fa-f]{8}|^functions 0x|^Validation failed)"),
+    # codegen_writer.cpp:442-492, output_stamp.cpp:18-80
+    ("write", r"^(Failed to write|Failed to delete stale output|Failed while writing|Ignoring "
+              r"malformed codegen stamp|Could not read .* for fingerprinting|Code generation "
+              r"blocked)"),
+))
+FAMILY_NAMES = tuple(name for name, _ in FAMILIES) + ("unclassified",)
+FAMILY_STAGE = {"manifest": "manifest", "runtime": "runtime", "modules": "modules",
+                "analysis": "analysis", "write": "write"}
+# Markers of progress on stderr (main.cpp:143, codegen_command.cpp:109-125, ui/progress.cpp).
+MARKERS = tuple((name, re.compile(pattern)) for name, pattern in (
+    ("banner", r"^ReXGlue v\S+ Recompilation Toolkit$"),
+    ("project-header", r"^  Project:  "),
+    ("recompiling", r"^Recompiling \S+$"),
+    ("runtime-modules", r"^module '[A-Za-z0-9_]+' loaded from '"),
+    ("memory-mapped", r"^Guest memory mapped at virtual base "),
+    ("binary-info", r"^\s*Title ID\b"),
+    ("module-start", r"^  start  (?!project::)"),
+    ("module-done", r"^  done   (?!project phase)"),
+    ("project-phase", r"^  start  project::"),
+    ("done", r"^Done in \d"),
+))
+MARKER_NAMES = tuple(name for name, _ in MARKERS)
+PHASE_LINE = re.compile(r"^  phase  .*: (\w+)$")
+PHASES = ("Register", "Scan", "Discover", "GapFill", "Merge", "Validate", "Write")
+
+
+def read_lines(path):
+    """(kind, lines, not_utf8): the lines of one output, read in binary without following a
+    link, MAX_SCAN bytes at most. kind is absent, unreadable, empty, text, partial (its last
+    line is cut) or large (longer than what was read). The lines are only classified."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return "absent", [], 0
+    except OSError:
+        return "unreadable", [], 0
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "unreadable", [], 0
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            data = f.read(MAX_SCAN + 1)
+    except OSError:
+        return "unreadable", [], 0
+    finally:
+        if fd is not None:
+            os.close(fd)
+    large = len(data) > MAX_SCAN
+    data = data[:MAX_SCAN]
+    if not data.strip():
+        return "empty", [], 0
+    kind = "large" if large else "text" if data.endswith(b"\n") else "partial"
+    raw = data.split(b"\n")
+    if raw[-1] == b"":
+        raw.pop()
+    lines, not_utf8 = [], 0
+    for item in raw:
+        try:
+            text = item.decode("utf-8")
+        except UnicodeDecodeError:
+            not_utf8 += 1
+            text = item.decode("utf-8", "replace")
+        lines.append(ANSI.sub("", text).rstrip("\r"))
+    return kind, lines, not_utf8
+
+
+def family_of(text):
+    return next((name for name, pattern in FAMILIES if pattern.search(text)), "unclassified")
+
+
+def codegen_diagnosis(run_dir, expected_binaries, summary):
+    """The categories and counts of the codegen outputs of a run folder (see above).
+    `summary` is the pattern of the `Codegen summary` line (address_compare)."""
+    facts = {"outputs": {}}
+    texts = {}
+    for name in DIAGNOSED_CODEGEN:
+        kind, lines, not_utf8 = read_lines(os.path.join(run_dir, name))
+        facts["outputs"][name] = {"kind": kind, "lines": len(lines), "not_utf8": not_utf8}
+        texts[name] = lines
+    try:
+        facts["app_logs"] = sum(1 for n in os.listdir(run_dir)
+                                if re.fullmatch(r"rexglue_\d+\.log", n))
+    except OSError:
+        facts["app_logs"] = 0
+    levels, other_format = {}, 0
+    errors = dict.fromkeys(FAMILY_NAMES, 0)
+    warnings = dict.fromkeys(FAMILY_NAMES, 0)
+    first_error = None
+    summaries = 0
+    for line in texts["codegen.log"]:
+        match = LOG_LINE.match(line)
+        if not match:
+            other_format += 1
+            continue
+        level, message = match.groups()
+        levels[level] = levels.get(level, 0) + 1
+        if summary.search(message):
+            summaries += 1
+        if level in ("E", "C"):
+            family = family_of(message)
+            errors[family] += 1
+            first_error = first_error or family
+        elif level == "W":
+            warnings[family_of(message)] += 1
+    markers = dict.fromkeys(MARKER_NAMES, 0)
+    phases = dict.fromkeys(PHASES + ("other",), 0)
+    stderr_families = dict.fromkeys(FAMILY_NAMES[:-1], 0)
+    reasons = []
+    for line in texts["codegen.stderr"]:
+        failed = FAILED_LINE.match(line)
+        if failed:
+            reasons.append(failed.group(1))
+            continue
+        phase = PHASE_LINE.match(line)
+        if phase:
+            phases[phase.group(1) if phase.group(1) in PHASES else "other"] += 1
+            continue
+        marker = next((name for name, pattern in MARKERS if pattern.search(line)), None)
+        if marker:
+            markers[marker] += 1
+            continue
+        family = family_of(line)
+        if family != "unclassified":
+            stderr_families[family] += 1
+            if not texts["codegen.log"] and first_error is None:
+                first_error = family  # no log: stderr holds the same messages
+    reason, stage, status = "none", None, None
+    if len(reasons) > 1:
+        reason = "several"
+    elif reasons:
+        reason, stage = next(((rid, st) for rid, st, pattern in REASONS
+                              if pattern.search(reasons[0])), ("unknown", None))
+        code = STATUS_CODE.search(reasons[0])
+        if code:
+            status = STATUS_NAMES.get(int(code.group(1), 16), "other")
+    reached = "none"
+    for name, at in (("banner", "start"), ("project-header", "manifest"),
+                     ("recompiling", "inputs"), ("runtime-modules", "runtime"),
+                     ("memory-mapped", "runtime"), ("binary-info", "modules")):
+        if markers[name]:
+            reached = at
+    if markers["module-start"] or any(phases[p] for p in PHASES if p != "Write"):
+        reached = "analysis"
+    if phases["Write"]:
+        reached = "write"
+    if markers["project-phase"] or markers["done"] or summaries:
+        reached = "finish"
+    failure = stage or FAMILY_STAGE.get(first_error) or "unknown"
+    facts.update(log_levels=levels, log_other_format=other_format, log_errors=errors,
+                 log_warnings=warnings, stderr_families=stderr_families, markers=markers,
+                 phases=phases, failure_lines=len(reasons), reason=reason, reason_stage=stage,
+                 status=status, summaries=summaries,
+                 binaries=(markers["binary-info"], expected_binaries), reached=reached,
+                 failure_stage=failure)
+    return facts
+
+
+def diagnosis_lines(facts, exit_code):
+    """The lines of a codegen diagnosis: fixed names and counts only."""
+    def counts(table):
+        return ", ".join(f"{k} {v}" for k, v in table.items())
+    valid = isinstance(exit_code, int) and not isinstance(exit_code, bool)
+    lines = ["codegen outputs: fixed categories and counts; no line, path, address, value or "
+             "hash is shown",
+             f"  {'codegen exit status':<24} {exit_code if valid else 'absent'}"]
+    for name in DIAGNOSED_CODEGEN:
+        out = facts["outputs"][name]
+        lines.append(f"  {name:<24} {out['kind']}, lines {out['lines']}, not UTF-8 "
+                     f"{out['not_utf8']}")
+    levels = facts["log_levels"]
+    lines += [
+        f"  {'app log files':<24} {facts['app_logs']}",
+        f"  {'log levels':<24} " + (", ".join(f"{k} {levels[k]}" for k in sorted(levels))
+                                    or "none") + f", other format {facts['log_other_format']}",
+        f"  {'log errors by family':<24} {counts(facts['log_errors'])}",
+        f"  {'log warnings by family':<24} {counts(facts['log_warnings'])}",
+        f"  {'stderr lines by family':<24} {counts(facts['stderr_families'])}",
+        f"  {'stderr markers':<24} {counts(facts['markers'])}",
+        f"  {'analysis phases':<24} {counts(facts['phases'])}",
+        f"  {'failure lines':<24} {facts['failure_lines']}",
+        f"  {'failure reason':<24} {facts['reason']}"
+        + (f" (stage {facts['reason_stage']})" if facts["reason_stage"] else "")
+        + (f", status {facts['status']}" if facts["status"] else ""),
+        f"  {'codegen summary lines':<24} {facts['summaries']}",
+        f"  {'binaries loaded':<24} {facts['binaries'][0]} of {facts['binaries'][1]}",
+        f"  {'stage reached':<24} {facts['reached']}",
+        f"  {'stage of the failure':<24} {facts['failure_stage']}",
+        f"codegen diagnosis: stage {facts['failure_stage']}, reason {facts['reason']}; the "
+        "cause is not known from these outputs",
+    ]
+    return lines
 
 
 def make_profile(engine, compare, project):
@@ -949,6 +1246,14 @@ def make_profile(engine, compare, project):
 
         def result(self, results):
             return results or None
+
+        def diagnose_lines(self, ctx, run_dir, state, steps):
+            """Where a codegen run stopped, read only: see codegen_diagnosis."""
+            if not os.path.basename(run_dir).startswith("b2-run-"):
+                return ["codegen outputs: none in a rehearsal folder"]
+            facts = codegen_diagnosis(run_dir, len(state.get("binaries") or []) or 2,
+                                      compare.CODEGEN_SUMMARY)
+            return diagnosis_lines(facts, (steps.get(RUN_STEP) or {}).get("exit_code"))
 
         def summary_lines(self, ctx, figures):
             results = figures

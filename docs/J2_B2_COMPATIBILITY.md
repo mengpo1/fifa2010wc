@@ -428,8 +428,11 @@ l'étape 9 génère du code, et seulement après le mandat**.
    "$B" --repo "$PWD" run
    ```
 
-   Si l'outil est interrompu : `resume --run-folder b2-run-<date>`.
-10. **Partage** : `summary.txt` seulement, après CP-5.
+   Si l'outil est interrompu : `resume --run-folder b2-run-<date>`. Après un échec,
+   rien n'est relancé : `diagnose --run-folder b2-run-<date>`, en lecture seule, dit à
+   quel stade `codegen` s'est arrêté (`docs/J2_B2_DIAGNOSIS.md`).
+10. **Partage** : `summary.txt` seulement, après CP-5, et la sortie de `diagnose` s'il y a
+    lieu.
 
 ## 10. Essais sans données du jeu, et ce qu'ils ne couvrent pas
 
