@@ -665,9 +665,10 @@ class Profile:
         """What the controls after the step give to the summary: the PB-1 figures."""
         return results.get("figures")
 
-    def diagnose_lines(self, ctx, run_dir, state, steps):
+    def diagnose_lines(self, ctx, folder, state, steps):
         """Lines that `diagnose` adds for the step of this profile: fixed categories and
-        counts only. B1 adds none."""
+        counts only, from `folder` (a RunFolder), `state` (a dict, maybe empty) and `steps`
+        (report_steps). B1 adds none."""
         return []
 
     def summary_lines(self, ctx, figures):
@@ -1770,6 +1771,11 @@ def output_kind(path):
         return "absent"
     except OSError:
         return "unreadable"
+    return head_kind(head)
+
+
+def head_kind(head):
+    """The category of the first bytes of an output (OUTPUT_KINDS), shared with diagnose."""
     if not head.strip():
         return "empty"
     if head.lstrip().startswith(b"bwrap:"):
@@ -2832,6 +2838,131 @@ def cmd_resume(ctx):
                   suffix=suffix)
 
 
+# --- diagnose: read only access to a run folder ------------------------------------------
+# PR #36, review 7245422818 (R01, R03). The run folder is opened once, without following a
+# link, and each file is read relative to it: only a regular file is read (lstat before the
+# open, fstat after it, the same inode), with O_NOFOLLOW and O_NONBLOCK, so that a link, a
+# FIFO, a socket, a device or a folder is never read nor waited for; each read is bounded.
+# A JSON file is checked for its types before use. An unexpected error ends in a fixed
+# line, never a traceback, which could quote a value of the folder.
+DIAGNOSE_JSON_LIMIT = 64 << 20
+READ_STATUSES = ("ok", "absent", "unreadable", "not-regular")
+JSON_STATUSES = READ_STATUSES[1:] + ("large", "invalid")
+
+
+class RunFolder:
+    """A run folder, opened without following a link, for reading only."""
+
+    def __init__(self, path):
+        self.name = os.path.basename(path)
+        self.fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def read(self, name, limit):
+        """(status, data, more): status is one of READ_STATUSES; data holds at most `limit`
+        bytes of a regular file; more is True when the file holds more than that."""
+        if not name or "/" in name or name in (".", ".."):
+            raise ValueError("a file of the run folder is a plain name")
+        try:
+            before = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return "absent", b"", False
+        except OSError:
+            return "unreadable", b"", False
+        if not stat.S_ISREG(before.st_mode):
+            return "not-regular", b"", False
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+                         | os.O_CLOEXEC, dir_fd=self.fd)
+        except FileNotFoundError:
+            return "absent", b"", False
+        except OSError as exc:
+            return ("not-regular" if exc.errno == errno.ELOOP else "unreadable"), b"", False
+        chunks, size = [], 0
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return "not-regular", b"", False
+            if (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
+                return "unreadable", b"", False  # replaced between the two checks
+            while size <= limit:
+                chunk = os.read(fd, min(1 << 20, limit + 1 - size))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+        except OSError:
+            return "unreadable", b"", False
+        finally:
+            os.close(fd)
+        data = b"".join(chunks)
+        return "ok", data[:limit], len(data) > limit
+
+    def json(self, name, limit=None):
+        """(status, value): status is "ok" or one of JSON_STATUSES; value is None unless
+        the file is JSON, of any structure, which the caller checks."""
+        status, data, more = self.read(name, DIAGNOSE_JSON_LIMIT if limit is None else limit)
+        if status != "ok":
+            return status, None
+        if more:
+            return "large", None
+        try:
+            return "ok", json.loads(data)
+        except (ValueError, RecursionError):
+            return "invalid", None
+
+    def names(self):
+        """The names in the folder; nothing is opened."""
+        try:
+            return os.listdir(self.fd)
+        except OSError:
+            return []
+
+
+def report_steps(report):
+    """The steps of a report.json by name, when it has the structure `finish` writes, or
+    None. Items of another structure are left out."""
+    if not isinstance(report, dict) or not isinstance(report.get("steps"), list):
+        return None
+    return {item["step"]: item for item in report["steps"]
+            if isinstance(item, dict) and isinstance(item.get("step"), str)}
+
+
+def shown_facts(item, valid_facts):
+    """The facts of one step of a report through the summary validators: "absent",
+    "invalid" or the facts that pass, never an exception."""
+    facts = item.get("facts") if isinstance(item, dict) else None
+    if facts is None:
+        return "absent"
+    if not isinstance(facts, dict):
+        return "invalid"
+    shown = []
+    for key, valid in valid_facts.items():
+        if key in facts:
+            value = facts[key]
+            try:
+                ok = bool(valid(value))
+            except (TypeError, ValueError):
+                ok = False
+            if not ok:
+                shown.append(f"{key} invalid")
+            elif isinstance(value, list):
+                shown.append(f"{key} {','.join(value) or '-'}")
+            else:
+                shown.append(f"{key} {value}")
+    return ", ".join(shown) or "absent"
+
+
 DIAGNOSED_OUTPUTS = ("core-control.stdout", "core-control.stderr", "core-limit-one.stdout",
                      "core-limit-one.stderr", "probe.stderr")
 DIAGNOSES = ("crashes-not-started", "bubblewrap-refused-a-crash", "crash-program-error",
@@ -2857,51 +2988,58 @@ def cmd_diagnose(ctx):
     two synthetic crashes and the probe left on their outputs, as fixed categories
     (OUTPUT_KINDS), never their text; the number of crash pids identified; and the facts of
     the sandbox and core-probe steps of its report, through the summary validators. It
-    writes nothing and starts nothing."""
+    writes nothing and starts nothing, and reads the folder through RunFolder."""
     name = ctx.args.run_folder or ""
     prefix = ctx.profile.name
     if not RUN_DIR_RE.fullmatch(name) or not name.startswith(prefix + "-"):
         raise UsageError(f"--run-folder takes the name of a run folder, {prefix}-rehearse-<UTC "
                          f"time> or {prefix}-run-<UTC time>")
-    run_dir = os.path.join(ctx.logs, name)
-    if os.path.islink(run_dir) or not os.path.isdir(run_dir):
-        raise UsageError("no such run folder")
-    state = read_state(run_dir) or {}
+    try:
+        folder = RunFolder(os.path.join(ctx.logs, name))
+    except OSError:
+        raise UsageError("no such run folder") from None
+    try:
+        with folder:
+            lines = diagnose_folder(ctx, folder)
+    except Exception as exc:  # noqa: BLE001 - its text could quote a value of the folder
+        print(f"error: the diagnosis stopped on an unexpected {type(exc).__name__}; nothing "
+              "of the run folder is shown", file=sys.stderr)
+        return 1
+    print("\n".join(lines))
+    return 0
+
+
+def diagnose_folder(ctx, folder):
+    """The lines of cmd_diagnose: fixed names and counts only."""
+    status, state = folder.json(STATE_FILE)
+    if not isinstance(state, dict):
+        status, state = (status if status != "ok" else "invalid"), {}
     version = state.get("tool_version")
     pids = state.get("core_probe_pids")
     pids = len(pids) if isinstance(pids, list) else None
-    kinds = {n: output_kind(os.path.join(run_dir, n)) for n in DIAGNOSED_OUTPUTS}
+    kinds = {}
+    for n in DIAGNOSED_OUTPUTS:
+        read, head, _ = folder.read(n, 65536)
+        kinds[n] = head_kind(head) if read == "ok" else read
     lines = [f"fifa2010wc {ctx.profile.title} diagnosis: fixed categories only, no path and no "
              "output text. Review it before sharing it (CP-5).",
-             f"run folder: {name.split('-')[1]}, tool version "
+             f"run folder: {folder.name.split('-')[1]}, tool version "
              f"{version if _int(version) else 'invalid'}"]
+    if status != "ok":
+        lines.append(f"  {'state':<24} {status}")
     lines += [f"  {n:<24} {kinds[n]}" for n in DIAGNOSED_OUTPUTS]
     lines.append(f"  {'crash pids identified':<24} {pids if pids is not None else 'none'}")
-    try:
-        with open(os.path.join(run_dir, "report.json"), encoding="utf-8") as f:
-            steps = {item.get("step"): item for item in json.load(f).get("steps", [])
-                     if isinstance(item, dict)}
-    except (OSError, ValueError, AttributeError):
+    status, report = folder.json("report.json")
+    steps = report_steps(report)
+    if steps is None:
+        lines.append(f"  {'report':<24} {status if status != 'ok' else 'invalid'}")
         steps = {}
-        lines.append("  report                   unreadable")
     for step in ("sandbox", "core-probe"):
-        facts = (steps.get(step) or {}).get("facts") or {}
-        shown = []
-        for key, valid in SUMMARY_FACTS[step].items():
-            if key in facts:
-                value = facts[key]
-                if not valid(value):
-                    shown.append(f"{key} invalid")
-                elif isinstance(value, list):
-                    shown.append(f"{key} {','.join(value) or '-'}")
-                else:
-                    shown.append(f"{key} {value}")
-        lines.append(f"  {step:<24} {', '.join(shown) or 'absent'}")
+        lines.append(f"  {step:<24} {shown_facts(steps.get(step), SUMMARY_FACTS[step])}")
     lines.append(f"diagnosis: {diagnosis_of(kinds, pids)}")
     # The profile's own diagnosis of its step (B2: the codegen outputs), read only.
-    lines += ctx.profile.diagnose_lines(ctx, run_dir, state, steps)
-    print("\n".join(lines))
-    return 0
+    lines += ctx.profile.diagnose_lines(ctx, folder, state, steps)
+    return lines
 
 
 def main(argv, profile=None, add_arguments=None):

@@ -1080,13 +1080,20 @@ class DiagnoseTest(B2Fixture):
             json.dump({"steps": [{"step": "codegen", "exit_code": exit_code}]}, f)
         return name
 
-    def diagnose(self, name):
+    def diagnose(self, name, timeout=60):
+        # A diagnosis that waits on a FIFO fails here, at the time-out, instead of hanging.
         before = t1.snapshot(self.w, skip=(self.records,))
-        self.assertEqual(self.tool("diagnose", "--run-folder", name), 0, self.output)
+        self.assertEqual(self.tool("diagnose", "--run-folder", name, timeout=timeout), 0,
+                         self.output)
         self.assertEqual(t1.snapshot(self.w, skip=(self.records,)), before, "diagnose wrote")
         self.assertIsNone(self.recorded())
         self.assert_undisclosed(self.output)
+        self.assertNotIn("Traceback", self.output)
         return self.output
+
+    def assert_lines(self, out, expected):
+        for line in expected:
+            self.assertIn(line, out)
 
     def assert_undisclosed(self, text):
         self.assert_shareable(text)
@@ -1111,12 +1118,18 @@ class DiagnoseTest(B2Fixture):
                 name = self.run_folder("\n".join(stderr) + "\n", "".join(log),
                                        name=f"b2-run-20261128T19410{index}Z")
                 out = self.diagnose(name)
-                self.assertIn(f"  stage reached            {reached}\n", out)
-                self.assertIn(f"  stage of the failure     {failure}\n", out)
-                self.assertIn(f"  failure reason           {reason} (stage {failure})"
-                              + (f", status {status}" if status else "") + "\n", out)
-                self.assertIn(f"codegen diagnosis: stage {failure}, reason {reason}; the cause "
-                              "is not known from these outputs", out)
+                self.assert_lines(out, (
+                    f"  stage reached            at least {reached}\n",
+                    "  later stages             no marker of a later stage on a complete "
+                    "stderr\n",
+                    "  failure line             one, complete\n",
+                    f"  stage of the failure     {failure}\n",
+                    "  presumed stage           none: the stage is read on a complete Failed "
+                    "line\n",
+                    f"  failure reason           {reason} (stage {failure})"
+                    + (f", status {status}" if status else "") + "\n",
+                    f"codegen diagnosis: stage {failure} (from the Failed line), reason "
+                    f"{reason}; the cause is not known from these outputs"))
 
     def test_markers_phases_and_families_are_counted(self):
         stderr, log = codegen_case("analysis")
@@ -1138,56 +1151,155 @@ class DiagnoseTest(B2Fixture):
         stderr, log = codegen_case("finish")
         out = self.diagnose(self.run_folder("\n".join(stderr) + "\n", "".join(log),
                                             exit_code=0))
-        for line in ("  stage reached            finish", "  failure reason           none",
-                     "  codegen summary lines    1", "  stage of the failure     unknown"):
-            self.assertIn(line, out)
+        self.assert_lines(out, ("  stage reached            at least finish",
+                                "  failure reason           none", "  failure line             none",
+                                "  codegen summary lines    1", "  stage of the failure     unknown",
+                                "  presumed stage           none\n",
+                                "codegen diagnosis: stage unknown, reason none; the cause is not "
+                                "known from these outputs"))
 
     def test_missing_partial_and_unknown_outputs(self):
         stderr, log = codegen_case("modules")
+        presumed = "  presumed stage           modules, from "
+        hint = "; a hint, not a proof"
         cases = (
             ("no log", "\n".join(stderr) + "\n", None,
              ["  codegen.log              absent, lines 0",
               "  stderr lines by family   manifest 0, runtime 0, modules 1",
-              "  stage of the failure     modules"]),
+              "  stage of the failure     modules\n"]),
+            # Without stderr, nothing says how far the run went: the log gives a hint only.
             ("no stderr", None, "".join(log),
              ["  codegen.stderr           absent, lines 0", "  failure reason           none",
-              "  stage of the failure     modules", "  stage reached            none"]),
-            # A cut reason keeps its stage; the status it lost is not guessed.
+              "  failure line             no readable stderr",
+              "  stage of the failure     unknown",
+              presumed + "the last error of the log, whose order against progress is not "
+              "known" + hint, "  stage reached            not known",
+              "  later stages             not known: no readable stderr",
+              "  binaries loaded          not known, 2 expected"]),
+            # A cut Failed line is not a proof: its stage is presumed, its lost status is not
+            # guessed, and later stages are not excluded.
             ("cut stderr", "\n".join(stderr)[:-40], "".join(log),
              ["  codegen.stderr           partial",
               "  failure reason           entry-load (stage modules)\n",
-              "  stage of the failure     modules"]),
+              "  failure line             one, in a cut stderr",
+              "  stage of the failure     unknown",
+              presumed + "the Failed line of an incomplete stderr" + hint,
+              "  stage reached            at least runtime",
+              "  later stages             not excluded: stderr is cut",
+              "codegen diagnosis: stage unknown (presumed modules: a hint, not a proof), "
+              "reason entry-load; the cause is not known from these outputs"]),
+            # A cut log keeps its counts; its last error is a hint at most.
+            ("cut log, no stderr", None, "".join(log)[:-4],
+             ["  codegen.log              partial", "  log levels               E 1, I 3",
+              presumed + "the last error of the log, whose order against progress is not "
+              "known" + hint, "  stage of the failure     unknown"]),
             ("not UTF-8, other format", "\n".join(stderr) + "\n",
              "".join(log).encode() + b"\xff\xfe garbage\nfree text\n",
              ["not UTF-8 1", "other format 2"]),
             ("unknown reason", "\n".join(HEADER + [f"Failed: {SENTINEL} unheard of (after "
                                                    "1.0s)"]) + "\n", "",
-             ["  failure reason           unknown", "  stage of the failure     unknown",
+             ["  failure reason           unknown", "  failure line             one, complete",
+              "  stage of the failure     unknown", "  presumed stage           none\n",
               "  codegen.log              empty"]),
-            ("several failures", "Failed: Failed to load manifest (after 0.0s)\n" * 2, "",
-             ["  failure reason           several", "  failure lines            2"]),
+            ("several failures", "Failed: Failed to load manifest (after 0.0s)\n"
+             "Failed: Write failed for 'default' (after 0.0s)\n", "",
+             ["  failure reason           several", "  failure lines            2",
+              "  failure line             several", "  stage of the failure     unknown",
+              "  presumed stage           none\n", "  stage reached            none seen"]),
             ("nothing at all", None, None,
              ["  codegen.stdout           empty", "  codegen.stderr           absent",
-              "  stage reached            none", "  stage of the failure     unknown"]))
+              "  stage reached            not known", "  stage of the failure     unknown",
+              "  presumed stage           none\n"]))
         for index, (label, err, log_text, expected) in enumerate(cases):
             with self.subTest(label=label):
                 name = self.run_folder(err, log_text, name=f"b2-run-20261128T19420{index}Z")
-                out = self.diagnose(name)
-                for line in expected:
-                    self.assertIn(line, out)
+                self.assert_lines(self.diagnose(name), expected)
 
-    def test_a_link_or_a_folder_is_not_read(self):
+    def test_an_error_followed_by_progress_is_not_taken_for_the_failure(self):
+        # PR #36, review 7245422818, R02: an early error the run went on after is not the
+        # stage of the failure; with no Failed line, the stage is unknown, and only a known
+        # message that no progress follows gives a hint.
+        early = "config entry ignored: an unused key"
+        progress = HEADER[:-1] + [early] + HEADER[-1:] + RUNTIME_LINES + BINARY + BINARY + [
+            "  start  default.xex", "  phase  default.xex: Register"]
+        log = [log_line("E", "codegen", early), log_line("I", "system", RUNTIME_LINES[2])]
+        late = "Import library xam is not loaded"
+        cases = (("early error, then an unknown stop", progress, log,
+                  ["  log errors by family     manifest 1, runtime 0, modules 0",
+                   "  stderr lines by family   manifest 1, runtime 0, modules 0",
+                   "  failure reason           none", "  failure line             none",
+                   "  stage of the failure     unknown",
+                   "  presumed stage           none: each message of a known family is "
+                   "followed by progress",
+                   "  stage reached            at least analysis",
+                   "codegen diagnosis: stage unknown, reason none; the cause is not known "
+                   "from these outputs"]),
+                 ("a last error with no progress after it", progress + [late],
+                  log + [log_line("E", "system", late)],
+                  ["  log errors by family     manifest 1, runtime 0, modules 1",
+                   "  stage of the failure     unknown",
+                   "  presumed stage           modules, from the last message of a known "
+                   "family on stderr, with no progress after it; a hint, not a proof",
+                   "codegen diagnosis: stage unknown (presumed modules: a hint, not a proof), "
+                   "reason none; the cause is not known from these outputs"]))
+        for index, (label, err, log_lines, expected) in enumerate(cases):
+            with self.subTest(label=label):
+                name = self.run_folder("\n".join(err) + "\n", "".join(log_lines),
+                                       name=f"b2-run-20261128T19430{index}Z")
+                self.assert_lines(self.diagnose(name), expected)
+
+    def test_state_and_report_of_unexpected_types(self):
+        # R03: values of unexpected types in state.json or report.json are fixed words.
+        stderr, log = codegen_case("modules")
+        cases = (({"binaries": 5}, {"steps": [{"step": "codegen", "exit_code": "1"}]}),
+                 ({"binaries": SENTINEL}, {"steps": [{"step": "codegen", "exit_code": True}]}),
+                 ({"binaries": {SENTINEL: 1}},
+                  {"steps": [{"step": "codegen", "exit_code": 10 ** 20}]}),
+                 ([], {"steps": [{"step": "codegen", "exit_code": [1]}]}))
+        for index, (state, report) in enumerate(cases):
+            with self.subTest(index=index):
+                name = self.run_folder("\n".join(stderr) + "\n", "".join(log),
+                                       name=f"b2-run-20261128T19440{index}Z")
+                run_dir = os.path.join(self.logs, name)
+                b1.write_state(run_dir, state)
+                with open(os.path.join(run_dir, "report.json"), "w") as f:
+                    json.dump(report, f)
+                self.assert_lines(self.diagnose(name), (
+                    "  codegen exit status      invalid",
+                    "  binaries loaded          0, expected not known",
+                    "  stage of the failure     modules\n"))
+
+    def test_links_fifos_sockets_and_folders_are_not_read(self):
+        # R01: an output that is a link, a FIFO without a writer, a socket or a folder is
+        # never opened for reading nor waited for, and is left as it is.
         stderr, _ = codegen_case("modules")
-        name = self.run_folder(None, None)
-        run_dir = os.path.join(self.logs, name)
         secret = os.path.join(self.w, "elsewhere.txt")
         self.write_text(secret, "\n".join(stderr) + "\n")
-        os.symlink(secret, os.path.join(run_dir, "codegen.stderr"))
-        os.mkdir(os.path.join(run_dir, "codegen.log"))
-        out = self.diagnose(name)
-        self.assertIn("  codegen.stderr           unreadable", out)
-        self.assertIn("  codegen.log              unreadable", out)
-        self.assertIn("  failure reason           none", out)
+        layouts = ({"codegen.stderr": "link", "codegen.log": "fifo", "codegen.stdout": "socket"},
+                   {"codegen.stderr": "fifo", "codegen.log": "folder",
+                    "codegen.stdout": "dangling link"},
+                   {"codegen.stderr": "socket", "codegen.log": "link", "codegen.stdout": "fifo"})
+        for index, layout in enumerate(layouts):
+            with self.subTest(layout=layout):
+                name = self.run_folder(None, None, stdout=None,
+                                       name=f"b2-run-20261128T19450{index}Z")
+                run_dir = os.path.join(self.logs, name)
+                for file, kind in layout.items():
+                    path = os.path.join(run_dir, file)
+                    if kind == "link":
+                        os.symlink(secret, path)
+                    else:
+                        t1.DiagnoseTest.make_special(self, path, kind)
+                modes = {f: os.lstat(os.path.join(run_dir, f)).st_mode
+                         for f in os.listdir(run_dir)}
+                out = self.diagnose(name)
+                for file in layout:
+                    self.assertIn(f"  {file:<24} not-regular, lines 0", out)
+                self.assert_lines(out, ("  failure reason           none",
+                                        "  failure line             no readable stderr",
+                                        "  stage reached            not known"))
+                self.assertEqual({f: os.lstat(os.path.join(run_dir, f)).st_mode
+                                  for f in os.listdir(run_dir)}, modes)
 
     def test_a_rehearsal_folder_and_other_steps(self):
         name = self.run_folder(None, None, name="b2-rehearse-20261128T193716Z")
@@ -1205,11 +1317,16 @@ class DiagnoseTest(B2Fixture):
             saved = b2.MAX_SCAN
             b2.MAX_SCAN = 64
             try:
-                facts = b2.codegen_diagnosis(root, 2, b2_compare.CODEGEN_SUMMARY)
+                with b1.RunFolder(root) as folder:
+                    facts = b2.codegen_diagnosis(folder, 2, b2_compare.CODEGEN_SUMMARY)
             finally:
                 b2.MAX_SCAN = saved
             self.assertEqual(facts["outputs"]["codegen.stderr"]["kind"], "large")
             self.assertEqual(facts["reason"], "none")
+            self.assertEqual(facts["failure_line"], "none")
+            self.assertEqual(facts["failure_stage"], "unknown")
+            self.assertIn("not excluded: stderr is larger than the scan",
+                          "\n".join(b2.diagnosis_lines(facts, 1)))
 
 
 def real_bwrap():

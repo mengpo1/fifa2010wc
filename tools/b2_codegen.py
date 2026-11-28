@@ -418,29 +418,15 @@ PHASE_LINE = re.compile(r"^  phase  .*: (\w+)$")
 PHASES = ("Register", "Scan", "Discover", "GapFill", "Merge", "Validate", "Write")
 
 
-def read_lines(path):
-    """(kind, lines, not_utf8): the lines of one output, read in binary without following a
-    link, MAX_SCAN bytes at most. kind is absent, unreadable, empty, text, partial (its last
-    line is cut) or large (longer than what was read). The lines are only classified."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
-    except FileNotFoundError:
-        return "absent", [], 0
-    except OSError:
-        return "unreadable", [], 0
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return "unreadable", [], 0
-        with os.fdopen(fd, "rb") as f:
-            fd = None
-            data = f.read(MAX_SCAN + 1)
-    except OSError:
-        return "unreadable", [], 0
-    finally:
-        if fd is not None:
-            os.close(fd)
-    large = len(data) > MAX_SCAN
-    data = data[:MAX_SCAN]
+def read_lines(folder, name):
+    """(kind, lines, not_utf8): the lines of one output of `folder` (a RunFolder of the
+    engine: a regular file only, never a link, a FIFO, a socket or a folder, never waited
+    for), MAX_SCAN bytes at most. kind is absent, unreadable, not-regular, empty, text,
+    partial (its last line is cut) or large (longer than what was read). The lines are
+    only classified."""
+    status, data, large = folder.read(name, MAX_SCAN)
+    if status != "ok":
+        return status, [], 0
     if not data.strip():
         return "empty", [], 0
     kind = "large" if large else "text" if data.endswith(b"\n") else "partial"
@@ -462,24 +448,40 @@ def family_of(text):
     return next((name for name, pattern in FAMILIES if pattern.search(text)), "unclassified")
 
 
-def codegen_diagnosis(run_dir, expected_binaries, summary):
+# PR #36, review 7245422818 (R02): the stage of the failure is known only from one complete
+# Failed line of a complete stderr; anything else is a presumed stage, a hint that is never
+# a proof, or unknown. The stage reached is a lower bound from the markers seen: a marker
+# that is absent proves nothing on a cut stderr, and nothing is known without stderr.
+READABLE = ("text", "partial", "large")
+FAILURE_LINES = {"text": "one, complete", "partial": "one, in a cut stderr",
+                 "large": "one, in a stderr larger than the scan"}
+LATER_STAGES = {"text": "no marker of a later stage on a complete stderr",
+                "partial": "not excluded: stderr is cut",
+                "large": "not excluded: stderr is larger than the scan"}
+PRESUMED_BASES = {
+    "failed-line": "the Failed line of an incomplete stderr",
+    "stderr": "the last message of a known family on stderr, with no progress after it",
+    "log": "the last error of the log, whose order against progress is not known"}
+NO_PRESUMPTION = {"certain": "none: the stage is read on a complete Failed line",
+                  "progress": "none: each message of a known family is followed by progress",
+                  None: "none"}
+
+
+def codegen_diagnosis(folder, expected_binaries, summary):
     """The categories and counts of the codegen outputs of a run folder (see above).
-    `summary` is the pattern of the `Codegen summary` line (address_compare)."""
+    `folder` is a RunFolder; `expected_binaries` an int or None; `summary` the pattern of
+    the `Codegen summary` line (address_compare)."""
     facts = {"outputs": {}}
     texts = {}
     for name in DIAGNOSED_CODEGEN:
-        kind, lines, not_utf8 = read_lines(os.path.join(run_dir, name))
+        kind, lines, not_utf8 = read_lines(folder, name)
         facts["outputs"][name] = {"kind": kind, "lines": len(lines), "not_utf8": not_utf8}
         texts[name] = lines
-    try:
-        facts["app_logs"] = sum(1 for n in os.listdir(run_dir)
-                                if re.fullmatch(r"rexglue_\d+\.log", n))
-    except OSError:
-        facts["app_logs"] = 0
+    facts["app_logs"] = sum(1 for n in folder.names() if re.fullmatch(r"rexglue_\d+\.log", n))
     levels, other_format = {}, 0
     errors = dict.fromkeys(FAMILY_NAMES, 0)
     warnings = dict.fromkeys(FAMILY_NAMES, 0)
-    first_error = None
+    last_log_error = None
     summaries = 0
     for line in texts["codegen.log"]:
         match = LOG_LINE.match(line)
@@ -491,16 +493,16 @@ def codegen_diagnosis(run_dir, expected_binaries, summary):
         if summary.search(message):
             summaries += 1
         if level in ("E", "C"):
-            family = family_of(message)
-            errors[family] += 1
-            first_error = first_error or family
+            last_log_error = family_of(message)
+            errors[last_log_error] += 1
         elif level == "W":
             warnings[family_of(message)] += 1
     markers = dict.fromkeys(MARKER_NAMES, 0)
     phases = dict.fromkeys(PHASES + ("other",), 0)
     stderr_families = dict.fromkeys(FAMILY_NAMES[:-1], 0)
     reasons = []
-    for line in texts["codegen.stderr"]:
+    last_family, last_family_at, last_progress_at = None, -1, -1
+    for index, line in enumerate(texts["codegen.stderr"]):
         failed = FAILED_LINE.match(line)
         if failed:
             reasons.append(failed.group(1))
@@ -508,25 +510,42 @@ def codegen_diagnosis(run_dir, expected_binaries, summary):
         phase = PHASE_LINE.match(line)
         if phase:
             phases[phase.group(1) if phase.group(1) in PHASES else "other"] += 1
+            last_progress_at = index
             continue
         marker = next((name for name, pattern in MARKERS if pattern.search(line)), None)
         if marker:
             markers[marker] += 1
+            last_progress_at = index
             continue
         family = family_of(line)
         if family != "unclassified":
             stderr_families[family] += 1
-            if not texts["codegen.log"] and first_error is None:
-                first_error = family  # no log: stderr holds the same messages
-    reason, stage, status = "none", None, None
+            last_family, last_family_at = family, index
+    stderr_kind = facts["outputs"]["codegen.stderr"]["kind"]
+    readable = stderr_kind in READABLE
+    reason, reason_stage, status = "none", None, None
     if len(reasons) > 1:
         reason = "several"
     elif reasons:
-        reason, stage = next(((rid, st) for rid, st, pattern in REASONS
-                              if pattern.search(reasons[0])), ("unknown", None))
+        reason, reason_stage = next(((rid, st) for rid, st, pattern in REASONS
+                                     if pattern.search(reasons[0])), ("unknown", None))
         code = STATUS_CODE.search(reasons[0])
         if code:
             status = STATUS_NAMES.get(int(code.group(1), 16), "other")
+    failure_line = ("no readable stderr" if not readable else "several" if len(reasons) > 1
+                    else FAILURE_LINES[stderr_kind] if reasons else "none")
+    # The three categories: read on one complete Failed line, presumed, or unknown.
+    failure, presumed, basis = "unknown", None, None
+    if reason_stage and failure_line == "one, complete":
+        failure, basis = reason_stage, "certain"
+    elif reason_stage:
+        presumed, basis = reason_stage, "failed-line"
+    elif last_family is not None and last_progress_at > last_family_at:
+        basis = "progress"
+    elif last_family is not None:
+        presumed, basis = FAMILY_STAGE.get(last_family), "stderr"
+    elif not readable and last_log_error in FAMILY_STAGE:
+        presumed, basis = FAMILY_STAGE[last_log_error], "log"
     reached = "none"
     for name, at in (("banner", "start"), ("project-header", "manifest"),
                      ("recompiling", "inputs"), ("runtime-modules", "runtime"),
@@ -539,13 +558,19 @@ def codegen_diagnosis(run_dir, expected_binaries, summary):
         reached = "write"
     if markers["project-phase"] or markers["done"] or summaries:
         reached = "finish"
-    failure = stage or FAMILY_STAGE.get(first_error) or "unknown"
+    if reached == "none":
+        reached = "none seen" if readable else "not known"
+    else:
+        reached = f"at least {reached}"
     facts.update(log_levels=levels, log_other_format=other_format, log_errors=errors,
                  log_warnings=warnings, stderr_families=stderr_families, markers=markers,
-                 phases=phases, failure_lines=len(reasons), reason=reason, reason_stage=stage,
-                 status=status, summaries=summaries,
-                 binaries=(markers["binary-info"], expected_binaries), reached=reached,
-                 failure_stage=failure)
+                 phases=phases, failure_lines=len(reasons), reason=reason,
+                 reason_stage=reason_stage, status=status, summaries=summaries,
+                 failure_line=failure_line,
+                 binaries=(markers["binary-info"] if readable else None, expected_binaries),
+                 reached=reached,
+                 later_stages=LATER_STAGES.get(stderr_kind, "not known: no readable stderr"),
+                 failure_stage=failure, presumed_stage=presumed, presumed_basis=basis)
     return facts
 
 
@@ -553,10 +578,32 @@ def diagnosis_lines(facts, exit_code):
     """The lines of a codegen diagnosis: fixed names and counts only."""
     def counts(table):
         return ", ".join(f"{k} {v}" for k, v in table.items())
-    valid = isinstance(exit_code, int) and not isinstance(exit_code, bool)
+    if exit_code is None:
+        shown_exit = "absent"
+    elif isinstance(exit_code, int) and not isinstance(exit_code, bool) \
+            and -255 <= exit_code <= 255:
+        shown_exit = exit_code
+    else:
+        shown_exit = "invalid"
+    seen, expected = facts["binaries"]
+    if seen is None:
+        binaries = f"not known, {expected} expected" if expected else "not known"
+    else:
+        binaries = f"{seen} of {expected}" if expected else f"{seen}, expected not known"
+    if facts["presumed_stage"]:
+        presumed = (f"{facts['presumed_stage']}, from {PRESUMED_BASES[facts['presumed_basis']]}"
+                    "; a hint, not a proof")
+    else:
+        presumed = NO_PRESUMPTION.get(facts["presumed_basis"], "none")
+    if facts["failure_stage"] != "unknown":
+        stage = f"{facts['failure_stage']} (from the Failed line)"
+    elif facts["presumed_stage"]:
+        stage = f"unknown (presumed {facts['presumed_stage']}: a hint, not a proof)"
+    else:
+        stage = "unknown"
     lines = ["codegen outputs: fixed categories and counts; no line, path, address, value or "
              "hash is shown",
-             f"  {'codegen exit status':<24} {exit_code if valid else 'absent'}"]
+             f"  {'codegen exit status':<24} {shown_exit}"]
     for name in DIAGNOSED_CODEGEN:
         out = facts["outputs"][name]
         lines.append(f"  {name:<24} {out['kind']}, lines {out['lines']}, not UTF-8 "
@@ -572,15 +619,18 @@ def diagnosis_lines(facts, exit_code):
         f"  {'stderr markers':<24} {counts(facts['markers'])}",
         f"  {'analysis phases':<24} {counts(facts['phases'])}",
         f"  {'failure lines':<24} {facts['failure_lines']}",
+        f"  {'failure line':<24} {facts['failure_line']}",
         f"  {'failure reason':<24} {facts['reason']}"
         + (f" (stage {facts['reason_stage']})" if facts["reason_stage"] else "")
         + (f", status {facts['status']}" if facts["status"] else ""),
         f"  {'codegen summary lines':<24} {facts['summaries']}",
-        f"  {'binaries loaded':<24} {facts['binaries'][0]} of {facts['binaries'][1]}",
+        f"  {'binaries loaded':<24} {binaries}",
         f"  {'stage reached':<24} {facts['reached']}",
+        f"  {'later stages':<24} {facts['later_stages']}",
         f"  {'stage of the failure':<24} {facts['failure_stage']}",
-        f"codegen diagnosis: stage {facts['failure_stage']}, reason {facts['reason']}; the "
-        "cause is not known from these outputs",
+        f"  {'presumed stage':<24} {presumed}",
+        f"codegen diagnosis: stage {stage}, reason {facts['reason']}; the cause is not known "
+        "from these outputs",
     ]
     return lines
 
@@ -1247,12 +1297,13 @@ def make_profile(engine, compare, project):
         def result(self, results):
             return results or None
 
-        def diagnose_lines(self, ctx, run_dir, state, steps):
+        def diagnose_lines(self, ctx, folder, state, steps):
             """Where a codegen run stopped, read only: see codegen_diagnosis."""
-            if not os.path.basename(run_dir).startswith("b2-run-"):
+            if not folder.name.startswith("b2-run-"):
                 return ["codegen outputs: none in a rehearsal folder"]
-            facts = codegen_diagnosis(run_dir, len(state.get("binaries") or []) or 2,
-                                      compare.CODEGEN_SUMMARY)
+            binaries = state.get("binaries")
+            expected = len(binaries) if isinstance(binaries, list) and binaries else None
+            facts = codegen_diagnosis(folder, expected, compare.CODEGEN_SUMMARY)
             return diagnosis_lines(facts, (steps.get(RUN_STEP) or {}).get("exit_code"))
 
         def summary_lines(self, ctx, figures):

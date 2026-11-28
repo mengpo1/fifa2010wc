@@ -630,6 +630,8 @@ in
           test_a_crash_refused_by_bubblewrap_is_categorized \
           test_the_owner_rehearsal_reads_as_crashes_not_started \
           test_outputs_are_categories_never_text \
+          test_special_files_are_never_read_nor_waited_for \
+          test_unexpected_json_gives_fixed_lines_never_a_traceback \
           test_a_valid_closure_is_checked_and_reported test_absent_closure_refuses_everything \
           test_invalid_closure_is_refused_before_anything_starts \
           test_missing_dependency_is_refused_before_anything_starts test_sandbox_blockers \
@@ -884,7 +886,9 @@ in
           test_g3_is_checked_at_each_prepare \
           test_each_stage_of_a_failure_is_named test_markers_phases_and_families_are_counted \
           test_a_success_reads_as_finished test_missing_partial_and_unknown_outputs \
-          test_a_link_or_a_folder_is_not_read test_a_rehearsal_folder_and_other_steps \
+          test_links_fifos_sockets_and_folders_are_not_read \
+          test_an_error_followed_by_progress_is_not_taken_for_the_failure \
+          test_state_and_report_of_unexpected_types test_a_rehearsal_folder_and_other_steps \
           test_the_scan_is_bounded
         cat "$out/sandbox-mode.txt"
         B=${b2-codegen}/bin/fifa2010wc-b2-codegen
@@ -1075,9 +1079,10 @@ in
         [ -z "$(ls /dev/shm | grep xenia_memory || true)" ] \
           || { echo "a guest memory object is left in /dev/shm"; exit 1; }
 
-        # diagnose (issue #32, comment 7244754494): read only, on the run folder the real
-        # codegen left. It must name the stage of its failure, show no path, address or
-        # value, and write nothing.
+        # diagnose (issue #32, comment 7244754494; PR #36, review 7245422818): read only, on
+        # the run folder the real codegen left. It must read the stage of its failure on the
+        # one complete Failed line, give the stage reached as a lower bound, show no path,
+        # address or value, and write nothing.
         touch "$TMPDIR/diagnose.marker"
         b2 diagnose --run-folder "$(basename "$run")" > "$out/4-diagnose.txt" \
           || { cat "$out/4-diagnose.txt"; exit 1; }
@@ -1085,10 +1090,13 @@ in
         for line in "  codegen exit status      1" \
                     "  failure reason           entry-load (stage modules), status NOT_IMPLEMENTED" \
                     "  log errors by family     manifest 0, runtime 0, modules 1, analysis 0, write 0, unclassified 0" \
+                    "  failure line             one, complete" \
                     "  binaries loaded          0 of 2" \
-                    "  stage reached            runtime" \
+                    "  stage reached            at least runtime" \
+                    "  later stages             no marker of a later stage on a complete stderr" \
                     "  stage of the failure     modules" \
-                    "codegen diagnosis: stage modules, reason entry-load; the cause is not known from these outputs"; do
+                    "  presumed stage           none: the stage is read on a complete Failed line" \
+                    "codegen diagnosis: stage modules (from the Failed line), reason entry-load; the cause is not known from these outputs"; do
           grep -qxF "$line" "$out/4-diagnose.txt" || { echo "diagnose lacks: $line"; exit 1; }
         done
         if grep -qE -e "/" -e "0x" -e "[0-9A-Fa-f]{8}" -e "xex|wc2010|game:" "$out/4-diagnose.txt"; then

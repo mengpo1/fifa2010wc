@@ -1,6 +1,8 @@
 # Étape B2 — diagnostic de l'échec du premier essai réel
 
 > Mandat de l'orchestrateur : [ticket #32, commentaire 7244754494](https://github.com/mengpo1/fifa2010wc/issues/32#issuecomment-7244754494).
+> Revue : [PR #36, commentaire 7245422818](https://github.com/mengpo1/fifa2010wc/pull/36#issuecomment-7245422818)
+> (R01 à R03 : lecture non bloquante, stade certain ou présumé, lecteurs du moteur).
 > **Diagnostic rétrospectif local, en lecture seule**, sur le dossier d'exécution que le
 > porteur a gardé. Il ne relance aucune génération, ne modifie aucune configuration
 > privée et ne supprime aucune preuve.
@@ -40,10 +42,33 @@ ne donne que des catégories fixes. Il couvre :
 **Il ne regarde pas les sorties de `codegen`.** Plutôt qu'une nouvelle commande, le
 moteur gagne un point d'extension : chaque profil peut ajouter ses lignes au diagnostic
 (`Profile.diagnose_lines`).
-- B1 n'en ajoute aucune : son diagnostic est inchangé, et ses tests passent.
+- B1 n'en ajoute aucune. Ses lignes sont les mêmes, sauf pour un fichier qui n'est pas
+  un fichier ordinaire ou un JSON inattendu (ci-dessous).
 - B2 y ajoute le diagnostic de `codegen` (§4), pour un dossier `b2-run-…`. Pour un dossier
   `b2-rehearse-…`, il dit seulement qu'il n'y a pas de sortie de `codegen`.
 - `diagnose` refuse le dossier d'un autre profil.
+
+**Lecture du dossier, pour tous les profils** (R01 et R03 de la revue) : le moteur lit
+tout ce que `diagnose` lit, B1 compris, par un même lecteur (`RunFolder`) :
+- le dossier d'exécution est ouvert une fois, sans suivre de lien ; un lien à sa place est
+  refusé (« no such run folder ») ;
+- chaque fichier est lu relativement à ce dossier, et seulement s'il est un fichier
+  ordinaire :
+  - `lstat` avant l'ouverture ;
+  - ouverture avec `O_NOFOLLOW`, `O_NONBLOCK` et `O_NOCTTY` ;
+  - `fstat` après, sur le même inode ;
+  - fermeture dans tous les cas.
+- Un lien, même cassé, une FIFO sans écrivain, une socket, un périphérique ou un dossier
+  est `not-regular` : il n'est ni lu, ni attendu, ni modifié ;
+- chaque lecture est bornée : 64 Kio pour les sorties des plantages synthétiques, 64 Mio
+  pour celles de `codegen`, pour `state.json` et pour `report.json` ;
+- `state.json` et `report.json` sont lus en JSON, puis leurs types sont vérifiés avant
+  tout usage. Un JSON trop profond, qui n'est pas de l'UTF-8 ou d'une autre structure
+  donne une ligne fixe (`state invalid`, `report large`…). Chaque fait passe par les
+  validateurs du résumé ; un validateur qui échoue rend `invalid` ;
+- une erreur inattendue donne une seule ligne fixe, avec le seul nom de la classe
+  d'erreur, et le code de sortie 1. Aucune trace d'appel n'est affichée : elle pourrait
+  citer une valeur du dossier.
 
 ## 3. Comment `rexglue codegen` sort avec le code 1
 
@@ -89,26 +114,40 @@ Des noms fixes et des nombres, rien d'autre :
 
 | Ligne | Contenu |
 |---|---|
-| `codegen exit status` | Le code de l'étape `codegen` de `report.json` |
-| `codegen.stdout`, `codegen.stderr`, `codegen.log` | État du fichier (`absent`, `unreadable`, `empty`, `text`, `partial` si la dernière ligne est coupée, `large` au-delà de 64 Mio lus), nombre de lignes, lignes qui ne sont pas de l'UTF-8 |
+| `state`, `report` | Seulement si `state.json` ou `report.json` n'est pas lisible tel quel : `absent`, `unreadable`, `not-regular`, `large` ou `invalid` (lignes du moteur) |
+| `codegen exit status` | Le code de l'étape `codegen` de `report.json` : un entier de -255 à 255, `absent` ou `invalid` |
+| `codegen.stdout`, `codegen.stderr`, `codegen.log` | État du fichier (`absent`, `unreadable`, `not-regular`, `empty`, `text`, `partial` si la dernière ligne est coupée, `large` au-delà de 64 Mio lus), nombre de lignes, lignes qui ne sont pas de l'UTF-8 |
 | `app log files` | Nombre de journaux `rexglue_NNN.log` du dossier |
 | `log levels` | Nombre de lignes du journal par niveau, et lignes d'un autre format |
 | `log errors by family`, `log warnings by family` | Lignes `E` et `W` du journal, par famille de messages des sources : `manifest`, `runtime`, `modules`, `analysis`, `write`, `unclassified` |
 | `stderr lines by family` | Les mêmes familles, sur stderr, quel que soit le niveau |
 | `stderr markers` | Bannière, en-tête du projet, « Recompiling », bibliothèques chargées, mémoire de l'invité, fiches de binaire, début et fin de module, phases de projet, « Done in » |
 | `analysis phases` | Lignes `phase` par nom de phase, `other` pour un autre nom |
-| `failure lines`, `failure reason` | Nombre de lignes « Failed: » ; l'identifiant de la raison, son stade, et pour un module le **nom** du statut (`NOT_IMPLEMENTED`…), jamais son code |
+| `failure lines` | Nombre de lignes « Failed: » sur stderr |
+| `failure line` | `one, complete` (une seule ligne, sur un stderr complet), `one, in a cut stderr`, `one, in a stderr larger than the scan`, `several`, `none`, ou `no readable stderr` |
+| `failure reason` | L'identifiant de la raison, son stade, et pour un module le **nom** du statut (`NOT_IMPLEMENTED`…), jamais son code ; `unknown`, `several` ou `none` sinon |
 | `codegen summary lines` | Lignes « Codegen summary » du journal |
-| `binaries loaded` | Fiches de binaire sur stderr, sur le nombre de binaires du manifeste |
-| `stage reached` | Le dernier stade dont stderr montre le début |
-| `stage of the failure` | Le stade de la raison ; sans raison reconnue, celui de la première erreur du journal (ou de stderr sans journal) ; sinon `unknown` |
+| `binaries loaded` | Fiches de binaire sur stderr, sur le nombre de binaires de `state.json` ; `not known` sans stderr lisible, `expected not known` sans liste de binaires |
+| `stage reached` | Une **borne inférieure** : `at least <stade>`, le dernier stade dont stderr montre le début ; `none seen` si stderr n'en montre aucun ; `not known` sans stderr lisible |
+| `later stages` | Ce que vaut l'absence d'un marqueur plus tardif : `no marker of a later stage on a complete stderr`, `not excluded: stderr is cut`, `not excluded: stderr is larger than the scan`, `not known: no readable stderr` |
+| `stage of the failure` | Le stade de la raison, **seulement** si elle est reconnue sur une seule ligne « Failed: » d'un stderr complet ; sinon `unknown` |
+| `presumed stage` | Sinon, un **indice** : le stade d'une ligne « Failed: » d'un stderr incomplet ; ou celui du dernier message d'une famille connue sur stderr, si aucune progression ne le suit ; ou, sans stderr lisible, celui de la dernière erreur du journal. Toujours suivi de « a hint, not a proof ». `none` sinon, avec la raison : stade déjà lu sur la ligne « Failed: », ou chaque message d'une famille suivi d'une progression |
+| dernière ligne | `stage <stade> (from the Failed line)`, `stage unknown (presumed <stade>: a hint, not a proof)` ou `stage unknown`, la raison, et « the cause is not known from these outputs » |
+
+**Pourquoi trois catégories** (R02) : une erreur peut ne pas être fatale. Une erreur
+précoce suivie d'une progression n'est donc jamais le stade de l'échec, ni même un
+indice. Une ligne coupée ne prouve rien : elle ne donne qu'un indice. L'absence d'un
+marqueur ne prouve la non-atteinte d'un stade que sur un stderr complet, et même alors
+dans les limites des familles connues (§5.1).
 
 **Garanties de non-divulgation** [V, tests §7] :
 - aucune ligne n'est recopiée ;
 - aucun chemin, aucune adresse, aucun code de statut, aucun nom de module ou de projet,
   aucune empreinte : seuls des identifiants de la liste fixe et des entiers ;
-- les fichiers sont lus sans suivre de lien, 64 Mio au plus chacun ; un lien ou un dossier
-  est `unreadable`, jamais lu ;
+- les fichiers sont lus par `RunFolder` (§2) : jamais un lien, une FIFO, une socket, un
+  périphérique ou un dossier, jamais au-delà de la borne ;
+- `state.json` et `report.json` sont vérifiés avant usage ; une erreur inattendue ne montre
+  aucune trace d'appel ;
 - `diagnose` n'écrit rien et ne lance rien.
 
 ## 5. Ce que le diagnostic ne dit pas
@@ -124,7 +163,23 @@ Des noms fixes et des nombres, rien d'autre :
   `inputs` et `modules`, avec deux statuts. Le stade `runtime` y a été atteint, sans
   échec. Les autres formats viennent des sources, et ne sont essayés qu'avec des sorties
   synthétiques.
-- Une raison coupée garde son stade, mais pas un statut perdu.
+- Une raison coupée ne donne qu'un **stade présumé**. Un statut perdu dans la coupure
+  n'est pas deviné.
+- **L'indice** n'est pas une preuve :
+  - il repose sur l'ordre des lignes de stderr, où ReXGlue écrit aussi les messages
+    d'information, sans leur niveau ;
+  - un message d'information peut appartenir à une famille, et compter pour l'indice ;
+  - sans stderr lisible, l'indice tiré du journal ne sait rien de l'ordre des erreurs par
+    rapport à la progression.
+- **Protections hors du périmètre de `diagnose`**, non changées ici :
+  - les lecteurs de `run` et `resume` (`read_state`, et `output_kind` dans l'étape
+    `core-probe`) lisent des fichiers que l'outil a créés lui-même pendant l'exécution ;
+  - seul le dossier d'exécution est ouvert sans suivre de lien. Le dossier privé et
+    `logs/` sont ceux que `prepare` contrôle (`private-tree`) ; `diagnose` ne les
+    recontrôle pas ;
+  - un périphérique est refusé par `lstat` avant toute ouverture. Seul un remplacement
+    entre `lstat` et l'ouverture pourrait en ouvrir un, sans le lire et sans attendre
+    (`O_NONBLOCK`, `O_NOCTTY`).
 - Les messages réels du porteur sont inconnus [I]. Le diagnostic les classe sur sa
   machine ; seul son résultat, après CP-5, en sort.
 
@@ -183,22 +238,48 @@ génération :
   - fichier qui n'est pas un XEX ;
   - en-tête XEX2 invalide ;
   - journal impossible à créer.
-- **Tests** (`tools/test_b2_codegen.py`, `DiagnoseTest`, 7 tests), sur des sorties
+- **Tests de B2** (`tools/test_b2_codegen.py`, `DiagnoseTest`, 9 tests), sur des sorties
   synthétiques à ces formats, avec des chemins, des adresses et des valeurs sentinelles qui
-  ne doivent jamais apparaître :
-  - chaque stade d'échec nommé, avec sa raison et son statut ;
+  ne doivent jamais apparaître. Chaque appel est borné par un délai : une lecture qui
+  attendrait échoue au lieu de bloquer.
+  - chaque stade d'échec lu sur une ligne « Failed: » complète, avec sa raison et son
+    statut ;
   - marqueurs, phases et familles comptés ;
-  - un succès lu comme `finish` ;
-  - sorties absentes, coupées, non UTF-8, d'un autre format, raison inconnue, plusieurs
-    raisons, rien du tout ;
-  - un lien et un dossier non lus ;
+  - un succès lu comme `at least finish`, sans stade d'échec ;
+  - sorties absentes, coupées, non UTF-8, d'un autre format ; raison inconnue, plusieurs
+    raisons, rien du tout :
+    - stderr coupé : stade présumé seulement ;
+    - pas de journal : le stade reste lu sur stderr ;
+    - pas de stderr : stade atteint `not known`, indice tiré du journal ;
+    - journal coupé : comptes gardés, indice seulement ;
+  - une erreur précoce suivie d'une progression, puis un arrêt sans ligne « Failed: » :
+    stade `unknown`, aucun indice ; une dernière erreur sans progression après elle :
+    indice seulement ;
+  - liens, liens cassés, FIFO sans écrivain, sockets et dossiers : `not-regular`, ni lus
+    ni attendus, laissés tels quels ;
+  - `state.json` et `report.json` de types inattendus : mots fixes ;
   - dossier de répétition, dossiers d'un autre profil refusés ;
-  - lecture bornée.
+  - lecture bornée : au-delà, `later stages` ne l'exclut pas.
+- **Tests de B1** (`tools/test_b1_extract.py`, `DiagnoseTest`, 2 nouveaux tests) :
+  - sorties, `state.json` et `report.json` en lien, lien cassé, FIFO, socket ou dossier :
+    `not-regular`, sans attente et sans modification ;
+  - JSON en liste, `steps` d'un autre type, pas du JSON, pas de l'UTF-8, trop profond,
+    trop grand, vide ; étapes et faits de types inattendus : lignes fixes, jamais de trace
+    d'appel ;
+  - un dossier d'exécution qui est un lien est refusé.
+- **Régression de B1** : ses autres tests de `diagnose` passent sans changement.
+- **Avant la correction**, ces tests échouaient :
+  - une FIFO bloquait `diagnose` jusqu'au délai de 60 s, pour B1 comme pour B2 ;
+  - un JSON trop profond, des `steps` qui ne sont pas une liste ou un nom d'étape en
+    liste donnaient une trace d'appel ;
+  - une erreur précoce non fatale donnait `stage of the failure manifest`.
 - **Contrôle Nix `b2-codegen-selftest`** : après le vrai `codegen`, qui échoue sur les
-  modules synthétiques, la commande empaquetée `diagnose` doit donner
-  `entry-load (stage modules), status NOT_IMPLEMENTED`, `stage reached runtime`, ne
-  montrer ni chemin, ni adresse, ni nom, ni valeur, et ne rien écrire.
-- **Les tests de B1** passent : son diagnostic est inchangé.
+  modules synthétiques, la commande empaquetée `diagnose` doit donner :
+  - `entry-load (stage modules), status NOT_IMPLEMENTED`, sur `one, complete` ;
+  - `stage reached at least runtime` ;
+  - `stage of the failure modules`, sans stade présumé.
+
+  Elle ne doit montrer ni chemin, ni adresse, ni nom, ni valeur, et ne rien écrire.
 
 ## 8. Ce qui suit
 
