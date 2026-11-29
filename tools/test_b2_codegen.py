@@ -957,10 +957,19 @@ class RunTest(B2Fixture):
                 break
             time.sleep(0.1)
         self.assertIsNotNone(record_file, "codegen did not start")
+        # The supervisor records the sandbox in state.json right after starting it, and the
+        # fake codegen inside it can write its record first: wait for both before the kill,
+        # as the B1 test does, or the kill can come before the record.
+        state = None
+        while time.monotonic() < deadline:
+            state = b1.read_state(self.run_dirs()[0])
+            if state and state.get("phase") == "extracting" and state.get("bwrap_pid"):
+                break
+            time.sleep(0.1)
+        self.assertTrue(state and state.get("bwrap_pid"), "the sandbox was not recorded")
         proc.kill()
         proc.communicate()
         name = os.path.basename(self.run_dirs()[0])
-        state = b1.read_state(self.run_dirs()[0])
         self.assertEqual(self.tool("prepare"), 1)
         self.assertIn("finding incomplete-run", self.output)
         os.kill(state["bwrap_pid"], 9)
@@ -1056,9 +1065,9 @@ def codegen_case(stage):
     raise ValueError(stage)
 
 
-class DiagnoseTest(B2Fixture):
-    """Issue #32, comment 7244754494: a read-only diagnosis of a B2 run folder, in fixed
-    categories and counts; never a line, a path, an address, a value or a hash."""
+class DiagnoseFixture(B2Fixture):
+    """The helpers of the diagnosis tests: a run folder, a diagnosis that must write and
+    record nothing and disclose nothing."""
 
     def run_folder(self, stderr=None, log=None, stdout="", exit_code=1, extra=None,
                    name="b2-run-20261128T194208Z"):
@@ -1101,6 +1110,11 @@ class DiagnoseTest(B2Fixture):
                           "default.xex", "fifadllzf", "game:", "Title ID"):
             self.assertNotIn(forbidden, text)
         self.assertIsNone(re.search(r"\b[0-9A-Fa-f]{8}\b", text), text)
+
+
+class DiagnoseTest(DiagnoseFixture):
+    """Issue #32, comment 7244754494: a read-only diagnosis of a B2 run folder, in fixed
+    categories and counts; never a line, a path, an address, a value or a hash."""
 
     def test_each_stage_of_a_failure_is_named(self):
         cases = (("not-a-manifest", "start", "manifest", "not-a-manifest", None),
@@ -1327,6 +1341,346 @@ class DiagnoseTest(B2Fixture):
             self.assertEqual(facts["failure_stage"], "unknown")
             self.assertIn("not excluded: stderr is larger than the scan",
                           "\n".join(b2.diagnosis_lines(facts, 1)))
+
+
+def millicode_case(address, target="fifadllzf"):
+    """(stderr lines, log lines) of a run whose second module fails in Register on a
+    [functions] entry at a millicode helper (phase_register.cpp:698-704,
+    project_recompiler.cpp:549), in the formats of ReXGlue v0.11.0."""
+    phases = [f"  phase  default.xex: {p}" for p in
+              ("Register", "Scan", "Discover", "GapFill", "Merge", "Validate")]
+    return (HEADER + RUNTIME_LINES + BINARY + BINARY + ["  start  default.xex"] + phases
+            + ["  start  fifadllzf.xex", "  phase  fifadllzf.xex: Register",
+               f"Failed: function 0x{address} is millicode, which no config entry may "
+               "replace (after 30.0s)"],
+            [log_line("I", "system", RUNTIME_LINES[2]),
+             log_line("E", "codegen", f"Analysis failed for '{target}'")])
+
+
+class LocateTest(DiagnoseFixture):
+    """Issue #32, comment 7254346243: for a millicode-config reason, diagnose finds, read
+    only, the consumed [functions] entries at its address and names their provenance
+    under fixed identifiers; never an address, a key, a name, a path, a value or a hash."""
+
+    ADDRESS = "82100080"  # TEST_CONFIG: the one entry of config/fifadllzf.toml
+
+    def config(self, name):
+        return os.path.join(self.project, "config", name)
+
+    def millicode_folder(self, address=None, name="b2-run-20261129T100000Z", log=True,
+                         cut=False, record=True):
+        stderr, log_lines = millicode_case(address or self.ADDRESS)
+        text = "\n".join(stderr) + "\n"
+        name = self.run_folder(text[:-15] if cut else text,
+                               "".join(log_lines) if log else "", name=name)
+        if record:
+            b1.write_state(os.path.join(self.logs, name), {
+                "tool_version": b2.VERSION, "command": "run", "phase": "complete",
+                "binaries": [{}, {}],
+                "config_digest": b2.inventory(b1, os.path.join(self.project, "config"))
+                ["digest"],
+                "manifest_sha256": b2.file_sha256(self.manifest)})
+        return name
+
+    def edit_manifest(self, module_includes=None, entry_includes=None, top=""):
+        text = read_text(self.manifest)
+        if module_includes is not None:
+            text = text.replace('includes = ["config/fifadllzf.toml"]',
+                                f"includes = {json.dumps(module_includes)}", 1)
+        if entry_includes is not None:
+            text = text.replace('includes = ["config/default.toml"]',
+                                f"includes = {json.dumps(entry_includes)}", 1)
+        with open(self.manifest, "w") as f:
+            f.write(top + text)
+
+    def test_the_entry_of_a_millicode_reason_is_located(self):
+        out = self.diagnose(self.millicode_folder())
+        self.assert_lines(out, (
+            "  failure reason           millicode-config (stage analysis)\n",
+            "  stage of the failure     analysis\n",
+            "config correlation: read only; no address, key, name, path, value or hash is "
+            "shown",
+            "  address of the reason    read, aligned\n",
+            "  configuration since run  unchanged (manifest, inventory and files read)\n",
+            "  failing binary           module 1, from the log line and the phase counts, "
+            "which agree\n",
+            "  correlation with run     established\n",
+            "  module 1 entries         1 consumed; by provenance include 1 1;",
+            "  at the address           entrypoint 0, module 1 1, shared 0\n",
+            "  entry 1                  module 1, include 1 (depth 1), fields none, other keys "
+            "0, no name, no autofix marker in its file, canonical key\n",
+            "correlation: one consumed entry of module 1 is at the address of the reason, in "
+            "its include 1. Other entries at millicode addresses, if any, are not known from "
+            "these outputs"))
+
+    def test_provenances_layers_and_the_entry_in_effect(self):
+        # Several layers at the same address: a nested include, the autofix section of
+        # the module's file, a pointer list, the entrypoint's file and the shared layer.
+        address = "82100100"
+        seed = f'0x{address} = {{ name = "sub_{address}" }}\n'
+        os.mkdir(self.config("sub"), 0o700)
+        for name, text in (
+                ("opts.toml", 'includes = ["sub/nested.toml"]\ncr_as_local = true\n'),
+                (os.path.join("sub", "nested.toml"), "[functions]\n" + seed),
+                ("fifadllzf.toml", "[functions]\n0x82100080 = {}\n# --- autofix ---\n" + seed),
+                ("ptr.toml", "[functions]\n" + seed + '0x82100200 = { name = "x" }\n'),
+                ("default.toml", "[functions]\n0x82000010 = {}\n0x82000020 = {}\n" + seed),
+                ("shared.toml", "[functions]\n" + seed)):
+            with open(self.config(name), "w") as f:
+                f.write(text)
+        self.edit_manifest(["config/opts.toml", "config/fifadllzf.toml", "config/ptr.toml"],
+                           top='includes = ["config/shared.toml"]\n')
+        out = self.diagnose(self.millicode_folder(address))
+        self.assert_lines(out, (
+            "  module 1 entries         5 consumed; by provenance include 1.1 1, include 2 2, "
+            "include 3 2; after an autofix marker 1; named sub_<its address> 3; with size, "
+            "end or parent 0; non-canonical keys 0; refused keys 0\n",
+            "  entrypoint entries       3 consumed; by provenance include 1 3;",
+            "  shared entries           1 consumed, merged into a module only when inside its "
+            "image\n",
+            "  at the address           entrypoint 1, module 1 3, shared 1\n",
+            "  entry 1                  entrypoint, include 1 (depth 1)",
+            "  entry 2                  module 1, include 1.1 (depth 2), fields name, other "
+            "keys 0, a name of the form sub_<its address>, no autofix marker in its file",
+            "  entry 3                  module 1, include 2 (depth 1), fields name, other keys "
+            "0, a name of the form sub_<its address>, after the autofix marker, canonical key",
+            "  entry 4                  module 1, include 3 (depth 1)",
+            "  entry 5                  shared, include 1 (depth 1)",
+            "  correlation with run     established\n",
+            "correlation: 3 consumed entries of module 1 are at the address of the reason; "
+            "the last one loaded, in its include 3, is in effect; the shared one is not "
+            "merged over it (the module keeps its own entry); 1 entry of another binary is "
+            "at it too."))
+
+    def test_keys_and_entries_are_read_as_codegen_reads_them(self):
+        # std::stoul after an optional 0x: no prefix, leading zeros and bits above 32 give
+        # the same address; an entry codegen refuses while loading is no entry.
+        with open(self.config("fifadllzf.toml"), "w") as f:
+            f.write("[functions]\n"
+                    "0x82100080 = { size = 8, end = 0x82100200 }\n"
+                    '"0X82100080" = 5\n'
+                    "0x0082100080 = { end = 0x82100000 }\n"
+                    '82100080 = { name = "elsewhere", share_registers = true, note = 1 }\n'
+                    "0x182100080 = {}\n"
+                    "0xZZ = {}\n")
+        out = self.diagnose(self.millicode_folder())
+        self.assert_lines(out, (
+            "  module 1 entries         2 consumed; by provenance include 1 2; after an "
+            "autofix marker 0; named sub_<its address> 0; with size, end or parent 0; "
+            "non-canonical keys 2; refused keys 4\n",
+            "  at the address           entrypoint 0, module 1 2, shared 0\n",
+            "  entry 1                  module 1, include 1 (depth 1), fields name, "
+            "share_registers, other keys 1, another name, no autofix marker in its file, "
+            "non-canonical key\n",
+            "  entry 2                  module 1, include 1 (depth 1), fields none, other keys "
+            "0, no name, no autofix marker in its file, non-canonical key\n",
+            "correlation: 2 consumed entries of module 1 are at the address of the reason; "
+            "the last one loaded, in its include 1, is in effect."))
+        self.assertNotIn("elsewhere", out)
+
+    def test_the_configuration_is_read_with_the_protections(self):
+        # Links, a FIFO without a writer, a folder, a path outside config/ and a link on the
+        # way are never read nor waited for, and are left as they are.
+        secret = os.path.join(self.w, "elsewhere.toml")
+        self.write_text(secret, f"[functions]\n0x{self.ADDRESS} = {{ name = \"{SENTINEL}\" }}\n")
+        os.symlink(secret, self.config("link.toml"))
+        os.mkfifo(self.config("fifo.toml"), 0o600)
+        os.mkdir(self.config("dir.toml"), 0o700)
+        os.symlink(os.path.dirname(secret), self.config("sublink"))
+        self.edit_manifest(["config/fifadllzf.toml", "config/link.toml", "config/fifo.toml",
+                            "config/dir.toml", "config/sublink/elsewhere.toml",
+                            "config/missing.toml", "../outside.toml", "/abs.toml"])
+        modes = {n: os.lstat(self.config(n)).st_mode for n in os.listdir(self.config(""))}
+        out = self.diagnose(self.millicode_folder())
+        self.assert_lines(out, (
+            "  includes not read        absent 1, not-a-relative-path 1, not-regular 4, "
+            "outside-config 1\n",
+            "  configuration since run  not known: project config holds an unreadable or "
+            "special entry\n",
+            "  at the address           entrypoint 0, module 1 1, shared 0\n",
+            "  correlation with run     not established: includes not read, configuration "
+            "not shown to be the run's\n",
+            "correlation: not established; in the files read now, 1 entry of module 1 and 0 "
+            "shared are at the address of the reason; no conclusion on which entry the run "
+            "consumed or which one was in effect."))
+        self.assertEqual({n: os.lstat(self.config(n)).st_mode
+                          for n in os.listdir(self.config(""))}, modes)
+        # A manifest that is a FIFO, then a project folder that is a link.
+        name = self.millicode_folder(name="b2-run-20261129T100001Z")
+        os.rename(self.manifest, self.manifest + ".kept")
+        os.mkfifo(self.manifest, 0o600)
+        out = self.diagnose(name)
+        self.assert_lines(out, (
+            "  configuration since run  not known: the manifest is not-regular\n",
+            "  manifest                 not-regular\n",
+            "correlation: not established, the manifest is not readable"))
+        os.unlink(self.manifest)
+        os.rename(self.manifest + ".kept", self.manifest)
+        moved = self.project + ".moved"
+        os.rename(self.project, moved)
+        os.symlink(moved, self.project)
+        try:
+            out = self.diagnose(name)
+        finally:
+            os.unlink(self.project)
+            os.rename(moved, self.project)
+        self.assertIn("config correlation: not established, the project folder is not "
+                      "readable", out)
+
+    def test_changes_missing_log_cut_reason_and_no_entry(self):
+        neutral = ("no conclusion on which entry the run consumed or which one was in "
+                   "effect.")
+        cases = (
+            ("configuration changed", dict(), "edit",
+             ["  configuration since run  changed since the run\n",
+              "  correlation with run     not established: configuration changed since the "
+              "run\n",
+              "correlation: not established; in the files read now, 1 entry of module 1 and "
+              "0 shared are at the address of the reason; " + neutral]),
+            ("no log line", dict(log=False), None,
+             ["  failing binary           module 1, from the phase counts alone (presumed)\n",
+              "  correlation with run     not established: the failing binary rests on one "
+              "basis only\n", neutral]),
+            ("cut stderr, no log line", dict(log=False, cut=True), None,
+             ["  address of the reason    read, aligned, from a Failed line in a cut stderr\n",
+              "  failing binary           not known: no log line names it, and the phase "
+              "counts do not tell\n",
+              "  correlation with run     not established: the Failed line is incomplete, "
+              "the failing binary is not known\n",
+              "correlation: not established; in the files read now, 1 entry of the binaries "
+              "and 0 shared are at the address of the reason; " + neutral]),
+            ("no entry at the address", dict(address="82100084"), None,
+             ["  at the address           entrypoint 0, module 1 0, shared 0\n",
+              "  correlation with run     established\n",
+              "correlation: no consumed entry is at the address of the reason: the reading "
+              "differs from codegen's."]),
+            ("no digest recorded", dict(record=False), None,
+             ["  configuration since run  not known: the run recorded no digest\n",
+              "  correlation with run     not established: configuration not shown to be the "
+              "run's\n", neutral]))
+        for index, (label, options, action, expected) in enumerate(cases):
+            with self.subTest(label=label):
+                name = self.millicode_folder(name=f"b2-run-20261129T10010{index}Z", **options)
+                if action == "edit":
+                    with open(self.config("fifadllzf.toml"), "a") as f:
+                        f.write("0x82100090 = {}\n")
+                self.assert_lines(self.diagnose(name), expected)
+                if action == "edit":
+                    with open(self.config("fifadllzf.toml"), "w") as f:
+                        f.write(TEST_CONFIG["fifadllzf.toml"])
+
+    def test_no_conclusion_without_an_established_correlation(self):
+        # Review 7255116476, point 1: what the files read now hold is told, but which entry
+        # the run consumed, and which one was in effect, only when every condition holds.
+        neutral = ("no conclusion on which entry the run consumed or which one was in "
+                   "effect.")
+        for word in ("in effect;", "one consumed entry", "is in effect."):
+            self.assertNotIn(word, neutral)
+
+        def missing_include():
+            self.edit_manifest(["config/fifadllzf.toml", "config/missing.toml"])
+
+        def shared_only():
+            with open(self.config("fifadllzf.toml"), "w") as f:
+                f.write("[functions]\n0x82100100 = {}\n")
+            with open(self.config("shared.toml"), "w") as f:
+                f.write(f"[functions]\n0x{self.ADDRESS} = {{}}\n")
+            self.edit_manifest(top='includes = ["config/shared.toml"]\n')
+
+        def restore():
+            with open(self.config("fifadllzf.toml"), "w") as f:
+                f.write(TEST_CONFIG["fifadllzf.toml"])
+            self.write_manifest()
+
+        stderr, log = millicode_case(self.ADDRESS)
+        cases = (
+            ("an include not read", missing_include, {},
+             "includes not read", "1 entry of module 1 and 0 shared"),
+            ("a cut Failed line, the log alone", None, {"cut": True},
+             "the Failed line is incomplete, the failing binary rests on one basis only",
+             "1 entry of module 1 and 0 shared"),
+            ("the log and the phases disagree", None, {"target": "default"},
+             "the failing binary is not known", "1 entry of the binaries and 0 shared"),
+            ("a shared entry alone", shared_only, {},
+             "a shared entry, merged only inside the module image, is not checked",
+             "0 entries of module 1 and 1 shared"))
+        for index, (label, prepare, options, reasons, seen) in enumerate(cases):
+            with self.subTest(label=label):
+                if prepare:
+                    prepare()
+                name = f"b2-run-20261129T10020{index}Z"
+                err, log_lines = millicode_case(self.ADDRESS, options.get("target",
+                                                                          "fifadllzf"))
+                text = "\n".join(err) + "\n"
+                self.run_folder(text[:-15] if options.get("cut") else text,
+                                "".join(log_lines), name=name)
+                b1.write_state(os.path.join(self.logs, name), {
+                    "tool_version": b2.VERSION, "command": "run", "phase": "complete",
+                    "binaries": [{}, {}],
+                    "config_digest": b2.inventory(b1, os.path.join(self.project, "config"))
+                    ["digest"], "manifest_sha256": b2.file_sha256(self.manifest)})
+                out = self.diagnose(name)
+                self.assert_lines(out, (
+                    f"  correlation with run     not established: {reasons}\n",
+                    f"correlation: not established; in the files read now, {seen} are at the "
+                    "address of the reason; " + neutral))
+                for word in ("is in effect", "one consumed entry", "not merged over it"):
+                    self.assertNotIn(word, out)
+                restore()
+
+    def test_the_inputs_are_those_surveyed(self):
+        # Review 7255116476, point 2: the bytes parsed are those of the survey taken, on the
+        # same tree, before and after the reads, and the survey is the run's.
+        identity = (1, 2, 10, 3)
+        entry = ["x.toml", "file", 0o100600, 10, 3, 4, 1, 2, "sha-x"]
+        survey = ("ok", "digest-run", {"x.toml": entry})
+        state = {"config_digest": "digest-run", "manifest_sha256": "sha-m"}
+        read = [("m.toml", None, "sha-m"), ("config/x.toml", identity, "sha-x")]
+        cases = (
+            ("the same", state, survey, survey, read,
+             "unchanged (manifest, inventory and files read)"),
+            ("no digest", {}, survey, survey, read, "not known: the run recorded no digest"),
+            ("the manifest changed", state, survey, survey,
+             [("m.toml", None, "sha-other")] + read[1:], "changed since the run"),
+            ("the tree changed", state, ("ok", "digest-other", survey[2]), survey, read,
+             "changed since the run"),
+            ("changed while read", state, survey, ("ok", "digest-other", survey[2]), read,
+             "changed while read"),
+            ("another inode", state, survey, survey,
+             read[:1] + [("config/x.toml", (1, 9, 10, 3), "sha-x")],
+             "not known: a file read is not the one surveyed"),
+            ("other bytes", state, survey, survey,
+             read[:1] + [("config/x.toml", identity, "sha-y")],
+             "not known: a file read is not the one surveyed"),
+            ("a file outside the survey", state, survey, survey,
+             read + [("config/y.toml", identity, "sha-x")],
+             "not known: a file read is not the one surveyed"),
+            ("a special entry", state, ("special", None, {}), survey, read,
+             "not known: project config holds an unreadable or special entry"),
+            ("not readable", state, survey, ("not readable", None, {}), read,
+             "not known: project config is not readable"),
+            ("the manifest not read", state, survey, survey, read[1:],
+             "not known: the manifest was not read"))
+        for label, st, before, after, files, expected in cases:
+            with self.subTest(label=label):
+                self.assertEqual(b2.inputs_since_run(st, before, after, files, "m.toml"),
+                                 expected)
+        # End to end: the same content under another inode is not the run's tree.
+        name = self.millicode_folder(name="b2-run-20261129T100300Z")
+        path = self.config("fifadllzf.toml")
+        os.rename(path, path + ".old")
+        self.write_text(path, TEST_CONFIG["fifadllzf.toml"])
+        os.unlink(path + ".old")
+        self.assert_lines(self.diagnose(name), (
+            "  configuration since run  changed since the run\n",
+            "  correlation with run     not established: configuration changed since the "
+            "run\n"))
+
+    def test_other_reasons_are_not_correlated(self):
+        stderr, log = codegen_case("modules")
+        out = self.diagnose(self.run_folder("\n".join(stderr) + "\n", "".join(log)))
+        self.assertIn("config correlation: not applicable to the reason entry-load", out)
+        self.assertNotIn("address of the reason", out)
 
 
 def real_bwrap():

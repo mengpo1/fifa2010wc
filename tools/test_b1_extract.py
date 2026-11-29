@@ -1662,6 +1662,98 @@ class DiagnoseTest(Fixture):
         self.assertNotIn(f"  {'state':<24}", out)
 
 
+class ReadOnlyTreeTest(unittest.TestCase):
+    """Issue #32, comment 7254346243: the engine's read-only access to a tree, which the B2
+    diagnosis uses for the private configuration. A path is read component by component,
+    never through a link, and only a regular file is read, never waited for."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="tree-")
+        os.makedirs(os.path.join(self.root, "config", "sub"))
+        with open(os.path.join(self.root, "config", "sub", "a.toml"), "w") as f:
+            f.write("x = 1\n")
+        outside = self.root + "-outside"
+        os.mkdir(outside)
+        self.addCleanup(shutil.rmtree, outside)
+        self.addCleanup(shutil.rmtree, self.root)
+        with open(os.path.join(outside, "a.toml"), "w") as f:
+            f.write(f"{SENTINEL}\n")
+        os.symlink(outside, os.path.join(self.root, "config", "link"))
+        os.symlink(os.path.join(outside, "a.toml"), os.path.join(self.root, "config", "l.toml"))
+        os.mkfifo(os.path.join(self.root, "config", "fifo.toml"))
+        self.outside = outside
+
+    def bounded(self, function, *args):
+        # A read that waited on the FIFO fails here instead of hanging the suite.
+        import threading
+        result = []
+        worker = threading.Thread(target=lambda: result.append(function(*args)), daemon=True)
+        worker.start()
+        worker.join(20)
+        self.assertFalse(worker.is_alive(), "the read waited")
+        return result[0]
+
+    def test_paths_are_read_component_by_component_without_links(self):
+        with b1.ReadOnlyTree(self.root) as tree:
+            self.assertEqual(tree.read("config/sub/a.toml", 64), ("ok", b"x = 1\n", False))
+            self.assertEqual(tree.read("config/sub/a.toml", 3), ("ok", b"x =", True))
+            for path, status in (("config/link/a.toml", "not-regular"),
+                                 ("config/l.toml", "not-regular"),
+                                 ("config/sub", "not-regular"),
+                                 ("config/missing/a.toml", "absent"),
+                                 ("config/sub/a.toml/x", "not-regular"),
+                                 ("config/nothing.toml", "absent")):
+                with self.subTest(path=path):
+                    self.assertEqual(tree.read(path, 64), (status, b"", False))
+            self.assertEqual(self.bounded(tree.read, "config/fifo.toml", 64),
+                             ("not-regular", b"", False))
+            for bad in ("", "/etc/passwd", "../x", "config/../x", "config//a", "./config"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    tree.read(bad, 64)
+        os.symlink(self.root, self.root + "-link")
+        self.addCleanup(os.unlink, self.root + "-link")
+        with self.assertRaises(OSError):
+            b1.ReadOnlyTree(self.root + "-link")
+        self.assertTrue(stat.S_ISFIFO(os.lstat(os.path.join(self.root, "config",
+                                                            "fifo.toml")).st_mode))
+
+    def test_a_folder_opened_from_the_tree_is_surveyed_as_its_path(self):
+        # Issue #32, comment 7255116476: the B2 correlation surveys the very folder it reads
+        # through; a descriptor gives the same entries as the path, and a read gives the
+        # identity that the survey lists.
+        with b1.ReadOnlyTree(self.root) as tree:
+            fd = tree.open_folder("config/sub")
+            self.assertIsNotNone(fd)
+            try:
+                by_fd = b1.survey_tree(fd, [], listing=True, content=True)
+                os.fstat(fd)  # still open: the survey worked on a duplicate
+            finally:
+                os.close(fd)
+            by_path = b1.survey_tree(os.path.join(self.root, "config", "sub"), [],
+                                     listing=True, content=True)
+            self.assertEqual(by_fd["entries"], by_path["entries"])
+            for path in ("config/link", "config/l.toml", "config/missing", "config/fifo.toml"):
+                with self.subTest(path=path):
+                    self.assertIsNone(tree.open_folder(path))
+            out = {}
+            self.assertEqual(tree.read("config/sub/a.toml", 64, out)[0], "ok")
+            st = os.stat(os.path.join(self.root, "config", "sub", "a.toml"))
+            self.assertEqual(out["identity"], (st.st_dev, st.st_ino, st.st_size,
+                                               st.st_mtime_ns))
+            listed = [e for e in by_fd["entries"] if e[0] == "a.toml"][0]
+            self.assertEqual((listed[6], listed[7], listed[3], listed[4]), out["identity"])
+
+    def test_a_listed_file_replaced_by_a_fifo_is_not_waited_for(self):
+        # hash_module opens with O_NONBLOCK: the identity check then refuses the FIFO.
+        listed = os.stat(os.path.join(self.root, "config", "sub", "a.toml"))
+        fd = os.open(os.path.join(self.root, "config"), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            result = self.bounded(b1.hash_module, fd, "fifo.toml", listed)
+        finally:
+            os.close(fd)
+        self.assertEqual(result, {"status": "changed while counted"})
+
+
 class StoreClosureTest(Fixture):
     """D-019, the owner's arbitration on PR #33: the sandbox shows only the store closure of
     the packaged command, computed by Nix at build time. Absent, invalid or incomplete:
