@@ -2165,8 +2165,12 @@ def survey_tree(root, modules, listing=False, content=False):
 
 
 def hash_module(dir_fd, name, listed):
+    # O_NONBLOCK and O_NOCTTY: an entry listed as a regular file and replaced by a FIFO or
+    # a device before this open is neither waited for nor taken as a terminal; the check
+    # of its identity below then refuses it (PR #36, R01; issue #32, comment 7254346243).
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+                     | os.O_CLOEXEC, dir_fd=dir_fd)
     except OSError as exc:
         return {"status": "unreadable", "detail": exc.strerror}
     digest = hashlib.sha256()
@@ -2850,8 +2854,53 @@ READ_STATUSES = ("ok", "absent", "unreadable", "not-regular")
 JSON_STATUSES = READ_STATUSES[1:] + ("large", "invalid")
 
 
-class RunFolder:
-    """A run folder, opened without following a link, for reading only."""
+def read_regular_at(dir_fd, name, limit):
+    """(status, data, more) of the entry `name` of the folder open as `dir_fd`: status is
+    one of READ_STATUSES; data holds at most `limit` bytes, and only of a regular file;
+    more is True when the file holds more than that. lstat before the open, O_NOFOLLOW,
+    O_NONBLOCK and O_NOCTTY, fstat after it on the same inode, always closed: a link, a
+    FIFO, a socket, a device or a folder is never read nor waited for."""
+    try:
+        before = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return "absent", b"", False
+    except OSError:
+        return "unreadable", b"", False
+    if not stat.S_ISREG(before.st_mode):
+        return "not-regular", b"", False
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+                     | os.O_CLOEXEC, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return "absent", b"", False
+    except OSError as exc:
+        return ("not-regular" if exc.errno == errno.ELOOP else "unreadable"), b"", False
+    chunks, size = [], 0
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "not-regular", b"", False
+        if (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
+            return "unreadable", b"", False  # replaced between the two checks
+        while size <= limit:
+            chunk = os.read(fd, min(1 << 20, limit + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError:
+        return "unreadable", b"", False
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    return "ok", data[:limit], len(data) > limit
+
+
+class ReadOnlyTree:
+    """A folder opened without following a link, for reading only. A file is named by a
+    path relative to it: each folder on the way is opened from its parent, lstat first,
+    with O_DIRECTORY and O_NOFOLLOW, and checked on the same inode; the file is read by
+    read_regular_at. No component may be empty, ".", ".." or absolute."""
 
     def __init__(self, path):
         self.name = os.path.basename(path)
@@ -2868,45 +2917,43 @@ class RunFolder:
             os.close(self.fd)
             self.fd = None
 
-    def read(self, name, limit):
-        """(status, data, more): status is one of READ_STATUSES; data holds at most `limit`
-        bytes of a regular file; more is True when the file holds more than that."""
-        if not name or "/" in name or name in (".", ".."):
-            raise ValueError("a file of the run folder is a plain name")
+    @staticmethod
+    def parts(path):
+        parts = path.split("/")
+        if not path or any(part in ("", ".", "..") for part in parts):
+            raise ValueError("a file of the folder is a relative path without . or ..")
+        return parts
+
+    def read(self, path, limit):
+        """(status, data, more), as read_regular_at, for a path relative to the folder; a
+        folder on the way that is not one, or a link, is not-regular."""
+        parts = self.parts(path)
+        opened, dir_fd = [], self.fd
         try:
-            before = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return "absent", b"", False
-        except OSError:
-            return "unreadable", b"", False
-        if not stat.S_ISREG(before.st_mode):
-            return "not-regular", b"", False
-        try:
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
-                         | os.O_CLOEXEC, dir_fd=self.fd)
-        except FileNotFoundError:
-            return "absent", b"", False
-        except OSError as exc:
-            return ("not-regular" if exc.errno == errno.ELOOP else "unreadable"), b"", False
-        chunks, size = [], 0
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                return "not-regular", b"", False
-            if (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
-                return "unreadable", b"", False  # replaced between the two checks
-            while size <= limit:
-                chunk = os.read(fd, min(1 << 20, limit + 1 - size))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                size += len(chunk)
-        except OSError:
-            return "unreadable", b"", False
+            for part in parts[:-1]:
+                try:
+                    before = os.stat(part, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return "absent", b"", False
+                except OSError:
+                    return "unreadable", b"", False
+                if not stat.S_ISDIR(before.st_mode):
+                    return "not-regular", b"", False
+                try:
+                    fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                 | os.O_CLOEXEC, dir_fd=dir_fd)
+                except OSError as exc:
+                    return (("not-regular" if exc.errno in (errno.ELOOP, errno.ENOTDIR)
+                             else "unreadable"), b"", False)
+                opened.append(fd)
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
+                    return "unreadable", b"", False
+                dir_fd = fd
+            return read_regular_at(dir_fd, parts[-1], limit)
         finally:
-            os.close(fd)
-        data = b"".join(chunks)
-        return "ok", data[:limit], len(data) > limit
+            for fd in opened:
+                os.close(fd)
 
     def json(self, name, limit=None):
         """(status, value): status is "ok" or one of JSON_STATUSES; value is None unless
@@ -2927,6 +2974,16 @@ class RunFolder:
             return os.listdir(self.fd)
         except OSError:
             return []
+
+
+class RunFolder(ReadOnlyTree):
+    """A run folder, opened without following a link, for reading only: its files are
+    plain names."""
+
+    def read(self, name, limit):
+        if not name or "/" in name or name in (".", ".."):
+            raise ValueError("a file of the run folder is a plain name")
+        return super().read(name, limit)
 
 
 def report_steps(report):

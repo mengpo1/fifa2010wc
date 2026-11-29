@@ -289,3 +289,7 @@ génération :
   consommée pour `manifest` ou `config-image`, le chargement d'un module pour `modules`,
   la mémoire pour `runtime`, l'analyse pour `analysis`. Chacun demandera son propre
   mandat, sans génération nouvelle d'ici là.
+- **Résultat sur l'essai réel** (2026-11-29) : stade `analysis`, raison `millicode-config`,
+  sur une ligne « Failed: » complète. La recherche qui suit, et la corrélation en lecture
+  seule avec la configuration consommée que le diagnostic y ajoute, sont dans
+  `J2_B2_MILLICODE.md`.

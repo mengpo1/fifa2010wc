@@ -396,6 +396,11 @@ décision explicite) :
   sortie ; contrôles d'intégrité et de confinement sans constat. Cause inconnue. Un
   diagnostic en lecture seule est proposé (`J2_B2_DIAGNOSIS.md`) ; aucune nouvelle
   génération avant la revue. PB-2 n'est pas franchi.
+- **Diagnostic de l'essai** (2026-11-29) : le refus `millicode-config`, au stade
+  `analysis`, dans le second module. ReXGlue v0.11.0 refuse une entrée `[functions]` posée
+  sur une entrée millicode, que la base `bd833a2` du projet A acceptait en silence.
+  Recherche, corrélation en lecture seule et options de résolution, aucune appliquée :
+  `J2_B2_MILLICODE.md`. Proposition distincte pour C2.1 et stderr : `J2_B2_C21_STDERR.md`.
 
 ### 4.3 B3 — Validation des adresses
 

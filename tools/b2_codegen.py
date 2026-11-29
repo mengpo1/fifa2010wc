@@ -28,7 +28,10 @@ adds only what is proper to B2:
 
 `diagnose --run-folder b2-run-<date>` reads, read only, the codegen outputs a run left and
 names the stage where codegen stopped, in fixed categories and counts (issue #32, comment
-7244754494, docs/J2_B2_DIAGNOSIS.md).
+7244754494, docs/J2_B2_DIAGNOSIS.md). For a millicode-config failure it also finds, read
+only, the consumed configuration entries at the address of the reason, and says where
+they come from under fixed identifiers (issue #32, comment 7254346243,
+docs/J2_B2_MILLICODE.md).
 
 A real run of B2 needs its own mandate. Nothing here reads a game file before the step,
 decodes, or writes outside the private folder.
@@ -39,6 +42,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import posixpath
 import re
 import stat
 import sys
@@ -482,6 +486,7 @@ def codegen_diagnosis(folder, expected_binaries, summary):
     errors = dict.fromkeys(FAMILY_NAMES, 0)
     warnings = dict.fromkeys(FAMILY_NAMES, 0)
     last_log_error = None
+    failed_targets = []
     summaries = 0
     for line in texts["codegen.log"]:
         match = LOG_LINE.match(line)
@@ -495,6 +500,9 @@ def codegen_diagnosis(folder, expected_binaries, summary):
         if level in ("E", "C"):
             last_log_error = family_of(message)
             errors[last_log_error] += 1
+            failed_for = ANALYSIS_FAILED.match(message)
+            if failed_for:
+                failed_targets.append(failed_for.group(1))
         elif level == "W":
             warnings[family_of(message)] += 1
     markers = dict.fromkeys(MARKER_NAMES, 0)
@@ -532,6 +540,9 @@ def codegen_diagnosis(folder, expected_binaries, summary):
         code = STATUS_CODE.search(reasons[0])
         if code:
             status = STATUS_NAMES.get(int(code.group(1), 16), "other")
+        address = REASON_ADDRESS.match(reasons[0])
+        if address:
+            facts["_reason_address"] = int(address.group(1), 16)
     failure_line = ("no readable stderr" if not readable else "several" if len(reasons) > 1
                     else FAILURE_LINES[stderr_kind] if reasons else "none")
     # The three categories: read on one complete Failed line, presumed, or unknown.
@@ -571,6 +582,8 @@ def codegen_diagnosis(folder, expected_binaries, summary):
                  reached=reached,
                  later_stages=LATER_STAGES.get(stderr_kind, "not known: no readable stderr"),
                  failure_stage=failure, presumed_stage=presumed, presumed_basis=basis)
+    # Never shown: they only serve the correlation with the configuration (see below).
+    facts["_failed_targets"] = failed_targets
     return facts
 
 
@@ -633,6 +646,325 @@ def diagnosis_lines(facts, exit_code):
         "from these outputs",
     ]
     return lines
+
+
+# --- diagnose: the consumed configuration entries a reason names (issue #32, comment
+# 7254346243) ---------------------------------------------------------------------------
+# ReXGlue v0.11.0 fails with "function 0x<address> is millicode, which no config entry may
+# replace" (src/codegen/phase_register.cpp:698-704) when a [functions] entry of the module
+# under analysis has the address of a millicode helper entry it detected
+# (phase_register.cpp:524-576, 682-692). The address is read on that reason, internally,
+# and looked for among the [functions] keys that codegen consumes, layer by layer, as
+# ReXGlue loads them (config.cpp:221-263, 425-486, 534-547, 560-600; manifest.cpp:53-150).
+# Only fixed identifiers and counts are shown: never the address, a key, a name, a path,
+# a value or a hash. Every file is read through the engine's ReadOnlyTree (no link, only
+# regular files, never waited for, bounded).
+LOCATED_REASONS = ("millicode-config",)
+REASON_ADDRESS = re.compile(r"^function 0x([0-9A-Fa-f]{8}) is millicode, which no config "
+                            r"entry may replace$")
+# project_recompiler.cpp:549 (REXCG_FAIL, logged at the error level before the return).
+ANALYSIS_FAILED = re.compile(r"^Analysis failed for '([^']*)'$")
+# The marker under which project A's tools/autofix_codegen.py appends its seeds (a public
+# file of project A, read, never run).
+AUTOFIX_MARKER = "# --- autofix ---"
+# The fields of a [functions] entry (config.cpp:239-243).
+FUNCTION_FIELDS = ("name", "size", "end", "parent", "share_registers")
+MAX_CONFIG_READ = 64 << 20
+# std::stoul(key, nullptr, 16) after an optional 0x (config.cpp:27-37).
+STOUL_HEX = re.compile(r"[ \t\n\v\f\r]*([+-]?)(?:0[xX])?([0-9A-Fa-f]+)")
+CANONICAL_KEY = re.compile(r"0[xX][0-9A-Fa-f]{8}")
+KEY_LINE = re.compile(r"""^\s*["']?([0-9A-Za-z_+-]+)["']?\s*=""")
+
+
+def parse_hex_key(key):
+    """The address ReXGlue reads from a [functions] key, or None when it refuses it."""
+    body = key[2:] if key[:2] in ("0x", "0X") else key
+    match = STOUL_HEX.match(body)
+    if not match:
+        return None
+    value = int(match.group(2), 16)
+    if value > 0xFFFFFFFFFFFFFFFF:
+        return None  # std::out_of_range, caught: the key is refused
+    if match.group(1) == "-":
+        value = -value & 0xFFFFFFFFFFFFFFFF
+    return value & 0xFFFFFFFF
+
+
+def target_name(file_path):
+    """DeriveTargetNameFromFilePath (project_recompiler.cpp:50-56)."""
+    stem = posixpath.splitext(posixpath.basename(str(file_path).replace("\\", "/")))[0]
+    return stem.replace(".", "_").replace(" ", "_")
+
+
+def read_toml(tree, path):
+    """(status, table, text) of a TOML file of `tree`: status is "ok", a read status of
+    the engine, "large" or "invalid"."""
+    status, data, more = tree.read(path, MAX_CONFIG_READ)
+    if status != "ok":
+        return status, None, None
+    if more:
+        return "large", None, None
+    try:
+        text = data.decode("utf-8")
+        return "ok", tomllib.loads(text), text
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError, ValueError):
+        return "invalid", None, None
+
+
+def key_positions(text):
+    """For each key spelled at the start of a line, the index of its first line, and the
+    index of the autofix marker line, or None."""
+    positions, marker = {}, None
+    for index, line in enumerate(text.split("\n")):
+        if marker is None and line.strip() == AUTOFIX_MARKER:
+            marker = index
+            continue
+        match = KEY_LINE.match(line)
+        if match:
+            positions.setdefault(match.group(1), index)
+    return positions, marker
+
+
+def consumed_layers(tree, manifest):
+    """The configuration codegen consumes, as ReXGlue loads it: (layers, refused, status).
+    layers["shared"] and layers[i], for binary i (0 the entrypoint, then the modules), list
+    in load order (includes first, depth first, then the table itself) the tuples
+    (provenance, depth, table, text). The provenance is "manifest table", "binary table"
+    or "include k", "include k.j"... by position, never a path. refused counts the
+    includes not read, by fixed category."""
+    status, top, text = read_toml(tree, manifest)
+    if status != "ok":
+        return None, {}, status
+    refused = {}
+
+    def refuse(kind):
+        refused[kind] = refused.get(kind, 0) + 1
+
+    def collect(table, folder, prov, depth, chain, out, own, own_text):
+        includes = table.get("includes", [])
+        if not isinstance(includes, list):
+            refuse("includes-not-an-array")
+            includes = []
+        for index, include in enumerate(includes, 1):
+            label = f"{prov}.{index}" if prov.startswith("include") else f"include {index}"
+            if not isinstance(include, str) or not include or include.startswith("/"):
+                refuse("not-a-relative-path")
+                continue
+            if depth + 1 > MAX_INCLUDE_DEPTH:
+                refuse("too-deep")
+                continue
+            rel = posixpath.normpath(posixpath.join(folder, include))
+            if rel == ".." or rel.startswith("../") or not rel.startswith("config/"):
+                refuse("outside-config")
+                continue
+            if rel in chain:
+                refuse("circular")
+                continue
+            got, parsed, parsed_text = read_toml(tree, rel)
+            if got != "ok":
+                refuse(got)
+                continue
+            collect(parsed, posixpath.dirname(rel), label, depth + 1, chain + [rel], out,
+                    label, parsed_text)
+        out.append((own, depth, table, own_text))
+
+    layers = {"shared": []}
+    shared = {k: v for k, v in top.items() if k not in ("project", "entrypoint", "modules")}
+    collect(shared, "", "manifest table", 0, [manifest], layers["shared"], "manifest table",
+            text)
+    modules = top.get("modules", [])
+    binaries = [top.get("entrypoint")] + (modules if isinstance(modules, list) else [])
+    targets = []
+    for index, binary in enumerate(binaries):
+        layers[index] = []
+        if isinstance(binary, dict):
+            collect(binary, "", "binary table", 0, [manifest], layers[index], "binary table",
+                    text)
+            targets.append(target_name(binary.get("file_path", "")))
+        else:
+            refuse("binary-not-a-table")
+            targets.append(None)
+    layers["targets"] = targets
+    return layers, refused, "ok"
+
+
+def u32_or_zero(value):
+    """toml++'s value_or(0u) for a field of an entry: an integer in range, else 0."""
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 0xFFFFFFFF:
+        return value
+    return 0
+
+
+def entries_at(layer, address):
+    """The entries of a layer at `address`, each as fixed categories, in load order, and
+    the counts of the layer. An entry that codegen refuses while loading (a key it cannot
+    read, a value that is not a table, both size and end, an end not above the address:
+    config.cpp:221-253) is counted as refused, never as an entry."""
+    found, counts = [], {"entries": 0, "autofix": 0, "named": 0, "sized": 0,
+                         "non-canonical": 0, "refused-keys": 0}
+    by_prov = {}
+    for prov, depth, table, text in layer:
+        functions = table.get("functions") if isinstance(table, dict) else None
+        if not isinstance(functions, dict):
+            continue
+        positions, marker = key_positions(text or "")
+        for key, value in functions.items():
+            parsed = parse_hex_key(key)
+            entry = value if isinstance(value, dict) else None
+            size, end = (u32_or_zero(entry.get("size")), u32_or_zero(entry.get("end"))) \
+                if entry is not None else (0, 0)
+            if parsed is None or entry is None or size and end or end and end <= parsed:
+                counts["refused-keys"] += 1
+                continue
+            counts["entries"] += 1
+            by_prov[prov] = by_prov.get(prov, 0) + 1
+            line = positions.get(key)
+            after = marker is not None and line is not None and line > marker
+            counts["autofix"] += after
+            name = entry.get("name")
+            own_name = isinstance(name, str) and name.upper() == f"SUB_{parsed:08X}"
+            counts["named"] += own_name
+            counts["sized"] += bool(size or end or u32_or_zero(entry.get("parent")))
+            counts["non-canonical"] += not CANONICAL_KEY.fullmatch(key)
+            if parsed != address:
+                continue
+            if not isinstance(name, str):
+                form = "no name" if name is None else "a name that is not a string"
+            else:
+                form = "a name of the form sub_<its address>" if own_name else "another name"
+            fields = [k for k in FUNCTION_FIELDS if k in entry]
+            others = sum(1 for k in entry if k not in FUNCTION_FIELDS)
+            place = ("no autofix marker in its file" if marker is None else
+                     "position not known" if line is None else
+                     "after the autofix marker" if after else "before the autofix marker")
+            found.append({
+                "prov": prov, "depth": depth,
+                "fields": ", ".join(fields) or "none",
+                "other_keys": others, "form": form, "place": place,
+                "key": "canonical key" if CANONICAL_KEY.fullmatch(key) else
+                       "non-canonical key"})
+    return found, counts, by_prov
+
+
+def failing_binary(facts, targets):
+    """(index or None, basis) of the module whose analysis failed: from the log line of
+    REXCG_FAIL, and from the phases on stderr (the modules are analysed in order, the
+    entrypoint first, and the first failure stops the run: project_recompiler.cpp:531-552;
+    a failure in Register follows one Validate per module analysed before it)."""
+    named = [i for i, t in enumerate(targets) if t is not None and
+             t in facts.get("_failed_targets", [])]
+    from_log = named[0] if len(named) == 1 and len(set(facts["_failed_targets"])) == 1 \
+        else None
+    phases, markers = facts["phases"], facts["markers"]
+    from_phases = None
+    if facts["outputs"]["codegen.stderr"]["kind"] == "text" and \
+            phases["Register"] == phases["Validate"] + 1 == markers["module-start"]:
+        from_phases = phases["Validate"]
+    if from_log is not None and from_phases is not None:
+        return (from_log, "the log line and the phase counts, which agree") \
+            if from_log == from_phases else (None, "the log line and the phase counts "
+                                                   "disagree")
+    if from_log is not None:
+        return from_log, "the log line alone"
+    if from_phases is not None:
+        return from_phases, "the phase counts alone (presumed)"
+    if len(named) > 1 or len(set(facts["_failed_targets"])) > 1:
+        return None, "not known: several log lines or binaries match"
+    if facts["_failed_targets"]:
+        return None, "not known: the log line names no binary of the manifest"
+    return None, "not known: no log line names it, and the phase counts do not tell"
+
+
+def binary_label(index):
+    return "entrypoint" if index == 0 else f"module {index}"
+
+
+def locate_lines(facts, tree, manifest, since_run):
+    """The lines of the correlation of a millicode-config reason with the consumed
+    configuration: fixed identifiers and counts only."""
+    lines = ["config correlation: read only; no address, key, name, path, value or hash "
+             "is shown"]
+    address = facts.get("_reason_address")
+    if address is None:
+        return lines + [f"  {'address of the reason':<24} not read",
+                        "correlation: not established, the reason holds no address"]
+    lines.append(f"  {'address of the reason':<24} read, "
+                 f"{'aligned' if address % 4 == 0 else 'not aligned'}"
+                 + ("" if facts["failure_line"] == "one, complete" else
+                    f", from a Failed line {facts['failure_line'][5:]}"))
+    lines.append(f"  {'configuration since run':<24} {since_run}")
+    layers, refused, status = consumed_layers(tree, manifest)
+    if layers is None:
+        return lines + [f"  {'manifest':<24} {status}",
+                        "correlation: not established, the manifest is not readable"]
+    targets = layers["targets"]
+    index, basis = failing_binary(facts, targets)
+    lines.append(f"  {'failing binary':<24} "
+                 + (f"{binary_label(index)}, from {basis}" if index is not None and
+                    index < len(targets) else basis))
+    if refused:
+        lines.append(f"  {'includes not read':<24} "
+                     + ", ".join(f"{k} {v}" for k, v in sorted(refused.items())))
+    found_by_binary = {}
+    for i in range(len(targets)):
+        found, counts, by_prov = entries_at(layers[i], address)
+        found_by_binary[i] = found
+        lines.append(f"  {binary_label(i) + ' entries':<24} {counts['entries']} consumed; "
+                     f"by provenance "
+                     + (", ".join(f"{p} {n}" for p, n in by_prov.items()) or "none")
+                     + f"; after an autofix marker {counts['autofix']}; named sub_<its "
+                     f"address> {counts['named']}; with size, end or parent "
+                     f"{counts['sized']}; "
+                     f"non-canonical keys {counts['non-canonical']}; refused keys "
+                     f"{counts['refused-keys']}")
+    shared, shared_counts, _ = entries_at(layers["shared"], address)
+    lines.append(f"  {'shared entries':<24} {shared_counts['entries']} consumed, merged into "
+                 "a module only when inside its image")
+    total = sum(len(v) for v in found_by_binary.values())
+    lines.append(f"  {'at the address':<24} "
+                 + ", ".join(f"{binary_label(i)} {len(v)}" for i, v in found_by_binary.items())
+                 + f", shared {len(shared)}")
+    shown = 0
+    for i, found in found_by_binary.items():
+        for entry in found:
+            shown += 1
+            lines.append(f"  {'entry ' + str(shown):<24} {binary_label(i)}, {entry['prov']}"
+                         f" (depth {entry['depth']}), fields "
+                         f"{entry['fields']}, other keys {entry['other_keys']}, "
+                         f"{entry['form']}, {entry['place']}, {entry['key']}")
+    for entry in shared:
+        shown += 1
+        lines.append(f"  {'entry ' + str(shown):<24} shared, {entry['prov']} (depth "
+                     f"{entry['depth']}), fields {entry['fields']}, other "
+                     f"keys {entry['other_keys']}, {entry['form']}, {entry['place']}, "
+                     f"{entry['key']}")
+    if index is None or index >= len(targets):
+        verdict = (f"not established, the failing binary is not known; at the address: "
+                   f"{total} consumed {'entry' if total == 1 else 'entries'} of the binaries, "
+                   f"{len(shared)} shared")
+    else:
+        mine = found_by_binary.get(index, [])
+        if len(mine) == 1:
+            verdict = (f"one consumed entry of {binary_label(index)} is at the address of the "
+                       f"reason, in its {mine[0]['prov']}")
+        elif len(mine) > 1:
+            verdict = (f"{len(mine)} consumed entries of {binary_label(index)} are at the "
+                       f"address of the reason; the last one loaded, in its "
+                       f"{mine[-1]['prov']}, is in effect")
+        elif shared:
+            verdict = ("no entry of the failing binary, but a shared one, is at the address "
+                       "of the reason")
+        else:
+            verdict = ("no consumed entry is at the address of the reason: the configuration "
+                       "read is not the one the run consumed, or the reading differs")
+        others = total - len(mine)
+        if others:
+            verdict += (f"; {others} {'entry' if others == 1 else 'entries'} of another "
+                        f"binary {'is' if others == 1 else 'are'} at it too")
+    if not since_run.startswith("unchanged"):
+        verdict += "; the configuration may differ from the run's"
+    return lines + [f"correlation: {verdict}. Other entries at millicode addresses, if "
+                    "any, are not known from these outputs"]
 
 
 def make_profile(engine, compare, project):
@@ -1304,7 +1636,37 @@ def make_profile(engine, compare, project):
             binaries = state.get("binaries")
             expected = len(binaries) if isinstance(binaries, list) and binaries else None
             facts = codegen_diagnosis(folder, expected, compare.CODEGEN_SUMMARY)
-            return diagnosis_lines(facts, (steps.get(RUN_STEP) or {}).get("exit_code"))
+            lines = diagnosis_lines(facts, (steps.get(RUN_STEP) or {}).get("exit_code"))
+            if facts["reason"] not in LOCATED_REASONS:
+                return lines + [f"config correlation: not applicable to the reason "
+                                f"{facts['reason']}"]
+            try:
+                tree = engine.ReadOnlyTree(os.path.join(ctx.private, "project"))
+            except OSError:
+                return lines + ["config correlation: not established, the project folder "
+                                "is not readable"]
+            with tree:
+                return lines + locate_lines(facts, tree, os.path.basename(MANIFEST),
+                                            self.since_run(ctx, tree, state))
+
+        def since_run(self, ctx, tree, state):
+            """Whether the manifest and project/config/ are those of the run: their digests
+            against those the run recorded in state.json, never shown."""
+            digest, manifest_sha = state.get("config_digest"), state.get("manifest_sha256")
+            if not (isinstance(digest, str) and isinstance(manifest_sha, str)):
+                return "not known: the run recorded no digest"
+            status, data, more = tree.read(os.path.basename(MANIFEST), MAX_CONFIG_READ)
+            if status != "ok" or more:
+                return f"not known: the manifest is {status if status != 'ok' else 'large'}"
+            try:
+                current = inventory(engine, self.config_root(ctx))
+            except OSError:
+                return "not known: project config is not readable"
+            if current["unreadable"] or current["others"]:
+                return "not known: project config holds an unreadable or special entry"
+            same = (hashlib.sha256(data).hexdigest() == manifest_sha and
+                    current["digest"] == digest)
+            return "unchanged (manifest and inventory)" if same else                 "changed since the run"
 
         def summary_lines(self, ctx, figures):
             results = figures

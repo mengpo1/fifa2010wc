@@ -48,7 +48,7 @@ défaut, défini dans le moteur lui-même.
 | `run` | La commande, par `supervise` | `rexglue vfs dump` | `rexglue codegen` |
 | `after_controls`, `result`, `summary_lines` | Contrôles d'après propres à l'étape, et ses lignes du résumé | Image, chiffres de PB-1 | Inventaires de `game/` et de `project/config/`, manifeste, `generated/`, complétude, `codegen.d`, C2.1 |
 | `file` | Fichier du profil, auquel la preuve de l'option B est liée | Le moteur | `tools/b2_codegen.py` |
-| `diagnose_lines` | Lignes que `diagnose`, en lecture seule, ajoute pour l'étape : catégories fixes et nombres. Il reçoit le dossier ouvert (`RunFolder`), qui ne lit que des fichiers ordinaires, bornés et sans attente, et `state.json` et `report.json` déjà vérifiés | Aucune | Stade de l'échec de `codegen` : certain, présumé ou inconnu (`J2_B2_DIAGNOSIS.md`) |
+| `diagnose_lines` | Lignes que `diagnose`, en lecture seule, ajoute pour l'étape : catégories fixes et nombres. Il reçoit le dossier ouvert (`RunFolder`), qui ne lit que des fichiers ordinaires, bornés et sans attente, et `state.json` et `report.json` déjà vérifiés. Pour lire d'autres fichiers du dossier privé, un profil ouvre un `ReadOnlyTree`, avec les mêmes protections, composant par composant | Aucune | Stade de l'échec de `codegen` : certain, présumé ou inconnu (`J2_B2_DIAGNOSIS.md`) ; pour `millicode-config`, les entrées consommées à l'adresse de la raison, sous identifiants fixes (`J2_B2_MILLICODE.md`) |
 
 Un profil ajoute aussi ses noms d'étapes, ses codes de constats et ses faits aux listes
 fixes du moteur (`STEP_NAMES`, `FINDING_CODES`, `SUMMARY_FACTS`, `PROBE_CHECK_NAMES`).
