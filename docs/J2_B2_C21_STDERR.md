@@ -111,11 +111,41 @@ change ce que `parse_log` accepte.
   (`ui/progress.cpp:124`). La première phase qui échoue arrête l'essai
   (`analyze.cpp:24-77`).
 - La validation d'un module est donc **connue** dans deux cas seulement :
-  - sa ligne `Validate` est suivie d'une ligne de progression, le module suivant ou
-    l'écriture : sa validation a réussi ;
-  - c'est le module en cours quand l'unique ligne « Failed: » complète donne la raison
-    `validation` : sa validation a échoué, avec ses comptes (S-3).
+  - sa ligne `Validate` est suivie du début du module suivant, ou de l'écriture : sa
+    validation a réussi ;
+  - c'est le module en cours quand l'unique ligne « Failed: » complète, juste après sa
+    ligne `Validate`, donne la raison `validation` : sa validation a échoué, avec ses
+    comptes (S-3).
 - Seulement sur un stderr **complet** : un stderr coupé peut avoir perdu un module.
+
+**La séquence attendue, stricte** (revue de `4e4c72d`,
+[PR #39, commentaire 7258486859](https://github.com/mengpo1/fifa2010wc/pull/39#issuecomment-7258486859),
+R01 ; `measure_sequence`) :
+- les modules attendus sont ceux du manifeste, dans son ordre, sous le nom que ReXGlue
+  leur donne, le nom de fichier de leur `file_path` (`project_recompiler.cpp:458-460`).
+  Les noms restent en mémoire et ne sont jamais affichés ;
+- avant l'analyse : seulement les lignes des stades précédents (bannière, en-tête,
+  modules chargés, informations des binaires) ;
+- pour chaque module, dans l'ordre : `start`, puis `Register`, `Scan`, `Discover`,
+  `GapFill`, `Merge` et `Validate`, chacune une fois, dans cet ordre ;
+- puis, pour chaque module : `start`, `Write`, `done` ; puis les phases du projet ; puis
+  `Done in` ;
+- un échec termine l'essai : une seule ligne « Failed: », la dernière ligne de
+  progression, dont la raison appartient au stade qu'elle interrompt (`validation` juste
+  après `Validate`, une autre raison d'analyse dans une phase d'analyse, une raison
+  d'écriture dans l'écriture, une raison d'un stade antérieur avant le premier module) ;
+- code 0 sans ligne « Failed: » et avec la fin complète ; code 1 avec une ligne
+  « Failed: ». Tout autre code ne mesure rien.
+
+**Tout écart rend la séquence incohérente** (`stderr_sequence inconsistent`, constat
+`codegen-stderr-inconsistent`), et **rien n'est mesuré** :
+- des noms qui ne sont pas les noms attendus, même en même nombre ; un autre ordre ;
+- une phase manquante, en double, inconnue ou hors d'ordre ;
+- après une ligne `Validate`, autre chose que le début attendu : un marqueur d'un stade
+  antérieur, un autre module ;
+- une ligne « Failed: » suivie de progression, ou deux ;
+- une raison d'un autre stade que celui qu'elle interrompt ;
+- un code de sortie en contradiction avec la ligne « Failed: ».
 
 **Les faits** de l'étape `c21` :
 - `modules_measured` : le nombre de modules dont la validation est connue ;
@@ -149,6 +179,15 @@ change ce que `parse_log` accepte.
   réussit pas.
 - Aucun critère n'est assoupli.
 
+**Les mêmes octets pour la mesure et S-3** (R02) :
+- `run` lit le dossier de l'essai une seule fois, par `RunFolder` : fichiers ordinaires,
+  sans lien, bornés, jamais attendus ;
+- les octets du journal lus pour le diagnostic sont ceux que `parse_log` analyse (son
+  argument `data`) et ceux du résumé « Codegen summary » de la complétude ; le chemin
+  n'est jamais rouvert ;
+- un journal absent, illisible, plus grand que la lecture bornée ou qui n'est pas UTF-8
+  est refusé (`codegen-log-refused`) : C2.1 n'est pas mesuré.
+
 ### 5.3 S-3 : le résumé de stderr
 
 - `address_compare.parse_log` reçoit, en option, les comptes du résumé « Validation
@@ -171,6 +210,9 @@ change ce que `parse_log` accepte.
 | `test_c21_is_measured_only_on_a_complete_stderr_for_every_module` | Code 0 et journal complet, mais stderr coupé, absent, ou un module sans sa ligne `Validate` : `not measured`, C2.1 non atteint, B2 non réussie |
 | `test_a_failure_after_the_validation_is_measured` | Tous les modules validés, puis l'écriture échoue : C2.1 mesuré, zéros qui signifient quelque chose, non atteint car `codegen` sort avec 1 |
 | `test_run_success` | Le succès : raison `none`, mesuré sur 2 modules sur 2, C2.1 atteint, B2 réussie |
+| `test_the_sequence_of_the_sdk_is_measured` (`SequenceTest`) | Les séquences du SDK : succès ; refus en `Register` du second module ; validation échouée au premier, au dernier module ; écriture échouée ; échec avant l'analyse. Chacune cohérente, avec le nombre de modules mesurés |
+| `test_anything_else_is_inconsistent` (`SequenceTest`) | 16 écarts, tous incohérents et sans mesure : autres noms en même nombre ; autre ordre ; `Validate` en double ; marqueur d'un stade antérieur après `Validate` ; phase manquante, inconnue ; « Failed: » après un code 0 ; pas de « Failed: » après un code 1 ; autre code ; progression après « Failed: » ; échec de validation en `Scan` ; refus de `Register` après `Validate` ; raison d'un stade antérieur pendant l'analyse ; autre module après la dernière validation ; pas de fin ; noms en double. Stderr coupé : non connu. Sans noms attendus, comme `diagnose` : non connu |
+| `test_an_inconsistent_stderr_measures_nothing` | Par `run` : autres noms au bon compte, ou « Failed: » après un code 0 : `codegen-stderr-inconsistent`, `c21-not-measured`, B2 non réussie ; aucun nom dans le résumé |
 | `test_the_summary_of_stderr_stands_for_the_one_the_log_lacks` (`test_address_compare.py`) | `parse_log` : résumé de stderr pris, erreurs en trop ou en moins refusées, autre résumé dans le journal refusé, résumé d'échec après un code 0 refusé |
 
 Le faux `rexglue codegen` des tests écrit désormais un stderr aux formats de

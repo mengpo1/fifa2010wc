@@ -425,13 +425,16 @@ PHASE_LINE = re.compile(r"^  phase  (.*): (\w+)$")
 PHASES = ("Register", "Scan", "Discover", "GapFill", "Merge", "Validate", "Write")
 
 
-def read_lines(folder, name):
+def read_lines(folder, name, raw=None):
     """(kind, lines, not_utf8): the lines of one output of `folder` (a RunFolder of the
     engine: a regular file only, never a link, a FIFO, a socket or a folder, never waited
     for), MAX_SCAN bytes at most. kind is absent, unreadable, not-regular, empty, text,
     partial (its last line is cut) or large (longer than what was read). The lines are
-    only classified."""
+    only classified. `raw`, a dict, receives (status, bytes, large) of the read, so that a
+    caller analyses the very bytes classified here (PR #39, review 7258486859, R02)."""
     status, data, large = folder.read(name, MAX_SCAN)
+    if raw is not None:
+        raw[name] = (status, data, large)
     if status != "ok":
         return status, [], 0
     if not data.strip():
@@ -474,14 +477,18 @@ NO_PRESUMPTION = {"certain": "none: the stage is read on a complete Failed line"
                   None: "none"}
 
 
-def codegen_diagnosis(folder, expected_binaries, summary):
+def codegen_diagnosis(folder, expected_binaries, summary, expected_names=None,
+                      exit_code=None, raw=None):
     """The categories and counts of the codegen outputs of a run folder (see above).
     `folder` is a RunFolder; `expected_binaries` an int or None; `summary` the pattern of
-    the `Codegen summary` line (address_compare)."""
+    the `Codegen summary` line (address_compare). With `expected_names`, the display names
+    ReXGlue gives the binaries of the manifest, in its order, and `exit_code`, the
+    measure of the validation module by module is made (measure_sequence); without them,
+    it is not known. `raw` receives the bytes read (read_lines)."""
     facts = {"outputs": {}}
     texts = {}
     for name in DIAGNOSED_CODEGEN:
-        kind, lines, not_utf8 = read_lines(folder, name)
+        kind, lines, not_utf8 = read_lines(folder, name, raw)
         facts["outputs"][name] = {"kind": kind, "lines": len(lines), "not_utf8": not_utf8}
         texts[name] = lines
     facts["app_logs"] = sum(1 for n in folder.names() if re.fullmatch(r"rexglue_\d+\.log", n))
@@ -513,30 +520,30 @@ def codegen_diagnosis(folder, expected_binaries, summary):
     stderr_families = dict.fromkeys(FAMILY_NAMES[:-1], 0)
     reasons = []
     last_family, last_family_at, last_progress_at = None, -1, -1
-    # S-2: the modules whose validation is known. A module passed Validate when a line of
-    # progress follows its Validate line: the next module starts, or the writing does. The
-    # module whose Validate line nothing follows is `pending`: its validation failed only
-    # if the Failed line says so (see below).
-    validated, pending = set(), None
+    # S-2: the progress lines in their order, for measure_sequence. Module names are kept
+    # in memory only, compared with the expected ones, never shown.
+    events = []
     for index, line in enumerate(texts["codegen.stderr"]):
         failed = FAILED_LINE.match(line)
         if failed:
             reasons.append(failed.group(1))
+            events.append(("failed",))
+            continue
+        if line == PROJECT_PHASE_DONE:
+            events.append(("project-done",))
+            last_progress_at = index
             continue
         phase = PHASE_LINE.match(line)
         marker = None if phase else next((name for name, pattern in MARKERS
                                           if pattern.search(line)), None)
-        if (phase or marker) and pending is not None:
-            validated.add(pending)
-            pending = None
         if phase:
             phases[phase.group(2) if phase.group(2) in PHASES else "other"] += 1
-            if phase.group(2) == "Validate":
-                pending = phase.group(1)
+            events.append(("phase", phase.group(1), phase.group(2)))
             last_progress_at = index
             continue
         if marker:
             markers[marker] += 1
+            events.append(progress_event(marker, line))
             last_progress_at = index
             continue
         family = family_of(line)
@@ -600,15 +607,121 @@ def codegen_diagnosis(folder, expected_binaries, summary):
                  reached=reached,
                  later_stages=LATER_STAGES.get(stderr_kind, "not known: no readable stderr"),
                  failure_stage=failure, presumed_stage=presumed, presumed_basis=basis)
-    # S-2: the validation of a module is known when it passed, or when it is the one whose
-    # validation the one complete Failed line of a complete stderr reports, with its counts
-    # (S-3). Only on a complete stderr: a cut one can lose a later module.
-    if failure_line == "one, complete" and reason == "validation" and pending is not None:
-        validated.add(pending)
-    facts["modules_validated"] = len(validated) if stderr_kind == "text" else None
+    # S-2: the validation of each module, measured on a complete stderr only, from the
+    # sequence of its progress lines (measure_sequence).
+    if expected_names is None:
+        facts["modules_validated"], facts["stderr_sequence"] = None, "not known"
+    elif stderr_kind != "text":
+        facts["modules_validated"], facts["stderr_sequence"] = 0, "not known"
+    else:
+        measured, consistent = measure_sequence(events, list(expected_names), reason,
+                                                reason_stage, exit_code)
+        facts["modules_validated"] = measured if consistent else 0
+        facts["stderr_sequence"] = "consistent" if consistent else "inconsistent"
     # Never shown: they only serve the correlation with the configuration (see below).
     facts["_failed_targets"] = failed_targets
     return facts
+
+
+PROJECT_PHASE_DONE = "  done   project phase"  # ui/progress.cpp:177
+MODULE_START = re.compile(r"^  start  (?!project::)(.+)$")
+MODULE_DONE = re.compile(r"^  done   (?!project phase)(.+) \(\d+(?:\.\d+)?s\)$")
+ANALYSIS_PHASES = PHASES[:-1]
+EARLY_MARKERS = ("banner", "project-header", "recompiling", "runtime-modules",
+                 "memory-mapped", "binary-info")
+EARLY_STAGES = ("start", "manifest", "inputs", "runtime", "modules", "config-image")
+
+
+def progress_event(marker, line):
+    """One progress line of stderr as an event of measure_sequence."""
+    if marker == "module-start":
+        return ("start", MODULE_START.match(line).group(1))
+    if marker == "module-done":
+        done = MODULE_DONE.match(line)
+        return ("done", done.group(1)) if done else ("other", marker)
+    if marker == "project-phase":
+        return ("project",)
+    if marker == "done":
+        return ("finish",)
+    if marker in EARLY_MARKERS:
+        return ("early", marker)
+    return ("other", marker)
+
+
+def measure_sequence(events, names, reason, reason_stage, exit_code):
+    """(modules measured, consistent): S-2 of docs/J2_B2_C21_STDERR.md, strict (PR #39,
+    review 7258486859, R01). On a complete stderr of ReXGlue v0.11.0, not a terminal
+    (ui/progress.cpp), the run is, in this order (project_recompiler.cpp:520-720,
+    analyze.cpp:24-77, main.cpp:143-153):
+    - the lines before the analysis (banner, header, modules loaded, binary information);
+    - for each binary of the manifest, in its order, under its display name (the file name
+      of its file_path): `start`, then the phases Register to Validate, each once;
+    - for each binary again: `start`, the phase Write, `done`; then the project phases,
+      each `start project::...` and `done project phase`; then `Done in`;
+    - a failure ends the run where it happens, with one Failed line, the last progress
+      line, whose reason belongs to the stage it interrupts.
+    The validation of a module is known when its Validate line is followed by the start of
+    the next module (or of the writing), or when the Failed line right after it is a
+    validation failure. Anything else, a name that is not the expected one, a phase out of
+    order, missing or twice, a marker of an earlier stage, a reason of another stage, an
+    exit status that does not match the Failed line, makes the sequence inconsistent: then
+    nothing is measured."""
+    n = len(names)
+    if not n or len(set(names)) != n:
+        return 0, False
+    failed = [i for i, event in enumerate(events) if event[0] == "failed"]
+    if exit_code not in (0, 1) or len(failed) > 1 or (exit_code == 0) != (not failed):
+        return 0, False
+    if failed and failed[0] != len(events) - 1:
+        return 0, False
+    if any(event[0] == "other" for event in events):
+        return 0, False
+    pos = 0
+    while pos < len(events) and events[pos][0] == "early":
+        pos += 1
+    if any(event[0] == "early" for event in events[pos:]):
+        return 0, False
+    measured = 0
+    for i, name in enumerate(names):
+        if pos < len(events) and events[pos][0] == "failed" and i == 0:
+            return 0, reason_stage in EARLY_STAGES
+        if pos == len(events) or events[pos] != ("start", name):
+            return measured, False
+        pos += 1
+        for phase in ANALYSIS_PHASES:
+            if pos < len(events) and events[pos][0] == "failed":
+                return measured, reason_stage == "analysis" and reason != "validation"                     and phase != "Register"
+            if pos == len(events) or events[pos] != ("phase", name, phase):
+                return measured, False
+            pos += 1
+        if pos == len(events):
+            return measured, False
+        if events[pos][0] == "failed":
+            return (measured + 1, True) if reason == "validation" else (measured, False)
+        if events[pos] != ("start", names[i + 1] if i + 1 < n else names[0]):
+            return measured, False
+        measured += 1
+    for name in names:
+        if pos < len(events) and events[pos][0] == "failed":
+            return measured, reason_stage == "write"
+        if events[pos:pos + 2] != [("start", name), ("phase", name, "Write")]:
+            return measured, False
+        pos += 2
+        if pos < len(events) and events[pos][0] == "failed":
+            return measured, reason_stage == "write"
+        if pos == len(events) or events[pos] != ("done", name):
+            return measured, False
+        pos += 1
+    while events[pos:pos + 1] == [("project",)]:
+        pos += 1
+        if pos < len(events) and events[pos][0] == "failed":
+            return measured, reason_stage == "write"
+        if events[pos:pos + 1] != [("project-done",)]:
+            return measured, False
+        pos += 1
+    if events[pos:] == [("failed",)]:
+        return measured, reason_stage == "write"
+    return measured, events[pos:] == [("finish",)] and exit_code == 0
 
 
 def diagnosis_lines(facts, exit_code):
@@ -1138,6 +1251,9 @@ def make_profile(engine, compare, project):
                        "configuration error",
         "c21-not-measured": "C2.1 is not measured: the validation of every module is not "
                             "known from a complete stderr (docs/J2_B2_C21_STDERR.md)",
+        "codegen-stderr-inconsistent": "stderr does not follow the sequence of the SDK "
+                                       "(modules, phases, Failed line, exit status): "
+                                       "nothing is measured from it",
     })
     engine.EXTRACTION_GATES.update(("test-config-absent", "table-base-conflict",
                                     "timeout-above-t-a", "g3-original-missing",
@@ -1179,7 +1295,9 @@ def make_profile(engine, compare, project):
                            "unexpected_inputs": _int, "configs_not_in_depfile": _int},
         "codegen-reason": {"codegen_reason": engine._enum(*REASON_IDS),
                            "codegen_stage": engine._enum(*STAGES, "unknown"),
-                           "failure_line": engine._enum(*FAILURE_LINE_VALUES)},
+                           "failure_line": engine._enum(*FAILURE_LINE_VALUES),
+                           "stderr_sequence": engine._enum("consistent", "inconsistent",
+                                                           "not known")},
         "c21": {"modules_measured": _int, "c21_measured": _bool,
                 "unresolved_calls": _int, "millicode_errors": _int, "config_errors": _int,
                 "entry_diagnostics": _int, "validation_failed": _bool, "c21_met": _bool},
@@ -1582,6 +1700,36 @@ def make_profile(engine, compare, project):
                           findings=findings)
                 return True
 
+            cache = {}
+
+            def run_outputs():
+                """The outputs of codegen in the run folder, read once, through RunFolder:
+                the diagnosis of stderr and the log (codegen_diagnosis), with the expected
+                display names of the binaries, the file names of their modules, and the
+                exit status; and the very bytes read, for the log summary and C2.1."""
+                if "facts" not in cache:
+                    binaries = state.get("binaries")
+                    binaries = binaries if isinstance(binaries, list) else []
+                    modules = [b.get("module") for b in binaries if isinstance(b, dict)]
+                    names = ([os.path.basename(m) for m in modules]
+                             if modules and all(isinstance(m, str) and m for m in modules)
+                             and len(modules) == len(binaries) else None)
+                    raw = {}
+                    try:
+                        with engine.RunFolder(run_dir) as folder:
+                            facts = codegen_diagnosis(
+                                folder, len(binaries) or None, compare.CODEGEN_SUMMARY,
+                                expected_names=names,
+                                exit_code=state.get("codegen_status"), raw=raw)
+                    except OSError:
+                        # Not readable: nothing is known, and C2.1 is not measured.
+                        facts = {"reason": "none", "failure_stage": "unknown",
+                                 "failure_line": "no readable stderr",
+                                 "modules_validated": None, "stderr_sequence": "not known"}
+                        raw = {}
+                    cache.update(facts=facts, raw=raw)
+                return cache["facts"], cache["raw"]
+
             def outputs():
                 """The completeness of the generation, apart from C2.1: generated/ was
                 read whole, with no anomaly; what each codegen.stamp lists must be there,
@@ -1634,11 +1782,13 @@ def make_profile(engine, compare, project):
                             registry and os.path.isfile(os.path.join(folder, DEPFILE)))
                     except (OSError, UnicodeDecodeError):
                         pass
+                _, raw = run_outputs()
+                read_status, data, large = raw.get("codegen.log", ("absent", None, False))
                 try:
-                    with open(os.path.join(run_dir, "codegen.log"), encoding="utf-8",
-                              errors="replace") as f:
-                        counts = compare.codegen_summary(f.read())
-                except (OSError, compare.Refused):
+                    counts = (compare.codegen_summary(data.decode("utf-8", "replace"))
+                              if read_status == "ok" and data is not None and not large
+                              else None)
+                except compare.Refused:
                     counts = None
                 if counts:
                     written, unchanged, deleted, up_to_date = counts
@@ -1706,42 +1856,51 @@ def make_profile(engine, compare, project):
             def codegen_reason():
                 """S-1 (docs/J2_B2_C21_STDERR.md): the reason of the run, read on stderr by
                 the classifier of diagnose, through RunFolder (regular files only, bounded,
-                never waited for). Fixed identifiers only, never the text."""
-                binaries = state.get("binaries")
-                expected = len(binaries) if isinstance(binaries, list) and binaries else None
-                try:
-                    with engine.RunFolder(run_dir) as folder:
-                        facts = codegen_diagnosis(folder, expected, compare.CODEGEN_SUMMARY)
-                except OSError:
-                    # Not readable: nothing is known, and C2.1 is not measured.
-                    facts = {"reason": "none", "failure_stage": "unknown",
-                             "failure_line": "no readable stderr", "modules_validated": None}
+                never waited for). Fixed identifiers only, never the text. With it, the
+                consistency of stderr with the sequence of the SDK (measure_sequence)."""
+                facts, _ = run_outputs()
                 results["codegen"] = {
                     "reason": facts["reason"], "stage": facts["failure_stage"],
                     "failure_line": facts["failure_line"],
-                    "validated": facts["modules_validated"], "expected": expected,
+                    "validated": facts["modules_validated"],
+                    "sequence": facts["stderr_sequence"],
+                    "expected": len(state.get("binaries") or []) or None,
                     "summary": (facts.get("_validation_summary")
                                 if facts["failure_line"] == "one, complete" else None)}
+                findings = []
+                if facts["stderr_sequence"] == "inconsistent":
+                    findings.append(("codegen-stderr-inconsistent", "see the local report"))
                 steps.add("codegen-reason", "ok",
                           facts={"codegen_reason": facts["reason"],
                                  "codegen_stage": facts["failure_stage"],
-                                 "failure_line": facts["failure_line"]})
+                                 "failure_line": facts["failure_line"],
+                                 "stderr_sequence": facts["stderr_sequence"]},
+                          findings=findings)
                 return True
 
             def c21():
                 """C2.1 (docs/J2_B2_COMPATIBILITY.md §6.1). S-2: it is measured only when
-                the validation of every module is known from a complete stderr; counts
-                without that measure are never shown as zeros. S-3: the counts of the
-                `Validation failed` summary of stderr stand for the one the log lacks."""
-                log = os.path.join(run_dir, "codegen.log")
+                the validation of every module is known from a complete stderr whose
+                sequence is that of the SDK; counts without that measure are never shown as
+                zeros. S-3: the counts of the `Validation failed` summary of stderr stand
+                for the one the log lacks. The log is the one read for the diagnosis, by
+                RunFolder, bounded: the very bytes the measure and S-3 use (R02)."""
                 status = state.get("codegen_status")
                 outcome = results.get("codegen") or {}
                 expected, validated = outcome.get("expected"), outcome.get("validated")
                 measured_modules = validated if engine._int(validated) else 0
-                measured = bool(expected) and measured_modules == expected
+                measured = (bool(expected) and measured_modules == expected and
+                            outcome.get("sequence") == "consistent")
+                _, raw = run_outputs()
+                read_status, data, large = raw.get("codegen.log", ("absent", None, False))
                 try:
+                    if read_status != "ok" or data is None:
+                        raise compare.Refused(f"codegen.log: {read_status}")
+                    if large:
+                        raise compare.Refused("codegen.log: larger than the scan")
                     diagnostics, errors, failed = compare.parse_log(
-                        log, completed=status == 0, stderr_summary=outcome.get("summary"))
+                        "codegen.log", completed=status == 0,
+                        stderr_summary=outcome.get("summary"), data=data)
                 except compare.Refused as exc:
                     results["c21"] = None
                     steps.add("c21", "finding",

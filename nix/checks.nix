@@ -903,7 +903,9 @@ in
           test_a_failure_before_validate_measures_nothing \
           test_the_summary_of_stderr_is_checked_against_the_log \
           test_c21_is_measured_only_on_a_complete_stderr_for_every_module \
-          test_a_failure_after_the_validation_is_measured
+          test_a_failure_after_the_validation_is_measured \
+          test_an_inconsistent_stderr_measures_nothing \
+          test_the_sequence_of_the_sdk_is_measured test_anything_else_is_inconsistent
         cat "$out/sandbox-mode.txt"
         B=${b2-codegen}/bin/fifa2010wc-b2-codegen
         "$B" --help > "$out/help.txt"
@@ -1067,7 +1069,7 @@ in
                     "configuration inputs unchanged (project/config/, project/): match" \
                     "manifest changed only by its sdk_version line: match" \
                     "codegen exit status: expected 0, found 1: DIFFERS" \
-                    "codegen-reason       ok                codegen_reason entry-load, codegen_stage modules, failure_line one, complete" \
+                    "codegen-reason       ok                codegen_reason entry-load, codegen_stage modules, failure_line one, complete, stderr_sequence consistent" \
                     "codegen reason (stderr): entry-load, stage modules, Failed line one, complete" \
                     "c21                  finding           modules_measured 0, c21_measured False, c21_met False" \
                     "finding c21-not-measured (x1)" \

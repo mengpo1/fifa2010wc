@@ -144,7 +144,7 @@ def codegen_summary(text, path="log"):
     return tuple(int(group) for group in found[0].groups()) if found else None
 
 
-def parse_log(path, completed=False, stderr_summary=None):
+def parse_log(path, completed=False, stderr_summary=None, data=None):
     """Diagnostics by address, errors and whether the run failed. An empty log, or a line
     about an entry in no known format, is refused.
 
@@ -158,8 +158,18 @@ def parse_log(path, completed=False, stderr_summary=None):
     line of stderr, where ReXGlue v0.11.0 writes it (phase_validate.cpp:197-200,
     main.cpp:146-153), while the detail of the errors goes to the log
     (analyze.cpp:100-130). It stands for the summary the log lacks; when the log holds one
-    too, both must be the same. Either way the errors the log lists must agree with it."""
-    text = read_text(path)
+    too, both must be the same. Either way the errors the log lists must agree with it.
+
+    `data`, the bytes of the log already read by the caller (B2 reads them once, bounded,
+    through RunFolder), is parsed instead of reading `path`, then only a label; it must be
+    UTF-8, as read_text requires."""
+    if data is None:
+        text = read_text(path)
+    else:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Refused(f"{path}: not UTF-8") from None
     if not text.strip():
         raise Refused(f"{path}: the log is empty: no diagnostic to rely on")
     if completed:

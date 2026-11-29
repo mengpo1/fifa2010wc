@@ -263,8 +263,10 @@ l'inventaire est une preuve, après coup, de ce qu'il a permis. Il ne détecte p
   - diagnostics sur les entrées : « not a function entry point », « outranked by »… Ce
     ne sont pas des erreurs ; leurs niveaux sont l'affaire du §7.
 - **C2.1 est mesuré** seulement si la validation de **chaque module** est connue sur un
-  stderr complet (S-2, `J2_B2_C21_STDERR.md` §5.2) : sa ligne `Validate` est suivie d'une
-  progression, ou l'unique ligne « Failed: » complète rapporte l'échec de sa validation.
+  stderr complet dont la séquence est celle du SDK (S-2, `J2_B2_C21_STDERR.md` §5.2) :
+  modules attendus, dans l'ordre du manifeste, phases complètes et dans l'ordre, transitions
+  et code de sortie cohérents. Tout écart : `codegen-stderr-inconsistent`, rien n'est
+  mesuré. Le journal analysé est celui qu'a lu le diagnostic, octet pour octet.
 - **C2.1 est atteint** s'il est mesuré, si `codegen` sort avec 0, si le journal est
   complet (§6.2), sans « Validation failed », sans erreur d'analyse ni erreur de
   configuration.
@@ -448,7 +450,7 @@ l'étape 9 génère du code, et seulement après le mandat**.
 
 ## 10. Essais sans données du jeu, et ce qu'ils ne couvrent pas
 
-**Tests** (`tools/test_b2_codegen.py`, 53 tests) : ils reprennent le montage synthétique
+**Tests** (`tools/test_b2_codegen.py`, 56 tests) : ils reprennent le montage synthétique
 des tests de B1 (`tools/test_b1_extract.py`), avec un faux `rexglue codegen` qui écrit les
 sorties, `codegen.stamp`, `codegen.d`, `codegen.build.stamp`, le registre et le journal
 aux formats de ReXGlue (§6.3).
