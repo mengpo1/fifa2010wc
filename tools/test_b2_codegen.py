@@ -957,10 +957,19 @@ class RunTest(B2Fixture):
                 break
             time.sleep(0.1)
         self.assertIsNotNone(record_file, "codegen did not start")
+        # The supervisor records the sandbox in state.json right after starting it, and the
+        # fake codegen inside it can write its record first: wait for both before the kill,
+        # as the B1 test does, or the kill can come before the record.
+        state = None
+        while time.monotonic() < deadline:
+            state = b1.read_state(self.run_dirs()[0])
+            if state and state.get("phase") == "extracting" and state.get("bwrap_pid"):
+                break
+            time.sleep(0.1)
+        self.assertTrue(state and state.get("bwrap_pid"), "the sandbox was not recorded")
         proc.kill()
         proc.communicate()
         name = os.path.basename(self.run_dirs()[0])
-        state = b1.read_state(self.run_dirs()[0])
         self.assertEqual(self.tool("prepare"), 1)
         self.assertIn("finding incomplete-run", self.output)
         os.kill(state["bwrap_pid"], 9)
