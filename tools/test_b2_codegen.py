@@ -85,15 +85,49 @@ log.write(INFO + "Recompiling wc2010\n")
 for line in plan.get("log_lines", []):
     log.write(line + "\n")
 errors = plan.get("unresolved", 0) + plan.get("millicode", 0)
-for i in range(plan.get("unresolved", 0)):
-    log.write(f"  bl 0x8200{i:04X} from 0x8210{i:04X} has a target in no function\n")
-for i in range(plan.get("millicode", 0)):
-    log.write(f"  bl 0x8300{i:04X} from 0x8310{i:04X} is inside a millicode run, off its "
-              "entries\n")
-if errors and not plan.get("partial_log"):
-    log.write(f"[error] Validation failed: {plan.get('unresolved', 0)} unresolved calls, "
-              f"{plan.get('millicode', 0)} millicode errors\n")
+details = ([f"  bl 0x8200{i:04X} from 0x8210{i:04X} has a target in no function"
+            for i in range(plan.get("unresolved", 0))]
+           + [f"  bl 0x8300{i:04X} from 0x8310{i:04X} is inside a millicode run, off its "
+              "entries" for i in range(plan.get("millicode", 0))])
+# ReXGlue v0.11.0 writes the detail of the errors to the log (analyze.cpp:100-130) and the
+# `Validation failed` summary to stderr only, on the Failed line (phase_validate.cpp:197-200,
+# main.cpp:146-153). A partial log loses an error line.
+for line in details[:-1] if plan.get("partial_log") else details:
+    log.write(line + "\n")
+summary = (f"Validation failed: {plan.get('unresolved', 0)} unresolved calls, "
+           f"{plan.get('millicode', 0)} millicode errors")
+if errors and plan.get("summary_in_log"):
+    log.write("[error] " + plan.get("log_summary", summary) + "\n")
 log.close()
+# stderr in the formats of ui/progress.cpp (not a terminal): the modules are analysed one
+# after the other, each through its phases, and the first failure ends the run.
+names = plan.get("stderr_names") or [os.path.basename(b["file_path"]) for b in binaries]
+stderr = ["ReXGlue v0.11.0.0-dev.unknown Recompilation Toolkit", "", "  Project:  wc2010",
+          "", "Recompiling wc2010"]
+failing = plan.get("fail_module", 0) if errors or plan.get("fail_reason") else None
+for index, name in enumerate(names):
+    stderr.append(f"  start  {name}")
+    for phase in ("Register", "Scan", "Discover", "GapFill", "Merge", "Validate"):
+        if phase == "Validate" and plan.get("no_validate_line") == index:
+            continue
+        stderr.append(f"  phase  {name}: {phase}")
+        if index == failing and plan.get("fail_reason") and phase == plan["fail_phase"]:
+            break
+    if index == failing:
+        stderr.append(f"Failed: {plan.get('fail_reason') or summary} (after 1.0s)")
+        break
+def write_stderr(lines):
+    if plan.get("no_stderr"):
+        return
+    text = "".join(line + "\n" for line in lines)
+    sys.stderr.write(text[:-8] if plan.get("cut_stderr") else text)
+    sys.stderr.flush()
+if plan.get("fail_reason"):
+    with open(log_path, "a") as log:
+        log.write(f"[2026-11-27 12:00:01.000] [codegen] [error] Analysis failed for "
+                  f"'{names[failing].split('.')[0]}'\n")
+    write_stderr(stderr)
+    sys.exit(1)
 def attempt(name, action):
     try:
         action()
@@ -132,7 +166,15 @@ if plan.get("sleep"):
 if plan.get("signal"):
     os.kill(os.getpid(), getattr(signal, "SIG" + plan["signal"]))
 if errors:
+    write_stderr(stderr)
     sys.exit(1)
+for name in names:
+    stderr += [f"  start  {name}", f"  phase  {name}: Write"]
+    if plan.get("write_failed"):
+        stderr.append(f"Failed: Write failed for '{name}' (after 2.0s)")
+        write_stderr(stderr)
+        sys.exit(1)
+    stderr.append(f"  done   {name} (1.0s)")
 def consumed(tbl, folder, chain):
     found = []
     for include in tbl.get("includes", []):
@@ -226,6 +268,9 @@ if plan.get("extra_project_file"):
             f.write("\n")
     attempt("project", action)
     save()
+write_stderr(stderr + ["  start  project::module_registry", "  done   project phase",
+                       "Done in 3.0s."] + (["Failed: Write failed for 'x' (after 3.0s)"]
+                                          if plan.get("failed_after_success") else []))
 sys.exit(int(plan.get("exit", 0)))
 '''
 
@@ -797,6 +842,9 @@ class RunTest(B2Fixture):
                      "  configuration inputs unchanged (project/config/, project/): match",
                      "  manifest changed only by its sdk_version line: match",
                      "  codegen exit status: expected 0, found 0: match",
+                     "  codegen reason (stderr): none, stage unknown, Failed line none",
+                     "  C2.1 measured (the validation of every module known from a complete "
+                     "stderr): yes, 2 of 2 modules",
                      "  unresolved calls: expected 0, found 0: match",
                      "  millicode errors: expected 0, found 0: match",
                      "  configuration errors: expected 0, found 0: match",
@@ -820,18 +868,154 @@ class RunTest(B2Fixture):
         self.assertIn("finding generated-not-empty", self.output)
 
     def test_unresolved_calls_fail_c21_and_stay_local(self):
-        self.plan.update(unresolved=3, millicode=1)
+        # ReXGlue writes the summary on stderr only (S-3): the errors of the log are counted
+        # against it. Failing in the first module, the second is not measured (S-2); in the
+        # last, every module is.
+        for module, measured, counted in (
+                (0, "no, 1 of 2 modules", "found at least {} in 1 of 2 modules: DIFFERS"),
+                (1, "yes, 2 of 2 modules", "found {}: DIFFERS")):
+            with self.subTest(module=module):
+                saved = dict(self.plan)
+                self.plan.update(unresolved=3, millicode=1, fail_module=module)
+                self.assertEqual(self.tool("run"), 1)
+                report = self.report()
+                self.assertEqual(sorted(set(self.codes(report))),
+                                 ["c21-not-met", "codegen-failed"])
+                for line in ("  codegen reason (stderr): validation, stage analysis, Failed "
+                             "line one, complete",
+                             "  C2.1 measured (the validation of every module known from a "
+                             "complete stderr): " + measured,
+                             "  unresolved calls: expected 0, " + counted.format(3),
+                             "  millicode errors: expected 0, " + counted.format(1),
+                             "  C2.1 met: no",
+                             "  B2 result for PB-2 (C2.1 met and generation complete): no"):
+                    self.assertIn(line, self.output)
+                self.assertEqual(self.step(report, "c21")["facts"]["validation_failed"], True)
+                self.assertEqual(self.outputs(), [])
+                self.assertNotIn("0x82", self.output)
+                self.assertNotIn("0x83", self.summary())
+                self.plan = saved
+                self.reset_outputs()
+
+    def test_a_failure_before_validate_measures_nothing(self):
+        # S-1 and S-2, the case of the first real run: a refusal in Register. The reason is
+        # read on stderr, by identifier; the counts of a module not validated are not
+        # measured, never zeros, and C2.1 is "not measured", not "not met".
+        reason = "function 0x82100200 is millicode, which no config entry may replace"
+        for module, measured, counts in (
+                (1, "no, 1 of 2 modules", "not measured (0 in 1 of 2 modules)"),
+                (0, "no, 0 of 2 modules", "not measured")):
+            with self.subTest(module=module):
+                saved = dict(self.plan)
+                self.plan.update(fail_reason=reason, fail_phase="Register", fail_module=module)
+                self.assertEqual(self.tool("run"), 1)
+                report = self.report()
+                self.assertEqual(sorted(set(self.codes(report))),
+                                 ["c21-not-measured", "codegen-failed"])
+                for line in ("  codegen reason (stderr): millicode-config, stage analysis, "
+                             "Failed line one, complete",
+                             "  C2.1 measured (the validation of every module known from a "
+                             "complete stderr): " + measured,
+                             "  unresolved calls: " + counts,
+                             "  millicode errors: " + counts,
+                             "  configuration errors: " + counts,
+                             "  diagnostics on configured entries: not measured",
+                             "  C2.1 met: no"):
+                    self.assertIn(line, self.output)
+                self.assertNotIn("calls: expected 0, found 0", self.output)
+                facts = self.step(report, "c21")["facts"]
+                self.assertEqual((facts["c21_measured"], facts["c21_met"]), (False, False))
+                if module == 0:
+                    self.assertNotIn("unresolved_calls", facts)
+                self.assertIn("codegen-reason       ok                codegen_reason "
+                              "millicode-config, codegen_stage analysis, failure_line one, "
+                              "complete", self.summary())
+                self.assertNotIn("0x82", self.summary())
+                self.assertNotIn("8210", self.output)
+                self.assert_shareable(self.summary())
+                self.plan = saved
+                self.reset_outputs()
+
+    def test_the_summary_of_stderr_is_checked_against_the_log(self):
+        # S-3: the summary of stderr stands for the one the log lacks; one in the log too
+        # must be the same; the errors of the log must agree with it.
+        cases = (({"summary_in_log": True}, None),
+                 ({"summary_in_log": True,
+                   "log_summary": "Validation failed: 5 unresolved calls, 1 millicode errors"},
+                  "codegen-log-refused"),
+                 ({"partial_log": True}, "codegen-log-refused"))
+        for extra, refused in cases:
+            with self.subTest(extra=extra):
+                saved = dict(self.plan)
+                self.plan.update(unresolved=2, millicode=1, fail_module=1, **extra)
+                self.assertEqual(self.tool("run"), 1)
+                codes = set(self.codes(self.report()))
+                if refused:
+                    self.assertIn(refused, codes)
+                    self.assertIn("  C2.1: the log was refused, not measured", self.output)
+                else:
+                    self.assertNotIn("codegen-log-refused", codes)
+                    self.assertIn("  unresolved calls: expected 0, found 2: DIFFERS",
+                                  self.output)
+                self.plan = saved
+                self.reset_outputs()
+
+    def test_c21_is_measured_only_on_a_complete_stderr_for_every_module(self):
+        # S-2: even after an exit status 0 and a whole log, C2.1 is met only when the
+        # validation of every module is known: a cut or missing stderr, or a module without
+        # its Validate line, leaves it not measured, and B2 does not succeed.
+        for plan in ({"cut_stderr": True}, {"no_stderr": True}, {"no_validate_line": 1}):
+            with self.subTest(plan=plan):
+                saved = dict(self.plan)
+                self.plan.update(plan)
+                self.assertEqual(self.tool("run"), 1)
+                report = self.report()
+                self.assertIn("c21-not-measured", self.codes(report))
+                self.assertNotIn("c21-not-met", self.codes(report))
+                facts = self.step(report, "c21")["facts"]
+                self.assertEqual((facts["c21_measured"], facts["c21_met"]), (False, False))
+                for line in ("  codegen exit status: expected 0, found 0: match",
+                             "  C2.1 met: no",
+                             "  B2 result for PB-2 (C2.1 met and generation complete): no"):
+                    self.assertIn(line, self.output)
+                self.assertNotIn("calls: expected 0, found 0", self.output)
+                self.plan = saved
+                self.reset_outputs()
+
+    def test_an_inconsistent_stderr_measures_nothing(self):
+        # Review 7258486859, R01, through run: other names with the right count, or a
+        # Failed line after an exit status 0: nothing is measured, and it is a finding.
+        for plan in ({"stderr_names": ["a.xex", "b.xex"]}, {"failed_after_success": True}):
+            with self.subTest(plan=plan):
+                saved = dict(self.plan)
+                self.plan.update(plan)
+                self.assertEqual(self.tool("run"), 1)
+                report = self.report()
+                codes = self.codes(report)
+                self.assertIn("codegen-stderr-inconsistent", codes)
+                self.assertIn("c21-not-measured", codes)
+                facts = self.step(report, "c21")["facts"]
+                self.assertEqual((facts["c21_measured"], facts["c21_met"]), (False, False))
+                self.assertIn("stderr_sequence inconsistent", self.summary())
+                self.assertIn("  B2 result for PB-2 (C2.1 met and generation complete): no",
+                              self.output)
+                self.assertNotIn("a.xex", self.summary())
+                self.plan = saved
+                self.reset_outputs()
+
+    def test_a_failure_after_the_validation_is_measured(self):
+        # Every module validated, then the writing fails: C2.1 is measured, its counts are
+        # zeros that mean something, and it is not met, since codegen exited with 1.
+        self.plan.update(write_failed=True)
         self.assertEqual(self.tool("run"), 1)
         report = self.report()
         self.assertEqual(sorted(set(self.codes(report))), ["c21-not-met", "codegen-failed"])
-        for line in ("  unresolved calls: expected 0, found 3: DIFFERS",
-                     "  millicode errors: expected 0, found 1: DIFFERS",
-                     "  C2.1 met: no",
-                     "  B2 result for PB-2 (C2.1 met and generation complete): no"):
+        for line in ("  codegen reason (stderr): write, stage write, Failed line one, complete",
+                     "  C2.1 measured (the validation of every module known from a complete "
+                     "stderr): yes, 2 of 2 modules",
+                     "  unresolved calls: expected 0, found 0: match",
+                     "  C2.1 met: no"):
             self.assertIn(line, self.output)
-        self.assertEqual(self.outputs(), [])
-        self.assertNotIn("0x82", self.output)
-        self.assertNotIn("0x83", self.summary())
 
     def test_a_partial_log_is_refused_not_counted(self):
         self.plan.update(unresolved=2, partial_log=True)
@@ -1346,6 +1530,134 @@ class DiagnoseTest(DiagnoseFixture):
             self.assertEqual(facts["failure_stage"], "unknown")
             self.assertIn("not excluded: stderr is larger than the scan",
                           "\n".join(b2.diagnosis_lines(facts, 1)))
+
+
+def sequence_stderr(names=("default.xex", "fifadllzf.xex"), stop=None, reason=None,
+                    write=True, finish=True, edit=None):
+    """A stderr of ReXGlue v0.11.0 (ui/progress.cpp), not a terminal, for `names`: the
+    analysis of each module, the writing, the project phases and the end. `stop` is
+    (module index, phase) after which the Failed line `reason` ends it; `edit` changes the
+    list of lines before it is returned."""
+    lines = HEADER + RUNTIME_LINES + BINARY + BINARY
+    for index, name in enumerate(names):
+        lines.append(f"  start  {name}")
+        for phase in ("Register", "Scan", "Discover", "GapFill", "Merge", "Validate"):
+            lines.append(f"  phase  {name}: {phase}")
+            if stop == (index, phase):
+                lines.append(f"Failed: {reason} (after 1.0s)")
+                return edit(lines) if edit else lines
+    for name in names if write else ():
+        lines += [f"  start  {name}", f"  phase  {name}: Write"]
+        if stop == (name, "Write"):
+            lines.append(f"Failed: {reason} (after 2.0s)")
+            return edit(lines) if edit else lines
+        lines.append(f"  done   {name} (1.0s)")
+    if finish:
+        lines += ["  start  project::module_registry", "  done   project phase", "Done in 3.0s."]
+    return edit(lines) if edit else lines
+
+
+class SequenceTest(DiagnoseFixture):
+    """PR #39, review 7258486859, R01: the measure of the validation, module by module,
+    follows the sequence of the SDK, and anything else is inconsistent: nothing is measured.
+    The names are compared with the expected ones and never shown."""
+
+    NAMES = ("default.xex", "fifadllzf.xex")
+    MILLICODE = "function 0x82100200 is millicode, which no config entry may replace"
+    VALIDATION = "Validation failed: 2 unresolved calls, 0 millicode errors"
+
+    def measure(self, lines, exit_code, cut=False, names=NAMES):
+        text = "\n".join(lines) + "\n"
+        name = f"b2-run-20261129T17{self.case:04d}Z"
+        self.case += 1
+        self.run_folder(text[:-10] if cut else text, "", name=name, exit_code=exit_code)
+        with b1.RunFolder(os.path.join(self.logs, name)) as folder:
+            facts = b2.codegen_diagnosis(folder, len(names), b2_compare.CODEGEN_SUMMARY,
+                                         expected_names=list(names), exit_code=exit_code)
+        return facts["modules_validated"], facts["stderr_sequence"]
+
+    def test_the_sequence_of_the_sdk_is_measured(self):
+        self.case = 0
+        cases = (
+            ("a success", sequence_stderr(), 0, (2, "consistent")),
+            ("a refusal in Register of the second module",
+             sequence_stderr(stop=(1, "Register"), reason=self.MILLICODE), 1, (1, "consistent")),
+            ("a validation failed in the first module",
+             sequence_stderr(stop=(0, "Validate"), reason=self.VALIDATION), 1,
+             (1, "consistent")),
+            ("a validation failed in the last module",
+             sequence_stderr(stop=(1, "Validate"), reason=self.VALIDATION), 1,
+             (2, "consistent")),
+            ("the writing failed", sequence_stderr(stop=("default.xex", "Write"),
+                                                   reason="Write failed for 'default'"), 1,
+             (2, "consistent")),
+            ("a failure before the analysis", HEADER + RUNTIME_LINES + [
+                "Failed: Failed to load entrypoint XEX: Failed to load XEX (game:\\default.xex), "
+                "cannot load game:\\default.xex, status C0000002 (after 1.2s)"], 1,
+             (0, "consistent")))
+        for label, lines, exit_code, expected in cases:
+            with self.subTest(case=label):
+                self.assertEqual(self.measure(lines, exit_code), expected)
+
+    def test_anything_else_is_inconsistent(self):
+        self.case = 100
+        def swap(lines):
+            return [line.replace("default.xex", "@").replace("fifadllzf.xex", "default.xex")
+                    .replace("@", "fifadllzf.xex") if line.startswith("  ") and "start" in line
+                    or "phase" in line or "done" in line else line for line in lines]
+        def twice(lines):
+            index = lines.index("  phase  default.xex: Validate")
+            return lines[:index + 1] + [lines[index]] + lines[index + 1:]
+        def marker_after_validate(lines):
+            index = lines.index("  phase  default.xex: Validate")
+            return lines[:index + 1] + ["    Title ID  4D5308D2"] + lines[index + 1:]
+        def skip(lines):
+            return [line for line in lines if line != "  phase  default.xex: Discover"]
+        def other_phase(lines):
+            return [line.replace("default.xex: GapFill", "default.xex: Unknown") for line in lines]
+        def progress_after_failed(lines):
+            return lines + ["  start  fifadllzf.xex"]
+        def extra_module(lines):
+            index = lines.index("  phase  fifadllzf.xex: Validate")
+            return lines[:index + 1] + ["  start  other.xex"] + lines[index + 1:]
+        cases = (
+            ("other names, the same count", sequence_stderr(names=("a.xex", "b.xex")), 0),
+            ("the modules in another order", sequence_stderr(edit=swap), 0),
+            ("a Validate line twice", sequence_stderr(edit=twice), 0),
+            ("a marker of an earlier stage after a Validate",
+             sequence_stderr(edit=marker_after_validate), 0),
+            ("a phase missing", sequence_stderr(edit=skip), 0),
+            ("an unknown phase", sequence_stderr(edit=other_phase), 0),
+            ("a Failed line after an exit status 0",
+             sequence_stderr() + ["Failed: Write failed for 'x' (after 3.0s)"], 0),
+            ("no Failed line after an exit status 1", sequence_stderr(), 1),
+            ("an exit status that is neither 0 nor 1", sequence_stderr(), 137),
+            ("progress after the Failed line", sequence_stderr(
+                stop=(0, "Register"), reason=self.MILLICODE, edit=progress_after_failed), 1),
+            ("a validation failure in Scan", sequence_stderr(
+                stop=(0, "Scan"), reason=self.VALIDATION), 1),
+            ("a refusal in Register after Validate", sequence_stderr(
+                stop=(0, "Validate"), reason=self.MILLICODE), 1),
+            ("a reason of an earlier stage in the analysis", sequence_stderr(
+                stop=(1, "Register"), reason="Failed to load DLL module: fifadllzf"), 1),
+            ("another module after the last validation", sequence_stderr(edit=extra_module), 0),
+            ("no end", sequence_stderr(finish=False), 0))
+        for label, lines, exit_code in cases:
+            with self.subTest(case=label):
+                self.assertEqual(self.measure(lines, exit_code), (0, "inconsistent"))
+        with self.subTest(case="names that are not distinct"):
+            self.assertEqual(self.measure(sequence_stderr(), 0,
+                                          names=("default.xex", "default.xex")),
+                             (0, "inconsistent"))
+        with self.subTest(case="a cut stderr"):
+            self.assertEqual(self.measure(sequence_stderr(), 0, cut=True), (0, "not known"))
+        # Without the expected names, as diagnose calls it, nothing is measured.
+        name = f"b2-run-20261129T17{self.case:04d}Z"
+        self.run_folder("\n".join(sequence_stderr()) + "\n", "", name=name, exit_code=0)
+        with b1.RunFolder(os.path.join(self.logs, name)) as folder:
+            facts = b2.codegen_diagnosis(folder, 2, b2_compare.CODEGEN_SUMMARY)
+        self.assertEqual((facts["modules_validated"], facts["stderr_sequence"]),
+                         (None, "not known"))
 
 
 def millicode_case(address, target="fifadllzf"):

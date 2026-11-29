@@ -207,6 +207,47 @@ class FormatTests(Folder):
                 self.assertRefused(status, out, stdout)
                 self.assertIn("partial log", stdout)
 
+    def test_the_summary_of_stderr_stands_for_the_one_the_log_lacks(self):
+        # S-3 (docs/J2_B2_C21_STDERR.md): ReXGlue v0.11.0 writes the `Validation failed`
+        # summary to stderr only, and the detail to the log. The summary read on stderr is
+        # used when the log lacks one; the errors the log lists must still agree with it,
+        # and a log that holds another summary is refused.
+        error = (PREFIX + f"  0x{D:08X} from 0x{A:08X}: bl 0x{D:08X} from 0x{A:08X} has a "
+                          "target in no function")
+        millicode = (PREFIX + f"  bl 0x{D:08X} from 0x{A:08X} is inside a millicode run, off "
+                              "its entries")
+        detail = self.file("detail.log", "\n".join((error, error, millicode)) + "\n")
+        _, errors, failed = ac.parse_log(detail, stderr_summary=(2, 1))
+        self.assertTrue(failed)
+        self.assertEqual([kind for kind, _, _ in errors],
+                         ["unresolved_call", "unresolved_call", "millicode"])
+        for label, text, summary in (
+                ("an error the log lacks", "\n".join((error, millicode)) + "\n", (2, 1)),
+                ("an error the summary lacks", "\n".join((error, error, millicode)) + "\n",
+                 (1, 1)),
+                ("another summary in the log", "\n".join(
+                    (error, error, millicode, "Validation failed: 3 unresolved calls, "
+                                              "1 millicode errors")) + "\n", (2, 1)),
+                ("no error but a summary", PREFIX + "Recompiling wc2010\n", (1, 0))):
+            with self.subTest(label):
+                path = self.file("partial.log", text)
+                with self.assertRaises(ac.Refused):
+                    ac.parse_log(path, stderr_summary=summary)
+        # The same summary in the log and on stderr is one summary.
+        both = self.file("both.log", "\n".join((error, error, millicode, "Validation failed: "
+                                                "2 unresolved calls, 1 millicode errors"))
+                         + "\n")
+        self.assertTrue(ac.parse_log(both, stderr_summary=(2, 1))[2])
+        # After an exit status 0, a failure summary is refused wherever it comes from.
+        info = "[2026-01-01 00:00:00.000] [rexglue] [info] "
+        whole = self.file("whole.log", info + "Codegen summary: 12 written, 0 unchanged, "
+                                              "0 deleted, 0 module(s) up to date\n")
+        with self.assertRaises(ac.Refused):
+            ac.parse_log(whole, completed=True, stderr_summary=(0, 0))
+        # Without a summary on stderr, nothing changes.
+        with self.assertRaises(ac.Refused):
+            ac.parse_log(detail)
+
     def test_a_completed_log_must_be_whole(self):
         """B2 (docs/J2_B2_COMPATIBILITY.md section 6): after an exit status 0, a log with no
         `Codegen summary` line, cut in its last line, or with a failure summary is refused,
