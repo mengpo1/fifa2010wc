@@ -186,9 +186,21 @@ seulement `not applicable`.
   - une inclusion hors de `project/config/`, absolue, en lien, spéciale, absente,
     circulaire ou trop profonde n'est pas lue ; elle est comptée par catégorie.
 - L'original de G-3 n'est lu par aucune inclusion, donc pas lu.
-- **État de la configuration** : le manifeste et l'inventaire de `project/config/` sont
-  comparés aux empreintes que l'essai a gardées dans `state.json`. Le résultat est
-  `unchanged`, `changed` ou `not known`. Les empreintes ne sont jamais affichées.
+- **Les mêmes octets que l'essai** (revue [7255116476](https://github.com/mengpo1/fifa2010wc/pull/37#issuecomment-7255116476), point 2) :
+  - l'inventaire de `project/config/` porte sur le dossier **ouvert depuis le même
+    `ReadOnlyTree`** que les lectures, sans lien (`open_folder`, puis `survey_tree` sur
+    ce descripteur) ;
+  - il est pris **avant et après** les lectures ;
+  - chaque fichier de configuration lu doit être l'entrée de cet inventaire, par son
+    périphérique, son inode, sa taille, sa date de modification et l'empreinte des
+    octets mêmes qui sont analysés ;
+  - l'empreinte du manifeste est celle des octets analysés ;
+  - les deux doivent être celles que l'essai a gardées dans `state.json`.
+
+  Le résultat est `unchanged (manifest, inventory and files read)`,
+  `changed since the run`, `changed while read`, ou `not known` avec sa raison. Une
+  substitution entre l'inventaire et une lecture se voit donc. Les empreintes ne sont
+  jamais affichées.
 - `hash_module`, que l'inventaire utilise, ouvre désormais avec `O_NONBLOCK` et
   `O_NOCTTY`. Une entrée remplacée par une FIFO entre son relevé et sa lecture n'est
   donc plus attendue, et le contrôle d'identité la refuse. Sur un fichier ordinaire, rien
@@ -199,14 +211,27 @@ seulement `not applicable`.
 | Ligne | Contenu |
 |---|---|
 | `address of the reason` | `read` ou `not read` ; `aligned` ou non ; la ligne « Failed: » d'origine si elle n'est pas complète |
-| `configuration since run` | `unchanged (manifest and inventory)`, `changed since the run`, ou `not known` avec sa raison |
+| `configuration since run` | `unchanged (manifest, inventory and files read)`, `changed since the run`, `changed while read`, ou `not known` avec sa raison |
 | `failing binary` | `entrypoint` ou `module N`, et sa base : la ligne du journal et les compteurs de phases qui concordent, l'une ou l'autre seule (les compteurs seuls : présumé), ou `not known` |
 | `includes not read` | Seulement s'il y en a : comptes par catégorie |
 | `<binaire> entries` | Par binaire : entrées consommées, par provenance (`binary table`, `include k`, `include k.j`…) ; après un repère autofix ; nommées `sub_<its address>` ; avec `size`, `end` ou `parent` ; clés non canoniques ; clés refusées |
 | `shared entries` | Entrées de la couche partagée, fusionnées seulement dans l'image d'un module |
 | `at the address` | Entrées à l'adresse de la raison, par binaire et dans la couche partagée |
 | `entry N` | Pour chacune : binaire, provenance et profondeur, champs présents, nombre d'autres clés, forme du nom (`no name`, `a name of the form sub_<its address>`, `another name`), place par rapport au repère autofix, clé canonique ou non |
-| `correlation` | Une entrée, plusieurs (la dernière chargée est en vigueur), aucune, ou non établie ; toujours suivi de « other entries at millicode addresses, if any, are not known » |
+| `correlation with run` | `established`, ou `not established:` suivi des conditions qui manquent (ci-dessous) |
+| `correlation` | Établie : une entrée, plusieurs (la dernière chargée est en vigueur), aucune ; la couche partagée n'écrase pas l'entrée du module. Non établie : seulement ce que les fichiers lus maintenant contiennent à l'adresse, « no conclusion on which entry the run consumed or which one was in effect ». Toujours suivi de « other entries at millicode addresses, if any, are not known » |
+
+**Quand la corrélation est établie** (revue 7255116476, point 1). Il faut toutes ces
+conditions :
+- toutes les inclusions ont été lues ;
+- la configuration est `unchanged` : les octets analysés sont ceux de l'essai ;
+- la ligne « Failed: » est une seule ligne complète ;
+- le binaire en cause est donné par la ligne du journal **et** par les compteurs de
+  phases, qui concordent ;
+- l'adresse n'est pas seulement dans la couche partagée, dont la fusion dépend de l'image.
+
+Sinon, aucune conclusion d'unicité ni de priorité n'est donnée : seulement ce que
+contiennent les fichiers lus maintenant.
 
 **Jamais** : l'adresse, une clé, un nom de fonction, un chemin, une valeur ou une
 empreinte. La provenance est une position dans les `includes`. On la rapporte au
@@ -222,8 +247,12 @@ manifeste public du projet A : pour le module 1, `include 2` est
 - Elle reproduit le chargement de ReXGlue d'après ses sources. Un écart de lecture des
   fichiers TOML entre `tomllib` et `toml++` n'est pas exclu [I] ; il se verrait par une
   corrélation `no consumed entry`.
-- Si la configuration a changé depuis l'essai, la corrélation le dit, et n'est plus celle
-  des entrées de l'essai.
+- Si la configuration a changé depuis l'essai, ou n'est pas montrée identique, la
+  corrélation n'est pas établie : elle ne dit que ce que les fichiers lus maintenant
+  contiennent.
+- L'identité porte sur `project/config/`, ouvert depuis le même descripteur que les
+  lectures. Le dossier du projet lui-même est ouvert par son chemin, sans lien sur son
+  dernier composant ; ses parents sont ceux que `prepare` contrôle (`private-tree`).
 - La couche partagée est rapportée à part : la fusion dépend de l'image du module, non
   lue.
 
@@ -295,7 +324,7 @@ Il est analysé à part, dans `docs/J2_B2_C21_STDERR.md`. C'est une proposition 
 
 ## 10. Essais sans données du jeu
 
-- **Tests de B2** (`tools/test_b2_codegen.py`, `LocateTest`, 6 tests), sur des sorties aux
+- **Tests de B2** (`tools/test_b2_codegen.py`, `LocateTest`, 8 tests), sur des sorties aux
   formats des sources et des configurations synthétiques, aux adresses inventées :
   - l'entrée signalée est trouvée, sa provenance et son état donnés ;
   - plusieurs couches à la même adresse : inclusion imbriquée, section autofix, liste de
@@ -307,13 +336,22 @@ Il est analysé à part, dans `docs/J2_B2_C21_STDERR.md`. C'est une proposition 
     lu, ni attendu, ni modifié ;
   - configuration changée depuis l'essai, journal absent, ligne coupée, aucune entrée à
     l'adresse, empreintes absentes ;
+  - aucune conclusion sans corrélation établie : inclusion non lue, ligne coupée avec le
+    journal seul, journal et compteurs en désaccord, entrée seulement dans la couche
+    partagée ;
+  - l'identité des octets : la même empreinte, un manifeste changé, un arbre changé, un
+    changement pendant la lecture, un autre inode, d'autres octets, un fichier hors de
+    l'inventaire, une entrée spéciale, un dossier illisible, un manifeste non lu ; et de
+    bout en bout, le même contenu sous un autre inode ;
   - les autres raisons ne sont pas corrélées.
 
   Chaque appel est borné par un délai. Aucune adresse, clé, nom de fichier ou de fonction,
   aucun chemin, aucune valeur ni empreinte n'apparaît, et rien n'est écrit.
-- **Tests du moteur** (`tools/test_b1_extract.py`, `ReadOnlyTreeTest`, 2 tests) :
+- **Tests du moteur** (`tools/test_b1_extract.py`, `ReadOnlyTreeTest`, 3 tests) :
   - lecture composant par composant, sans lien ; refus de `..`, des chemins absolus et
     vides ;
+  - un dossier ouvert depuis l'arbre, sans lien, donne le même inventaire que son
+    chemin ; l'identité d'une lecture est celle que l'inventaire liste ;
   - FIFO non attendue, y compris par `hash_module`.
 - **Contrôle Nix `b2-codegen-selftest`** : sur la sortie du vrai `codegen`, qui échoue
   au stade `modules`, la corrélation doit dire `not applicable`. Le vrai `codegen` ne

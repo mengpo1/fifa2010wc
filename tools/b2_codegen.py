@@ -696,14 +696,18 @@ def target_name(file_path):
     return stem.replace(".", "_").replace(" ", "_")
 
 
-def read_toml(tree, path):
+def read_toml(tree, path, read=None):
     """(status, table, text) of a TOML file of `tree`: status is "ok", a read status of
-    the engine, "large" or "invalid"."""
-    status, data, more = tree.read(path, MAX_CONFIG_READ)
+    the engine, "large" or "invalid". With `read`, a list, the file read is appended as
+    (path, identity, sha256 of the very bytes parsed), for inputs_since_run."""
+    out = {}
+    status, data, more = tree.read(path, MAX_CONFIG_READ, out)
     if status != "ok":
         return status, None, None
     if more:
         return "large", None, None
+    if read is not None:
+        read.append((path, out.get("identity"), hashlib.sha256(data).hexdigest()))
     try:
         text = data.decode("utf-8")
         return "ok", tomllib.loads(text), text
@@ -725,14 +729,15 @@ def key_positions(text):
     return positions, marker
 
 
-def consumed_layers(tree, manifest):
+def consumed_layers(tree, manifest, read=None):
     """The configuration codegen consumes, as ReXGlue loads it: (layers, refused, status).
+    Each file read, the manifest included, is appended to `read` (read_toml).
     layers["shared"] and layers[i], for binary i (0 the entrypoint, then the modules), list
     in load order (includes first, depth first, then the table itself) the tuples
     (provenance, depth, table, text). The provenance is "manifest table", "binary table"
     or "include k", "include k.j"... by position, never a path. refused counts the
     includes not read, by fixed category."""
-    status, top, text = read_toml(tree, manifest)
+    status, top, text = read_toml(tree, manifest, read)
     if status != "ok":
         return None, {}, status
     refused = {}
@@ -760,7 +765,7 @@ def consumed_layers(tree, manifest):
             if rel in chain:
                 refuse("circular")
                 continue
-            got, parsed, parsed_text = read_toml(tree, rel)
+            got, parsed, parsed_text = read_toml(tree, rel, read)
             if got != "ok":
                 refuse(got)
                 continue
@@ -875,13 +880,68 @@ def failing_binary(facts, targets):
     return None, "not known: no log line names it, and the phase counts do not tell"
 
 
+def config_identity(engine, tree):
+    """(status, digest, entries by path) of project/config/, surveyed through the folder
+    opened from `tree` itself (ReadOnlyTree.open_folder: no link followed), so that the
+    inventory and the reads see the same tree. status is "ok", "not readable" or
+    "special": an unreadable or special entry, a link, a hard link."""
+    fd = tree.open_folder("config")
+    if fd is None:
+        return "not readable", None, {}
+    try:
+        survey = engine.survey_tree(fd, [], listing=True, content=True)
+    finally:
+        os.close(fd)
+    if survey["anomalies"]:
+        return "special", None, {}
+    entries = survey.get("entries", [])
+    digest = hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
+    return "ok", digest, {entry[0]: entry for entry in entries}
+
+
+def inputs_since_run(state, before, after, read, manifest):
+    """Whether the bytes the correlation parsed are those the run consumed: the manifest
+    parsed has the digest the run recorded; project/config/ surveyed before and after the
+    reads has the run's digest both times; and every configuration file read is, by its
+    device, inode, size, modification time and content, the entry of that survey. One of
+    fixed phrases; never a digest."""
+    digest, manifest_sha = state.get("config_digest"), state.get("manifest_sha256")
+    if not (isinstance(digest, str) and isinstance(manifest_sha, str)):
+        return "not known: the run recorded no digest"
+    if before[0] != "ok" or after[0] != "ok":
+        status = before[0] if before[0] != "ok" else after[0]
+        return ("not known: project config is not readable" if status == "not readable"
+                else "not known: project config holds an unreadable or special entry")
+    parsed = {path: (identity, sha) for path, identity, sha in read}
+    if manifest not in parsed:
+        return "not known: the manifest was not read"
+    if parsed[manifest][1] != manifest_sha or before[1] != digest:
+        return "changed since the run"
+    if after[1] != before[1]:
+        return "changed while read"
+    for path, (identity, sha) in parsed.items():
+        if path == manifest:
+            continue
+        entry = before[2].get(path[len("config/"):]) if path.startswith("config/") else None
+        if entry is None or entry[1] != "file" or identity is None or \
+                (entry[6], entry[7], entry[3], entry[4]) != tuple(identity) or \
+                entry[8] != sha:
+            return "not known: a file read is not the one surveyed"
+    return "unchanged (manifest, inventory and files read)"
+
+
 def binary_label(index):
     return "entrypoint" if index == 0 else f"module {index}"
 
 
-def locate_lines(facts, tree, manifest, since_run):
+def locate_lines(facts, located, since_run):
     """The lines of the correlation of a millicode-config reason with the consumed
-    configuration: fixed identifiers and counts only."""
+    configuration: fixed identifiers and counts only. `located` is what consumed_layers
+    returned, `since_run` what inputs_since_run said. What the files read now hold is
+    always told; that an entry is the one, or the one in effect, only when the
+    correlation with the run is established (PR #37, review 7255116476): every include
+    read, the bytes parsed shown to be the run's, the Failed line complete, the failing
+    binary given by the log line and the phase counts alike, and no shared entry alone."""
     lines = ["config correlation: read only; no address, key, name, path, value or hash "
              "is shown"]
     address = facts.get("_reason_address")
@@ -893,15 +953,15 @@ def locate_lines(facts, tree, manifest, since_run):
                  + ("" if facts["failure_line"] == "one, complete" else
                     f", from a Failed line {facts['failure_line'][5:]}"))
     lines.append(f"  {'configuration since run':<24} {since_run}")
-    layers, refused, status = consumed_layers(tree, manifest)
+    layers, refused, status = located
     if layers is None:
         return lines + [f"  {'manifest':<24} {status}",
                         "correlation: not established, the manifest is not readable"]
     targets = layers["targets"]
     index, basis = failing_binary(facts, targets)
+    known = index is not None and index < len(targets)
     lines.append(f"  {'failing binary':<24} "
-                 + (f"{binary_label(index)}, from {basis}" if index is not None and
-                    index < len(targets) else basis))
+                 + (f"{binary_label(index)}, from {basis}" if known else basis))
     if refused:
         lines.append(f"  {'includes not read':<24} "
                      + ", ".join(f"{k} {v}" for k, v in sorted(refused.items())))
@@ -914,9 +974,8 @@ def locate_lines(facts, tree, manifest, since_run):
                      + (", ".join(f"{p} {n}" for p, n in by_prov.items()) or "none")
                      + f"; after an autofix marker {counts['autofix']}; named sub_<its "
                      f"address> {counts['named']}; with size, end or parent "
-                     f"{counts['sized']}; "
-                     f"non-canonical keys {counts['non-canonical']}; refused keys "
-                     f"{counts['refused-keys']}")
+                     f"{counts['sized']}; non-canonical keys {counts['non-canonical']}; "
+                     f"refused keys {counts['refused-keys']}")
     shared, shared_counts, _ = entries_at(layers["shared"], address)
     lines.append(f"  {'shared entries':<24} {shared_counts['entries']} consumed, merged into "
                  "a module only when inside its image")
@@ -929,40 +988,58 @@ def locate_lines(facts, tree, manifest, since_run):
         for entry in found:
             shown += 1
             lines.append(f"  {'entry ' + str(shown):<24} {binary_label(i)}, {entry['prov']}"
-                         f" (depth {entry['depth']}), fields "
-                         f"{entry['fields']}, other keys {entry['other_keys']}, "
-                         f"{entry['form']}, {entry['place']}, {entry['key']}")
+                         f" (depth {entry['depth']}), fields {entry['fields']}, other keys "
+                         f"{entry['other_keys']}, {entry['form']}, {entry['place']}, "
+                         f"{entry['key']}")
     for entry in shared:
         shown += 1
         lines.append(f"  {'entry ' + str(shown):<24} shared, {entry['prov']} (depth "
-                     f"{entry['depth']}), fields {entry['fields']}, other "
-                     f"keys {entry['other_keys']}, {entry['form']}, {entry['place']}, "
+                     f"{entry['depth']}), fields {entry['fields']}, other keys "
+                     f"{entry['other_keys']}, {entry['form']}, {entry['place']}, "
                      f"{entry['key']}")
-    if index is None or index >= len(targets):
-        verdict = (f"not established, the failing binary is not known; at the address: "
-                   f"{total} consumed {'entry' if total == 1 else 'entries'} of the binaries, "
-                   f"{len(shared)} shared")
-    else:
-        mine = found_by_binary.get(index, [])
-        if len(mine) == 1:
-            verdict = (f"one consumed entry of {binary_label(index)} is at the address of the "
-                       f"reason, in its {mine[0]['prov']}")
-        elif len(mine) > 1:
-            verdict = (f"{len(mine)} consumed entries of {binary_label(index)} are at the "
-                       f"address of the reason; the last one loaded, in its "
-                       f"{mine[-1]['prov']}, is in effect")
-        elif shared:
-            verdict = ("no entry of the failing binary, but a shared one, is at the address "
-                       "of the reason")
-        else:
-            verdict = ("no consumed entry is at the address of the reason: the configuration "
-                       "read is not the one the run consumed, or the reading differs")
-        others = total - len(mine)
-        if others:
-            verdict += (f"; {others} {'entry' if others == 1 else 'entries'} of another "
-                        f"binary {'is' if others == 1 else 'are'} at it too")
+    mine = found_by_binary.get(index, []) if known else []
+    # The correlation with the run: every condition, or no conclusion on which entry.
+    missing = []
+    if refused:
+        missing.append("includes not read")
     if not since_run.startswith("unchanged"):
-        verdict += "; the configuration may differ from the run's"
+        missing.append("configuration " + ("changed since the run"
+                                           if since_run.startswith("changed") else
+                                           "not shown to be the run's"))
+    if facts["failure_line"] != "one, complete":
+        missing.append("the Failed line is incomplete")
+    if not known:
+        missing.append("the failing binary is not known")
+    elif basis != "the log line and the phase counts, which agree":
+        missing.append("the failing binary rests on one basis only")
+    if shared and not mine:
+        missing.append("a shared entry, merged only inside the module image, is not checked")
+    lines.append(f"  {'correlation with run':<24} "
+                 + ("established" if not missing else "not established: "
+                    + ", ".join(missing)))
+    if missing:
+        seen = len(mine) if known else total
+        whose = binary_label(index) if known else "the binaries"
+        verdict = (f"not established; in the files read now, {seen} "
+                   f"{'entry' if seen == 1 else 'entries'} of {whose} and {len(shared)} "
+                   "shared are at the address of the reason; no conclusion on which entry "
+                   "the run consumed or which one was in effect")
+    elif len(mine) == 1:
+        verdict = (f"one consumed entry of {binary_label(index)} is at the address of the "
+                   f"reason, in its {mine[0]['prov']}")
+    elif len(mine) > 1:
+        verdict = (f"{len(mine)} consumed entries of {binary_label(index)} are at the "
+                   f"address of the reason; the last one loaded, in its {mine[-1]['prov']}, "
+                   "is in effect")
+    else:
+        verdict = ("no consumed entry is at the address of the reason: the reading differs "
+                   "from codegen's")
+    if not missing and mine and shared:
+        verdict += "; the shared one is not merged over it (the module keeps its own entry)"
+    others = total - len(mine)
+    if not missing and others:
+        verdict += (f"; {others} {'entry' if others == 1 else 'entries'} of another "
+                    f"binary {'is' if others == 1 else 'are'} at it too")
     return lines + [f"correlation: {verdict}. Other entries at millicode addresses, if "
                     "any, are not known from these outputs"]
 
@@ -1645,28 +1722,18 @@ def make_profile(engine, compare, project):
             except OSError:
                 return lines + ["config correlation: not established, the project folder "
                                 "is not readable"]
+            manifest, read = os.path.basename(MANIFEST), []
             with tree:
-                return lines + locate_lines(facts, tree, os.path.basename(MANIFEST),
-                                            self.since_run(ctx, tree, state))
-
-        def since_run(self, ctx, tree, state):
-            """Whether the manifest and project/config/ are those of the run: their digests
-            against those the run recorded in state.json, never shown."""
-            digest, manifest_sha = state.get("config_digest"), state.get("manifest_sha256")
-            if not (isinstance(digest, str) and isinstance(manifest_sha, str)):
-                return "not known: the run recorded no digest"
-            status, data, more = tree.read(os.path.basename(MANIFEST), MAX_CONFIG_READ)
-            if status != "ok" or more:
-                return f"not known: the manifest is {status if status != 'ok' else 'large'}"
-            try:
-                current = inventory(engine, self.config_root(ctx))
-            except OSError:
-                return "not known: project config is not readable"
-            if current["unreadable"] or current["others"]:
-                return "not known: project config holds an unreadable or special entry"
-            same = (hashlib.sha256(data).hexdigest() == manifest_sha and
-                    current["digest"] == digest)
-            return "unchanged (manifest and inventory)" if same else                 "changed since the run"
+                # The same tree is surveyed before and after the reads, and every file read
+                # is checked against that survey (inputs_since_run).
+                before = config_identity(engine, tree)
+                located = consumed_layers(tree, manifest, read)
+                after = config_identity(engine, tree)
+            if located[0] is None:
+                since = f"not known: the manifest is {located[2]}"
+            else:
+                since = inputs_since_run(state, before, after, read, manifest)
+            return lines + locate_lines(facts, located, since)
 
         def summary_lines(self, ctx, figures):
             results = figures

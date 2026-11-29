@@ -2077,7 +2077,9 @@ def survey_tree(root, modules, listing=False, content=False):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     anomalies = figures["anomalies"]
     try:
-        root_fd = os.open(root, flags)
+        # A root given as a descriptor (an int) is the folder already open by the caller,
+        # who keeps it: the survey works on a duplicate (issue #32, comment 7255116476).
+        root_fd = os.dup(root) if isinstance(root, int) else os.open(root, flags)
     except OSError as exc:
         anomalies.append(["unreadable folder", f". ({exc.strerror})"])
         return figures
@@ -2854,12 +2856,13 @@ READ_STATUSES = ("ok", "absent", "unreadable", "not-regular")
 JSON_STATUSES = READ_STATUSES[1:] + ("large", "invalid")
 
 
-def read_regular_at(dir_fd, name, limit):
+def read_regular_at(dir_fd, name, limit, out=None):
     """(status, data, more) of the entry `name` of the folder open as `dir_fd`: status is
     one of READ_STATUSES; data holds at most `limit` bytes, and only of a regular file;
     more is True when the file holds more than that. lstat before the open, O_NOFOLLOW,
     O_NONBLOCK and O_NOCTTY, fstat after it on the same inode, always closed: a link, a
-    FIFO, a socket, a device or a folder is never read nor waited for."""
+    FIFO, a socket, a device or a folder is never read nor waited for. With `out`, a
+    dict, out["identity"] is (device, inode, size, mtime_ns) of the file read."""
     try:
         before = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -2893,6 +2896,8 @@ def read_regular_at(dir_fd, name, limit):
     finally:
         os.close(fd)
     data = b"".join(chunks)
+    if out is not None:
+        out["identity"] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
     return "ok", data[:limit], len(data) > limit
 
 
@@ -2924,7 +2929,7 @@ class ReadOnlyTree:
             raise ValueError("a file of the folder is a relative path without . or ..")
         return parts
 
-    def read(self, path, limit):
+    def read(self, path, limit, out=None):
         """(status, data, more), as read_regular_at, for a path relative to the folder; a
         folder on the way that is not one, or a link, is not-regular."""
         parts = self.parts(path)
@@ -2950,7 +2955,30 @@ class ReadOnlyTree:
                 if (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
                     return "unreadable", b"", False
                 dir_fd = fd
-            return read_regular_at(dir_fd, parts[-1], limit)
+            return read_regular_at(dir_fd, parts[-1], limit, out)
+        finally:
+            for fd in opened:
+                os.close(fd)
+
+    def open_folder(self, path):
+        """A descriptor of the folder `path` of the tree, opened component by component
+        without following a link, or None. The caller closes it."""
+        opened, dir_fd = [], self.fd
+        try:
+            for part in self.parts(path):
+                before = os.stat(part, dir_fd=dir_fd, follow_symlinks=False)
+                if not stat.S_ISDIR(before.st_mode):
+                    return None
+                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                             | os.O_CLOEXEC, dir_fd=dir_fd)
+                opened.append(fd)
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
+                    return None
+                dir_fd = fd
+            return os.dup(dir_fd)
+        except OSError:
+            return None
         finally:
             for fd in opened:
                 os.close(fd)
@@ -2980,10 +3008,10 @@ class RunFolder(ReadOnlyTree):
     """A run folder, opened without following a link, for reading only: its files are
     plain names."""
 
-    def read(self, name, limit):
+    def read(self, name, limit, out=None):
         if not name or "/" in name or name in (".", ".."):
             raise ValueError("a file of the run folder is a plain name")
-        return super().read(name, limit)
+        return super().read(name, limit, out)
 
 
 def report_steps(report):

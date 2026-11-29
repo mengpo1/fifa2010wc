@@ -634,6 +634,7 @@ in
           test_unexpected_json_gives_fixed_lines_never_a_traceback \
           test_paths_are_read_component_by_component_without_links \
           test_a_listed_file_replaced_by_a_fifo_is_not_waited_for \
+          test_a_folder_opened_from_the_tree_is_surveyed_as_its_path \
           test_a_valid_closure_is_checked_and_reported test_absent_closure_refuses_everything \
           test_invalid_closure_is_refused_before_anything_starts \
           test_missing_dependency_is_refused_before_anything_starts test_sandbox_blockers \
@@ -896,7 +897,9 @@ in
           test_keys_and_entries_are_read_as_codegen_reads_them \
           test_the_configuration_is_read_with_the_protections \
           test_changes_missing_log_cut_reason_and_no_entry \
-          test_other_reasons_are_not_correlated
+          test_other_reasons_are_not_correlated \
+          test_no_conclusion_without_an_established_correlation \
+          test_the_inputs_are_those_surveyed
         cat "$out/sandbox-mode.txt"
         B=${b2-codegen}/bin/fifa2010wc-b2-codegen
         "$B" --help > "$out/help.txt"

@@ -1717,6 +1717,32 @@ class ReadOnlyTreeTest(unittest.TestCase):
         self.assertTrue(stat.S_ISFIFO(os.lstat(os.path.join(self.root, "config",
                                                             "fifo.toml")).st_mode))
 
+    def test_a_folder_opened_from_the_tree_is_surveyed_as_its_path(self):
+        # Issue #32, comment 7255116476: the B2 correlation surveys the very folder it reads
+        # through; a descriptor gives the same entries as the path, and a read gives the
+        # identity that the survey lists.
+        with b1.ReadOnlyTree(self.root) as tree:
+            fd = tree.open_folder("config/sub")
+            self.assertIsNotNone(fd)
+            try:
+                by_fd = b1.survey_tree(fd, [], listing=True, content=True)
+                os.fstat(fd)  # still open: the survey worked on a duplicate
+            finally:
+                os.close(fd)
+            by_path = b1.survey_tree(os.path.join(self.root, "config", "sub"), [],
+                                     listing=True, content=True)
+            self.assertEqual(by_fd["entries"], by_path["entries"])
+            for path in ("config/link", "config/l.toml", "config/missing", "config/fifo.toml"):
+                with self.subTest(path=path):
+                    self.assertIsNone(tree.open_folder(path))
+            out = {}
+            self.assertEqual(tree.read("config/sub/a.toml", 64, out)[0], "ok")
+            st = os.stat(os.path.join(self.root, "config", "sub", "a.toml"))
+            self.assertEqual(out["identity"], (st.st_dev, st.st_ino, st.st_size,
+                                               st.st_mtime_ns))
+            listed = [e for e in by_fd["entries"] if e[0] == "a.toml"][0]
+            self.assertEqual((listed[6], listed[7], listed[3], listed[4]), out["identity"])
+
     def test_a_listed_file_replaced_by_a_fifo_is_not_waited_for(self):
         # hash_module opens with O_NONBLOCK: the identity check then refuses the FIFO.
         listed = os.stat(os.path.join(self.root, "config", "sub", "a.toml"))
