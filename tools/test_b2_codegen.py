@@ -2004,6 +2004,343 @@ def real_bwrap():
     return t1.real_bwrap()
 
 
+def row(label, text):
+    return f"  {label:<28} {text}"
+
+
+RUN2 = "b2-run-20261129T194052Z"
+UNRESOLVED = ("Unresolved bl target 0x82000040 from 0x82000010",
+              "Unresolved b target 0x82000044 from 0x82000014",
+              "Unresolved function 0x82000048 from 0x82000018",
+              "Unresolved function 0x8200004C from 0x8200001C (no CallTarget in FunctionNode)",
+              "Unresolved conditional branch to 0x82000050 from 0x82000020",
+              "Unresolved conditional branch to 0x82000054 from 0x82000024 (no CallTarget)")
+CODEGEN_SUMMARY = "Codegen summary: 718 written, 0 unchanged, 0 deleted, 0 module(s) up to date"
+
+
+class PostflightFixture(DiagnoseFixture):
+    """A run folder of a second real run: its postflight output lists files written outside
+    the private folder, at made-up places of the fixture; the times of the marker, of the
+    codegen outputs and of the postflight output are set from now."""
+
+    def write_run(self, paths, written=None, watch=(), times=None, c21=None, log="",
+                  name=RUN2, output="postflight.txt"):
+        run_dir = os.path.join(self.logs, name)
+        os.mkdir(run_dir, 0o700)
+        times = dict({"marker": -1000, "end": 1000, "seconds": 1500.0, "postflight": 2000},
+                     **(times or {}))
+        lines = ["note: optional watched folder absent: none"] + [
+            b2.WRITTEN_OUTSIDE + path for path in paths] + ["FINDING: incomplete check: none"]
+        files = {"codegen.stdout": "", "codegen.stderr": "", "codegen.log": log,
+                 "b2.marker": "", output: "\n".join(lines) + "\n"}
+        for file, content in files.items():
+            if file in times.get("absent", ()):
+                continue
+            with open(os.path.join(run_dir, file), "w") as f:
+                f.write(content)
+        now = time.time()
+        for file, key in (("b2.marker", "marker"), ("codegen.stdout", "end"),
+                          ("codegen.stderr", "end"), ("codegen.log", "end"),
+                          (output, "postflight")):
+            if os.path.exists(os.path.join(run_dir, file)):
+                os.utime(os.path.join(run_dir, file), (now, now + times[key]))
+        b1.write_state(run_dir, {"tool_version": b2.VERSION, "command": "run",
+                                 "phase": "complete", "binaries": [{}, {}],
+                                 "watch": list(watch)})
+        count = len(set(paths)) if written is None else written
+        steps = [{"step": "codegen", "exit_code": 0, "seconds": times["seconds"],
+                  "facts": {}, "findings": []},
+                 {"step": "postflight", "status": "finding", "exit_code": 1,
+                  "output": output, "facts": {}, "notes": [],
+                  "findings": [{"code": "guard-written-outside", "detail": "file written "
+                                "outside the private folder: $HOME"}] * count
+                  + [{"code": "guard-incomplete", "detail": "incomplete check"}]}]
+        if c21:
+            steps.append({"step": "c21", "status": "finding", "facts": {},
+                          "findings": [{"code": "codegen-log-refused", "detail": c21}]})
+        with open(os.path.join(run_dir, "report.json"), "w") as f:
+            json.dump({"steps": steps}, f)
+        return name
+
+    def make(self, *parts, link=None, content="x"):
+        path = os.path.join(*parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if link:
+            os.symlink(link, path)
+        else:
+            with open(path, "w") as f:
+                f.write(content)
+        return path
+
+    def classify(self, name=RUN2, index=None):
+        # postflight_lines in this process, with the places of the fixture.
+        ctx = types.SimpleNamespace(private=os.path.realpath(self.private),
+                                    home=os.path.realpath(self.home),
+                                    tmp_watch=os.path.normpath(self.tmp),
+                                    repo=os.path.realpath(self.repo))
+        saved = b2.private_index
+        if index:
+            b2.private_index = index
+        try:
+            with b1.RunFolder(os.path.join(self.logs, name)) as folder:
+                _, state = folder.json(b1.STATE_FILE)
+                steps = b1.report_steps(folder.json("report.json")[1])
+                lines = b2.postflight_lines(ctx, folder, state, steps)
+        finally:
+            b2.private_index = saved
+        text = "\n".join(lines) + "\n"
+        self.assert_undisclosed(text)
+        return text
+
+
+class PostflightTest(PostflightFixture):
+    """Issue #32, comment 7261851098: the written-outside findings of postflight, classified
+    read only, in fixed categories and counts: where, what they are now, when they changed,
+    whether they are unique, and their relation to the private folder."""
+
+    def test_findings_are_classified_by_place_nature_and_time(self):
+        home, tmp = self.home, self.tmp
+        paths = [self.make(home, ".cache", "app", "a.bin"),
+                 self.make(home, ".config", "b", link="nowhere"),
+                 self.make(home, "Documents", "v.txt"),
+                 self.bound_file,
+                 os.path.join(tmp, "gone.txt"),
+                 self.make(self.repo, "result"),
+                 self.make(self.persist, "p.dat"),
+                 os.path.join(tmp, "sub", "linkdir", "f"),
+                 "relative/x"]
+        os.makedirs(os.path.join(tmp, "elsewhere"))
+        self.make(tmp, "elsewhere", "f")
+        os.makedirs(os.path.join(tmp, "sub"))
+        os.symlink(os.path.join(tmp, "elsewhere"), os.path.join(tmp, "sub", "linkdir"))
+        name = self.write_run(paths, watch=[self.persist])
+        out = self.diagnose(name)
+        self.assert_lines(out, (
+            "postflight findings: read only; no path, name, value or hash is shown; a change "
+            "seen in the window is an observation, never an attribution\n",
+            row("findings in the report", "written outside 9, incomplete 1, other 0") + "\n",
+            row("postflight output", "written-outside lines 9, as many as the report") + "\n",
+            row("distinct paths", "9 (repeated 0)") + "\n",
+            row("location", "authorized 0, external 7, unknown 2") + "\n",
+            row("where", "home 4, mount under home 1, tmp 2, mount under tmp 0, repository 1, "
+                         "mount elsewhere 0, none 1 (in 1 of 1 watched mounts)") + "\n",
+            row("under home", "cache 1, config 1, data 0, state 0, other .local 0, "
+                              "other hidden 0, visible 2, top level 1") + "\n",
+            row("now", "regular file 5, link 1, other type 0, gone 1, through a link 1, "
+                       "unreadable 0, not absolute 1; with several links 0") + "\n",
+            row("owner now", "the user 6, root 0, another 0") + "\n",
+            row("last change seen now", "before the marker 0, after the marker, before the "
+                "codegen 0, during the codegen 6, after the codegen, before postflight 0, "
+                "changed again since postflight 0, in the window, codegen times not known 0, "
+                "not known 3") + "\n",
+            row("identities", "distinct 6, shared by several paths 0") + "\n",
+            row("relation to private folder", "same identity as a private entry 0, under an "
+                "alias of the private folder 0") + "\n",
+            "postflight: 9 paths outside the private folder, none with the identity or a "
+            "folder of the private folder; when they changed is an observation; which process "
+            "wrote them is not known\n"))
+
+    def test_the_time_of_each_change_is_placed_in_the_window(self):
+        cases = (({"marker": 500}, "before the marker"),
+                 ({"seconds": 100.0}, "after the marker, before the codegen"),
+                 ({}, "during the codegen"),
+                 ({"end": -100, "seconds": 10.0}, "after the codegen, before postflight"),
+                 ({"end": -100, "seconds": 10.0, "postflight": -50},
+                  "changed again since postflight"),
+                 ({"absent": ("codegen.stdout", "codegen.stderr", "codegen.log")},
+                  "in the window, codegen times not known"),
+                 ({"absent": ("b2.marker",)}, "not known"))
+        for index, (times, slot) in enumerate(cases):
+            with self.subTest(slot=slot):
+                path = self.make(self.home, ".cache", f"t{index}")
+                name = self.write_run([path], times=times,
+                                      name=f"b2-run-20261129T19405{index}Z")
+                self.assertIn(b2.counts_line("last change seen now", {slot: 1}, b2.WHEN)
+                              + "\n", self.classify(name))
+
+    def test_repeated_lines_shared_identities_and_counts_are_told(self):
+        one = self.make(self.home, ".local", "state", "h1")
+        two = os.path.join(self.home, ".local", "share", "h2")
+        os.link(one, two)
+        other = self.make(self.tmp, "t")
+        name = self.write_run([one, two, other, other], written=4)
+        out = self.classify(name)
+        self.assert_lines(out, (
+            row("postflight output", "written-outside lines 4, as many as the report"),
+            row("distinct paths", "3 (repeated 1)"),
+            row("under home", "cache 0, config 0, data 1, state 1, other .local 0"),
+            "; with several links 2\n",
+            row("identities", "distinct 2, shared by several paths 1")))
+        name = self.write_run([one, two, other], written=4,
+                              name="b2-run-20261129T194053Z")
+        self.assertIn(row("postflight output", "written-outside lines 3, NOT as many as the "
+                                               "report"), self.classify(name))
+
+    def test_a_hard_link_to_a_private_entry_is_signalled(self):
+        private = self.make(self.private, "generated", "default", "out.cpp")
+        outside = os.path.join(self.home, "Documents", "copy.cpp")
+        os.makedirs(os.path.dirname(outside))
+        os.link(private, outside)
+        name = self.write_run([outside])
+        out = self.diagnose(name)
+        self.assert_lines(out, (
+            row("relation to private folder", "same identity as a private entry 1, under an "
+                "alias of the private folder 0"),
+            "postflight: ATTENTION, 1 findings share an identity or a folder with the private "
+            "folder: keep the run folder, the private folder and these files as they are; "
+            "delete, move or open nothing; start no run; share these counts\n"))
+
+    def test_an_alias_of_the_private_folder_is_authorized_and_signalled(self):
+        # A bind mount of the private folder needs root: its identity is given to a folder
+        # of the fixture instead.
+        alias = os.path.join(self.home, "alias")
+        path = self.make(alias, "inside", "f")
+        st = os.lstat(alias)
+        real = b2.private_index
+
+        def index(private):
+            folders, entries, complete = real(private)
+            return folders | {(st.st_dev, st.st_ino)}, entries, complete
+
+        out = self.classify(self.write_run([path]), index=index)
+        self.assert_lines(out, (
+            row("location", "authorized 1, external 0, unknown 0"),
+            row("relation to private folder", "same identity as a private entry 0, under an "
+                "alias of the private folder 1"),
+            "postflight: ATTENTION, 1 findings share"))
+
+    def test_an_incomplete_index_or_output_concludes_nothing(self):
+        path = self.make(self.tmp, "t")
+        out = self.classify(self.write_run([path]),
+                            index=lambda private: (set(), set(), False))
+        self.assert_lines(out, ("; the private folder was not read in full\n",
+                                "postflight: not concluded, the private folder could not be "
+                                "read in full\n"))
+        name = self.write_run([path], times={"absent": ("postflight.txt",)},
+                              name="b2-run-20261129T194053Z")
+        self.assert_lines(self.classify(name), (
+            row("postflight output", "absent"),
+            "postflight: not classified, the output of the guard is not readable in full\n"))
+        if os.geteuid() != 0:
+            locked = os.path.join(self.tmp, "locked")
+            os.mkdir(locked, 0o700)
+            self.make(locked, "f")
+            os.chmod(locked, 0)
+            self.addCleanup(os.chmod, locked, 0o700)
+            name = self.write_run([os.path.join(locked, "f")],
+                                  name="b2-run-20261129T194054Z")
+            self.assert_lines(self.classify(name), (
+                row("location", "authorized 0, external 0, unknown 1"),
+                "unreadable 1, not absolute 0"))
+
+    def test_a_run_without_written_outside_finding_is_told_so(self):
+        name = self.run_folder("", "", exit_code=0, name=RUN2)
+        out = self.diagnose(name)
+        self.assert_lines(out, ("postflight: no written-outside finding to classify\n",
+                                "c21 log refusal: none in the report\n"))
+
+
+class LogRefusalTest(PostflightFixture):
+    """Issue #32, comment 7261851098: why the log was refused for C2.1, in a fixed category,
+    and its lines counted by fixed category; D-023 stays as it is."""
+
+    def test_each_refusal_of_parse_log_has_its_category(self):
+        info = log_line("I", "rexglue", CODEGEN_SUMMARY)
+        error = "  bl 0x82000040 from 0x82000010 has a target in no function"
+        failed = "Validation failed: {} unresolved calls, 0 millicode errors"
+        cases = ((b"\xff\n", False, None, "encoding"),
+                 (b"\n", False, None, "empty"),
+                 (info.rstrip("\n"), True, None, "summary: the last line is cut"),
+                 (log_line("I", "x", "hello"), True, None,
+                  "summary: no Codegen summary after an exit status 0"),
+                 (info + info, True, None, "summary: two Codegen summary lines"),
+                 (log_line("E", "codegen", UNRESOLVED[0]), False, None,
+                  "format: a line about an entry in no known format"),
+                 (log_line("E", "codegen", "Invalid function address key: zz"), False, None,
+                  "format: a [functions] key refused by ReXGlue"),
+                 (log_line("E", "x", failed.format(1)) + log_line("E", "x", failed.format(2)),
+                  False, None, "inconsistency: two failure summaries"),
+                 (log_line("E", "x", failed.format(1)) + log_line("E", "x", error), False,
+                  (2, 0), "inconsistency: the summaries of the log and stderr differ"),
+                 (log_line("E", "x", error), False, None,
+                  "inconsistency: errors without a failure summary"),
+                 (log_line("E", "x", failed.format(1)) + info, True, None,
+                  "summary: a failure summary after an exit status 0"),
+                 (log_line("E", "x", failed.format(2)) + log_line("E", "x", error), False,
+                  None, "inconsistency: the counts of the summary and the errors differ"))
+        for data, completed, summary, category in cases:
+            with self.subTest(category=category):
+                data = data if isinstance(data, bytes) else data.encode()
+                with self.assertRaises(b2_compare.Refused) as caught:
+                    b2_compare.parse_log("codegen.log", completed=completed,
+                                         stderr_summary=summary, data=data)
+                self.assertEqual(b2.refusal_reason(str(caught.exception)), category)
+        for detail, category in (("codegen.log: absent", "read"),
+                                 ("codegen.log: unreadable", "read"),
+                                 ("codegen.log: not-regular", "read"),
+                                 ("cannot read codegen.log: denied", "read"),
+                                 ("codegen.log: larger than the scan", "size"),
+                                 ("a reason of a later version", "other")):
+            self.assertEqual(b2.refusal_reason(detail), category)
+
+    def test_the_lines_of_the_log_are_counted_by_family(self):
+        log = ([log_line("I", "rexglue", "Recompiling wc2010")]
+               + [log_line("E" if "bl" in line or "function" in line else "W", "codegen",
+                           line) for line in UNRESOLVED]
+               + [log_line("E", "codegen", UNRESOLVED[0]),
+                  log_line("E", "codegen", "functions 0x82000058 in a format of a later "
+                                           "version"),
+                  log_line("W", "codegen", "Analyze: function 0x8200005C not in any code "
+                                           "region"),
+                  "free text\n", log_line("I", "rexglue", CODEGEN_SUMMARY)])
+        counts, builder, first = b2.log_lines_count("".join(log).encode(), b2_compare)
+        self.assertEqual((counts["lines"], counts["E"], counts["W"], counts["I"],
+                          counts["other format"], counts["no known format"],
+                          counts["known diagnostics"], counts["Codegen summary"]),
+                         (12, 5, 4, 2, 1, 8, 1, 1))
+        self.assertEqual(builder, {"unresolved function, no call target": 1,
+                                   "unresolved function": 1,
+                                   "unresolved branch, no call target": 1,
+                                   "unresolved branch": 1, "unresolved b": 1,
+                                   "unresolved bl": 2, "other": 1})
+        self.assertEqual(first, "builder: unresolved bl")
+        counts, _, first = b2.log_lines_count(b"".join(
+            [log_line("E", "codegen", UNRESOLVED[1]).encode(), b"\xff\n"]), b2_compare)
+        self.assertEqual((counts["not UTF-8"], first),
+                         (1, "none: the whole log is refused, it is not UTF-8"))
+
+    def test_a_refused_log_is_diagnosed_without_disclosure(self):
+        log = "".join([log_line("I", "rexglue", "Recompiling wc2010")]
+                      + [log_line("E", "codegen", line) for line in UNRESOLVED]
+                      + [log_line("I", "rexglue", CODEGEN_SUMMARY)])
+        name = self.write_run([], written=0, log=log,
+                              c21="codegen.log:2: diagnostic in an unknown format")
+        out = self.diagnose(name)
+        self.assert_lines(out, (
+            "c21 log refusal: read only; no line, address, name or value is shown\n",
+            row("reason in the report", "format: a line about an entry in no known format"),
+            row("log", "lines 8, ends with a new line, not UTF-8 0, larger than the scan no"),
+            row("lines by level", "E 6, W 0, I 2, other level 0, other format 0"),
+            row("known lines", "unresolved calls 0, millicode 0, failure summaries 0, Codegen "
+                               "summary 1, refused keys 0, known diagnostics 0"),
+            row("lines in no known format", "6: builder unresolved function, no call target "
+                "1, builder unresolved function 1, builder unresolved branch, no call target "
+                "1, builder unresolved branch 1, builder unresolved b 1, builder unresolved "
+                "bl 1, other 0"),
+            row("first line refused", "builder: unresolved bl"),
+            "c21 log refusal: the log holds 6 lines of the code builder about unresolved "
+            "targets, written after the validation, in a format parse_log does not know; "
+            "codegen returns 0 with them; C2.1 stays not measured (D-023); to count them is a "
+            "change of the rule, for arbitration\n",
+            "postflight: no written-outside finding to classify\n"))
+        name = self.write_run([], written=0, log="", c21="codegen.log: larger than the scan",
+                              name="b2-run-20261129T194053Z")
+        self.assert_lines(self.diagnose(name), (
+            row("reason in the report", "size"),
+            "c21 log refusal: the category above is the reason; C2.1 stays not measured "
+            "(D-023)\n"))
+
+
 class RealSandboxTest(B2Fixture):
     def setUp(self):
         super().setUp()

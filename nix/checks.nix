@@ -906,7 +906,17 @@ in
           test_c21_is_measured_only_on_a_complete_stderr_for_every_module \
           test_a_failure_after_the_validation_is_measured \
           test_an_inconsistent_stderr_measures_nothing \
-          test_the_sequence_of_the_sdk_is_measured test_anything_else_is_inconsistent
+          test_the_sequence_of_the_sdk_is_measured test_anything_else_is_inconsistent \
+          test_findings_are_classified_by_place_nature_and_time \
+          test_the_time_of_each_change_is_placed_in_the_window \
+          test_repeated_lines_shared_identities_and_counts_are_told \
+          test_a_hard_link_to_a_private_entry_is_signalled \
+          test_an_alias_of_the_private_folder_is_authorized_and_signalled \
+          test_an_incomplete_index_or_output_concludes_nothing \
+          test_a_run_without_written_outside_finding_is_told_so \
+          test_each_refusal_of_parse_log_has_its_category \
+          test_the_lines_of_the_log_are_counted_by_family \
+          test_a_refused_log_is_diagnosed_without_disclosure
         cat "$out/sandbox-mode.txt"
         B=${b2-codegen}/bin/fifa2010wc-b2-codegen
         "$B" --help > "$out/help.txt"
@@ -1125,7 +1135,9 @@ in
                     "  stage of the failure     modules" \
                     "  presumed stage           none: the stage is read on a complete Failed line" \
                     "codegen diagnosis: stage modules (from the Failed line), reason entry-load; the cause is not known from these outputs" \
-                    "config correlation: not applicable to the reason entry-load"; do
+                    "config correlation: not applicable to the reason entry-load" \
+                    "postflight: no written-outside finding to classify" \
+                    "c21 log refusal: none in the report"; do
           grep -qxF "$line" "$out/4-diagnose.txt" || { echo "diagnose lacks: $line"; exit 1; }
         done
         if grep -qE -e "/" -e "0x" -e "[0-9A-Fa-f]{8}" -e "xex|wc2010|game:" "$out/4-diagnose.txt"; then
