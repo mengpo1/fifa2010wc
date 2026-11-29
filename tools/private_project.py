@@ -141,6 +141,150 @@ def g3_check(original, staged):
     return []
 
 
+# Derogation M-1 to C-a (D-022): after G-3, the only other change to the pinned
+# configuration. The test copy of the one file the established correlation names lacks the
+# one whole line of the [functions] entry ReXGlue v0.11.0 refused (millicode-config); the
+# original is kept, intact, in config/original/, where no include reaches it. One removal,
+# decided once: any other needs a new arbitration.
+M1_ORIGINALS = "original"
+M1_TEMPORARY = ".m1"
+M1_LINE = re.compile(rb'^(0[xX]([0-9A-Fa-f]{8}))[ \t]*=[ \t]*\{[ \t]*name[ \t]*=[ \t]*'
+                     rb'"sub_([0-9A-Fa-f]{8})"[ \t]*\}[ \t]*(?:#[^\r\n]*)?$')
+KEY_TOKEN = re.compile(rb"""^[ \t]*["']?([0-9A-Za-z_+-]+)["']?[ \t]*=""")
+
+
+def m1_removed_line(original, staged):
+    """The index of the one whole line of `original` that `staged` lacks, or None when
+    `staged` is not `original` less exactly one whole line."""
+    lines, kept = original.splitlines(keepends=True), staged.splitlines(keepends=True)
+    if len(lines) != len(kept) + 1:
+        return None
+    index = next((i for i, (a, b) in enumerate(zip(lines, kept)) if a != b), len(kept))
+    return index if lines[:index] + lines[index + 1:] == kept else None
+
+
+def m1_check(original, staged, name="the file"):
+    """The problems of a staged file against its kept original under M-1, and what was
+    removed: (problems, info). The staged file must be the original less one whole line,
+    a canonical seed `0x<address> = { name = "sub_<address>" }` (a trailing comment
+    allowed), the same address twice; the parsed table must be the original's less that
+    one [functions] entry, whose value was its name only; no other canonical key of the
+    original names that address. info holds the line number, the key and the address:
+    private, never shown."""
+    index = m1_removed_line(original, staged)
+    if index is None:
+        return [f"M-1: {name} is not the original less one whole line"], None
+    line = original.splitlines(keepends=True)[index].rstrip(b"\r\n")
+    match = M1_LINE.match(line)
+    if not match or match.group(2).upper() != match.group(3).upper():
+        return [f"M-1: the line removed from {name} is not one canonical seed of a "
+                "[functions] entry with its name only"], None
+    key, address = match.group(1).decode(), int(match.group(2), 16)
+    try:
+        before = tomllib.loads(original.decode("utf-8"))
+        after = tomllib.loads(staged.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        return [f"M-1: {name} is not TOML ({type(error).__name__})"], None
+    functions = before.get("functions")
+    if not isinstance(functions, dict) or \
+            functions.get(key) != {"name": f"sub_{match.group(3).decode()}"}:
+        return [f"M-1: the line removed from {name} is not an entry of its [functions] "
+                "table with its name only"], None
+    same = [k for k in functions if k != key and re.fullmatch(r"0[xX][0-9A-Fa-f]{8}", k)
+            and int(k[2:], 16) == address]
+    if same:
+        return [f"M-1: another key of {name} names the same address: ambiguous"], None
+    expected = dict(before, functions={k: v for k, v in functions.items() if k != key})
+    if after != expected:
+        return [f"M-1: removing the line from {name} changes more than that entry"], None
+    return [], {"line": index + 1, "key": key, "address": address}
+
+
+def m1_derive(original, key, name="the file"):
+    """The M-1 copy of `original`: its bytes less the one whole line that spells `key`
+    at its start, checked by m1_check. Returns (copy, info, problems)."""
+    lines = original.splitlines(keepends=True)
+    hits = [i for i, line in enumerate(lines)
+            if (match := KEY_TOKEN.match(line)) and match.group(1) == key.encode()]
+    if len(hits) != 1:
+        return None, None, [f"M-1: {name} spells the key of the entry on {len(hits)} lines, "
+                            "not one"]
+    copy = b"".join(lines[:hits[0]] + lines[hits[0] + 1:])
+    problems, info = m1_check(original, copy, name)
+    return (None, None, problems) if problems else (copy, info, [])
+
+
+def read_below(root_fd, parts):
+    """(status, bytes) of the regular file root/parts..., read without following any link
+    and without waiting on a FIFO: status is "ok", "absent", "not a regular file" or
+    "unreadable"."""
+    try:
+        folder = open_below(root_fd, parts[:-1], create=False)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "not a regular file", None
+    try:
+        try:
+            before = os.stat(parts[-1], dir_fd=folder, follow_symlinks=False)
+        except FileNotFoundError:
+            return "absent", None
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            return "not a regular file", None
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
+                     getattr(os, "O_CLOEXEC", 0), dir_fd=folder)
+        with os.fdopen(fd, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
+                return "unreadable", None
+            return "ok", handle.read()
+    except OSError:
+        return "unreadable", None
+    finally:
+        os.close(folder)
+
+
+def files_below(root_fd, parts, unreadable):
+    """The relative paths of the regular files below root/parts..., links and special
+    files included as found (they are refused by the callers), or None when the folder is
+    absent. A folder that cannot be opened or listed is appended to `unreadable` ("" for
+    the folder itself), never left out in silence: the caller makes it a finding."""
+    try:
+        top = open_below(root_fd, parts, create=False)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        unreadable.append("")
+        return []
+    found, stack = [], [(top, "")]
+    try:
+        while stack:
+            fd, rel = stack.pop()
+            try:
+                names = sorted(os.listdir(fd))
+            except OSError:
+                unreadable.append(rel)
+                names = []
+            try:
+                for name in names:
+                    path = f"{rel}/{name}" if rel else name
+                    try:
+                        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        if stat.S_ISDIR(st.st_mode):
+                            stack.append((os.open(name, DIR_FLAGS, dir_fd=fd), path))
+                            continue
+                    except OSError:
+                        unreadable.append(path)
+                        continue
+                    found.append(path)
+            finally:
+                os.close(fd)
+    finally:
+        for fd, _ in stack:
+            os.close(fd)
+    return sorted(found)
+
+
 def canonical(path):
     """Real path when it exists, so that links are followed; normalised path otherwise."""
     return os.path.realpath(path)
@@ -732,6 +876,88 @@ def stage_config(private, source, guard_path, repo=None, git="git",
     return check, notes
 
 
+def stage_check(private, source, guard_path, repo=None, git="git", commit=PROJECT_A_COMMIT):
+    """`stage-config --check`: the staged configuration against the pinned commit, read
+    only. Every file C-a copied must be the blob of the commit, except two derogations:
+    config/default.toml is its original less the function_table_base line (G-3), and at
+    most one other file is its original less one seed line (M-1, D-022); each original is
+    in config/original/ and is the blob. The private manifest must name the includes of
+    project A; config/original/ holds nothing else, and no temporary file of an
+    interrupted M-1 is left. Returns (findings, notes, m1): m1 counts the M-1 removals
+    found and verified. Messages name public paths of project A only, never a key."""
+    guard = load_guard(guard_path)
+    findings = [f"CP-1: {finding}" for finding in guard.check_dir(private, repo=repo, git=git)]
+    if findings:
+        return findings, [], 0
+    real_private = canonical(private)
+    files, includes, found, notes = project_a_inputs(git, source, commit)
+    if found:
+        return found, notes, 0
+    root_fd = os.open(real_private, DIR_FLAGS)
+    m1 = 0
+    try:
+        status, data = read_below(root_fd, [PROJECT_DIR, MANIFEST_NAME])
+        if status != "ok":
+            return [f"{PROJECT_DIR}/{MANIFEST_NAME}: {status}"], notes, 0
+        try:
+            table = tomllib.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+            return [f"{PROJECT_DIR}/{MANIFEST_NAME}: {type(error).__name__}"], notes, 0
+        for label, binary in binaries(table):
+            xex = os.path.basename(str(binary.get("file_path", ""))).lower()
+            if binary.get("includes", []) != includes.get(xex):
+                findings.append(f"{label}.includes is not that of project A at {commit}")
+        unreadable = []
+        originals = files_below(root_fd, [PROJECT_DIR, CONFIG_DIR, M1_ORIGINALS],
+                                unreadable) or []
+        expected_originals = {G3_ORIGINAL.split("/", 1)[1]}
+        for rel, blob in sorted(files.items()):
+            where = f"{CONFIG_DIR}/{rel}"
+            status, staged = read_below(root_fd, [PROJECT_DIR, CONFIG_DIR] + rel.split("/"))
+            if status != "ok":
+                findings.append(f"{where}: {status}")
+                continue
+            kept = rel == G3_FILE or rel in originals
+            if kept:
+                expected_originals.add(rel)
+                status, original = read_below(root_fd, [PROJECT_DIR, CONFIG_DIR,
+                                                        M1_ORIGINALS] + rel.split("/"))
+                if status != "ok":
+                    findings.append(f"{CONFIG_DIR}/{M1_ORIGINALS}/{rel}: {status}")
+                    continue
+                if original != blob:
+                    findings.append(f"{CONFIG_DIR}/{M1_ORIGINALS}/{rel} is not the file of "
+                                    f"project A at {commit}")
+                    continue
+            if rel == G3_FILE:
+                findings += g3_check(blob, staged)
+            elif kept:
+                problems, _ = m1_check(blob, staged, where)
+                findings += problems
+                m1 += not problems
+            elif staged != blob:
+                findings.append(f"{where} is not the file of project A at {commit}")
+        for rel in originals:
+            if rel not in expected_originals:
+                findings.append(f"{CONFIG_DIR}/{M1_ORIGINALS}/{rel}: not the original of a "
+                                "file of option C-a")
+        if sum(1 for rel in originals if rel != G3_FILE) > 1:
+            findings.append("M-1: more than one file has lost a line; any removal after the "
+                            "first needs a new arbitration (D-022)")
+        for rel in files_below(root_fd, [PROJECT_DIR, CONFIG_DIR], unreadable) or []:
+            if posixpath.basename(rel).startswith(".") and rel.endswith(M1_TEMPORARY):
+                findings.append(f"{CONFIG_DIR}/{rel}: a temporary file of an interrupted M-1 "
+                                "(see docs/J2_B2_M1.md, restore)")
+        if unreadable:
+            findings.append(f"{CONFIG_DIR}/: {len(unreadable)} entries not readable; the "
+                            "derogations cannot be checked")
+    finally:
+        os.close(root_fd)
+    notes.append(f"project A at {commit}: {len(files)} files checked against the private "
+                 f"copy; G-3 derived; M-1 removals verified: {m1}")
+    return findings, notes, m1
+
+
 def report(findings, notes=(), ok_message="nothing found"):
     for note in notes:
         print(f"note: {note}")
@@ -761,6 +987,9 @@ def main(argv):
     stg.add_argument("--source", required=True, help="a local clone of project A")
     stg.add_argument("--commit", default=PROJECT_A_COMMIT,
                      help="the full commit id (default: that of option C-a)")
+    stg.add_argument("--check", action="store_true",
+                     help="check the staged copy against the commit and write nothing: G-3 "
+                          "and M-1 (D-022) are the only differences allowed")
     chk = sub.add_parser("check", help="check the manifest of the private folder")
     chk.add_argument("--manifest", default=None,
                      help=f"default: <private folder>/{PROJECT_DIR}/{MANIFEST_NAME}")
@@ -779,6 +1008,11 @@ def main(argv):
         findings, notes = init(args.private_dir, args.template, args.guard, repo=args.repo,
                                git=args.git)
         return report(findings, notes, ok_message="the project is ready in the private folder")
+    if args.command == "stage-config" and args.check:
+        findings, notes, _ = stage_check(args.private_dir, args.source, args.guard,
+                                         repo=args.repo, git=args.git, commit=args.commit)
+        return report(findings, notes, ok_message="the staged configuration is that of "
+                                                  "the pinned commit, but for G-3 and M-1")
     if args.command == "stage-config":
         findings, notes = stage_config(args.private_dir, args.source, args.guard,
                                        repo=args.repo, git=args.git, commit=args.commit)

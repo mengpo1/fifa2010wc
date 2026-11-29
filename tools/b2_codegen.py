@@ -734,9 +734,10 @@ def consumed_layers(tree, manifest, read=None):
     Each file read, the manifest included, is appended to `read` (read_toml).
     layers["shared"] and layers[i], for binary i (0 the entrypoint, then the modules), list
     in load order (includes first, depth first, then the table itself) the tuples
-    (provenance, depth, table, text). The provenance is "manifest table", "binary table"
-    or "include k", "include k.j"... by position, never a path. refused counts the
-    includes not read, by fixed category."""
+    (provenance, depth, table, text, path). The provenance is "manifest table", "binary
+    table" or "include k", "include k.j"... by position, the only one shown; the path,
+    relative to project/, stays internal (the M-1 tool, tools/b2_m1.py, needs it). refused
+    counts the includes not read, by fixed category."""
     status, top, text = read_toml(tree, manifest, read)
     if status != "ok":
         return None, {}, status
@@ -745,7 +746,7 @@ def consumed_layers(tree, manifest, read=None):
     def refuse(kind):
         refused[kind] = refused.get(kind, 0) + 1
 
-    def collect(table, folder, prov, depth, chain, out, own, own_text):
+    def collect(table, folder, prov, depth, chain, out, own, own_text, own_path):
         includes = table.get("includes", [])
         if not isinstance(includes, list):
             refuse("includes-not-an-array")
@@ -770,13 +771,13 @@ def consumed_layers(tree, manifest, read=None):
                 refuse(got)
                 continue
             collect(parsed, posixpath.dirname(rel), label, depth + 1, chain + [rel], out,
-                    label, parsed_text)
-        out.append((own, depth, table, own_text))
+                    label, parsed_text, rel)
+        out.append((own, depth, table, own_text, own_path))
 
     layers = {"shared": []}
     shared = {k: v for k, v in top.items() if k not in ("project", "entrypoint", "modules")}
     collect(shared, "", "manifest table", 0, [manifest], layers["shared"], "manifest table",
-            text)
+            text, manifest)
     modules = top.get("modules", [])
     binaries = [top.get("entrypoint")] + (modules if isinstance(modules, list) else [])
     targets = []
@@ -784,7 +785,7 @@ def consumed_layers(tree, manifest, read=None):
         layers[index] = []
         if isinstance(binary, dict):
             collect(binary, "", "binary table", 0, [manifest], layers[index], "binary table",
-                    text)
+                    text, manifest)
             targets.append(target_name(binary.get("file_path", "")))
         else:
             refuse("binary-not-a-table")
@@ -808,7 +809,7 @@ def entries_at(layer, address):
     found, counts = [], {"entries": 0, "autofix": 0, "named": 0, "sized": 0,
                          "non-canonical": 0, "refused-keys": 0}
     by_prov = {}
-    for prov, depth, table, text in layer:
+    for prov, depth, table, text, path in layer:
         functions = table.get("functions") if isinstance(table, dict) else None
         if not isinstance(functions, dict):
             continue
@@ -847,7 +848,9 @@ def entries_at(layer, address):
                 "fields": ", ".join(fields) or "none",
                 "other_keys": others, "form": form, "place": place,
                 "key": "canonical key" if CANONICAL_KEY.fullmatch(key) else
-                       "non-canonical key"})
+                       "non-canonical key",
+                # Never shown: the M-1 tool needs the file and the key it removes.
+                "_path": path, "_key": key})
     return found, counts, by_prov
 
 
@@ -934,71 +937,32 @@ def binary_label(index):
     return "entrypoint" if index == 0 else f"module {index}"
 
 
-def locate_lines(facts, located, since_run):
-    """The lines of the correlation of a millicode-config reason with the consumed
-    configuration: fixed identifiers and counts only. `located` is what consumed_layers
-    returned, `since_run` what inputs_since_run said. What the files read now hold is
-    always told; that an entry is the one, or the one in effect, only when the
+ESTABLISHED_BASIS = "the log line and the phase counts, which agree"
+
+
+def correlate(facts, located, since_run):
+    """The correlation of a millicode-config reason with the consumed configuration, as a
+    structure: what the files read now hold at the address of the reason, and whether the
     correlation with the run is established (PR #37, review 7255116476): every include
     read, the bytes parsed shown to be the run's, the Failed line complete, the failing
-    binary given by the log line and the phase counts alike, and no shared entry alone."""
-    lines = ["config correlation: read only; no address, key, name, path, value or hash "
-             "is shown"]
-    address = facts.get("_reason_address")
-    if address is None:
-        return lines + [f"  {'address of the reason':<24} not read",
-                        "correlation: not established, the reason holds no address"]
-    lines.append(f"  {'address of the reason':<24} read, "
-                 f"{'aligned' if address % 4 == 0 else 'not aligned'}"
-                 + ("" if facts["failure_line"] == "one, complete" else
-                    f", from a Failed line {facts['failure_line'][5:]}"))
-    lines.append(f"  {'configuration since run':<24} {since_run}")
+    binary given by the log line and the phase counts alike, and no shared entry alone.
+    `status` is "no address", "manifest" (not readable: see `manifest_status`) or "ok".
+    Shared by diagnose (locate_lines) and the M-1 tool (tools/b2_m1.py)."""
+    result = {"address": facts.get("_reason_address"), "since_run": since_run}
+    if result["address"] is None:
+        return dict(result, status="no address")
     layers, refused, status = located
     if layers is None:
-        return lines + [f"  {'manifest':<24} {status}",
-                        "correlation: not established, the manifest is not readable"]
+        return dict(result, status="manifest", manifest_status=status)
     targets = layers["targets"]
     index, basis = failing_binary(facts, targets)
     known = index is not None and index < len(targets)
-    lines.append(f"  {'failing binary':<24} "
-                 + (f"{binary_label(index)}, from {basis}" if known else basis))
-    if refused:
-        lines.append(f"  {'includes not read':<24} "
-                     + ", ".join(f"{k} {v}" for k, v in sorted(refused.items())))
-    found_by_binary = {}
+    binaries = []
     for i in range(len(targets)):
-        found, counts, by_prov = entries_at(layers[i], address)
-        found_by_binary[i] = found
-        lines.append(f"  {binary_label(i) + ' entries':<24} {counts['entries']} consumed; "
-                     f"by provenance "
-                     + (", ".join(f"{p} {n}" for p, n in by_prov.items()) or "none")
-                     + f"; after an autofix marker {counts['autofix']}; named sub_<its "
-                     f"address> {counts['named']}; with size, end or parent "
-                     f"{counts['sized']}; non-canonical keys {counts['non-canonical']}; "
-                     f"refused keys {counts['refused-keys']}")
-    shared, shared_counts, _ = entries_at(layers["shared"], address)
-    lines.append(f"  {'shared entries':<24} {shared_counts['entries']} consumed, merged into "
-                 "a module only when inside its image")
-    total = sum(len(v) for v in found_by_binary.values())
-    lines.append(f"  {'at the address':<24} "
-                 + ", ".join(f"{binary_label(i)} {len(v)}" for i, v in found_by_binary.items())
-                 + f", shared {len(shared)}")
-    shown = 0
-    for i, found in found_by_binary.items():
-        for entry in found:
-            shown += 1
-            lines.append(f"  {'entry ' + str(shown):<24} {binary_label(i)}, {entry['prov']}"
-                         f" (depth {entry['depth']}), fields {entry['fields']}, other keys "
-                         f"{entry['other_keys']}, {entry['form']}, {entry['place']}, "
-                         f"{entry['key']}")
-    for entry in shared:
-        shown += 1
-        lines.append(f"  {'entry ' + str(shown):<24} shared, {entry['prov']} (depth "
-                     f"{entry['depth']}), fields {entry['fields']}, other keys "
-                     f"{entry['other_keys']}, {entry['form']}, {entry['place']}, "
-                     f"{entry['key']}")
-    mine = found_by_binary.get(index, []) if known else []
-    # The correlation with the run: every condition, or no conclusion on which entry.
+        found, counts, by_prov = entries_at(layers[i], result["address"])
+        binaries.append({"found": found, "counts": counts, "by_prov": by_prov})
+    shared, shared_counts, _ = entries_at(layers["shared"], result["address"])
+    mine = binaries[index]["found"] if known else []
     missing = []
     if refused:
         missing.append("includes not read")
@@ -1010,10 +974,75 @@ def locate_lines(facts, located, since_run):
         missing.append("the Failed line is incomplete")
     if not known:
         missing.append("the failing binary is not known")
-    elif basis != "the log line and the phase counts, which agree":
+    elif basis != ESTABLISHED_BASIS:
         missing.append("the failing binary rests on one basis only")
     if shared and not mine:
         missing.append("a shared entry, merged only inside the module image, is not checked")
+    return dict(result, status="ok", layers=layers, refused=refused, index=index,
+                basis=basis, known=known, binaries=binaries, shared=shared,
+                shared_counts=shared_counts, mine=mine,
+                total=sum(len(b["found"]) for b in binaries), missing=missing,
+                established=not missing)
+
+
+def locate_lines(facts, located, since_run):
+    """The lines of the correlation of a millicode-config reason with the consumed
+    configuration (correlate): fixed identifiers and counts only. What the files read now
+    hold is always told; that an entry is the one, or the one in effect, only when the
+    correlation with the run is established."""
+    lines = ["config correlation: read only; no address, key, name, path, value or hash "
+             "is shown"]
+    result = correlate(facts, located, since_run)
+    if result["status"] == "no address":
+        return lines + [f"  {'address of the reason':<24} not read",
+                        "correlation: not established, the reason holds no address"]
+    address = result["address"]
+    lines.append(f"  {'address of the reason':<24} read, "
+                 f"{'aligned' if address % 4 == 0 else 'not aligned'}"
+                 + ("" if facts["failure_line"] == "one, complete" else
+                    f", from a Failed line {facts['failure_line'][5:]}"))
+    lines.append(f"  {'configuration since run':<24} {since_run}")
+    if result["status"] == "manifest":
+        return lines + [f"  {'manifest':<24} {result['manifest_status']}",
+                        "correlation: not established, the manifest is not readable"]
+    index, known, refused = result["index"], result["known"], result["refused"]
+    lines.append(f"  {'failing binary':<24} "
+                 + (f"{binary_label(index)}, from {result['basis']}" if known
+                    else result["basis"]))
+    if refused:
+        lines.append(f"  {'includes not read':<24} "
+                     + ", ".join(f"{k} {v}" for k, v in sorted(refused.items())))
+    for i, binary in enumerate(result["binaries"]):
+        counts, by_prov = binary["counts"], binary["by_prov"]
+        lines.append(f"  {binary_label(i) + ' entries':<24} {counts['entries']} consumed; "
+                     f"by provenance "
+                     + (", ".join(f"{p} {n}" for p, n in by_prov.items()) or "none")
+                     + f"; after an autofix marker {counts['autofix']}; named sub_<its "
+                     f"address> {counts['named']}; with size, end or parent "
+                     f"{counts['sized']}; non-canonical keys {counts['non-canonical']}; "
+                     f"refused keys {counts['refused-keys']}")
+    shared = result["shared"]
+    lines.append(f"  {'shared entries':<24} {result['shared_counts']['entries']} consumed, "
+                 "merged into a module only when inside its image")
+    lines.append(f"  {'at the address':<24} "
+                 + ", ".join(f"{binary_label(i)} {len(b['found'])}"
+                             for i, b in enumerate(result["binaries"]))
+                 + f", shared {len(shared)}")
+    shown = 0
+    for i, binary in enumerate(result["binaries"]):
+        for entry in binary["found"]:
+            shown += 1
+            lines.append(f"  {'entry ' + str(shown):<24} {binary_label(i)}, {entry['prov']}"
+                         f" (depth {entry['depth']}), fields {entry['fields']}, other keys "
+                         f"{entry['other_keys']}, {entry['form']}, {entry['place']}, "
+                         f"{entry['key']}")
+    for entry in shared:
+        shown += 1
+        lines.append(f"  {'entry ' + str(shown):<24} shared, {entry['prov']} (depth "
+                     f"{entry['depth']}), fields {entry['fields']}, other keys "
+                     f"{entry['other_keys']}, {entry['form']}, {entry['place']}, "
+                     f"{entry['key']}")
+    mine, missing, total = result["mine"], result["missing"], result["total"]
     lines.append(f"  {'correlation with run':<24} "
                  + ("established" if not missing else "not established: "
                     + ", ".join(missing)))
@@ -1093,6 +1122,13 @@ def make_profile(engine, compare, project):
                                  "function_table_base line (G-3), or is not consumed",
         "g3-original-consumed": "an include reaches config/original/: the kept original "
                                 "must stay out of the consumed inputs (G-3)",
+        "m1-derogation-invalid": "a file of config/ with a kept original in config/original/ "
+                                 "is not that original less one seed line of [functions], "
+                                 "or is not consumed (M-1, D-022)",
+        "m1-more-than-one": "more than one file has lost a line: M-1 removes one entry, any "
+                            "other removal needs a new arbitration (D-022)",
+        "m1-interrupted": "a temporary file of an interrupted M-1 is left in config/: "
+                          "restore first (docs/J2_B2_M1.md)",
         "test-config-invalid": "an included configuration is missing, unreadable, not "
                                "TOML, circular, too deep, or sets a key of the manifest",
         "app-config-present": "app/rexglue.toml exists: ReXGlue would read it",
@@ -1108,7 +1144,9 @@ def make_profile(engine, compare, project):
     })
     engine.EXTRACTION_GATES.update(("test-config-absent", "table-base-conflict",
                                     "timeout-above-t-a", "g3-original-missing",
-                                    "g3-derogation-invalid", "g3-original-consumed"))
+                                    "g3-derogation-invalid", "g3-original-consumed",
+                                    "m1-derogation-invalid", "m1-more-than-one",
+                                    "m1-interrupted"))
     engine.PROBE_CHECK_NAMES.update(("write-denied-game", "write-denied-project-config",
                                      "writable-generated", "writable-project",
                                      "shm-private"))
@@ -1124,7 +1162,8 @@ def make_profile(engine, compare, project):
                         "hook_files": _int, "template_dirs": _int,
                         "function_entries": _int, "crt_entries": _int,
                         "table_base_settings": _int, "timeout_seconds": _int,
-                        "g3_original_present": _bool, "g3_derogation_ok": _bool},
+                        "g3_original_present": _bool, "g3_derogation_ok": _bool,
+                        "m1_removals": _int, "m1_derogation_ok": _bool},
         "resources": {"memory_total_mib": _int, "memory_available_mib": _int,
                       "swap_total_mib": _int, "disk_free_mib": _int,
                       "shm_default_limit_mib": _int},
@@ -1213,6 +1252,57 @@ def make_profile(engine, compare, project):
             if any(inside(path, folder) for path in (inputs or {}).get("configs", [])):
                 findings.append(("g3-original-consumed", "an include"))
             return {"g3_original_present": present, "g3_derogation_ok": ok}, findings
+
+        def m1_state(self, ctx, inputs):
+            """Derogation M-1 (D-022), checked at each prepare by the same function as the
+            M-1 tool and `stage-config --check` (private_project.m1_check): each file of
+            config/original/ but the G-3 original is the kept original of a consumed file
+            of config/, which is that original less one seed line of [functions] and
+            nothing else; one such file at most; no temporary file of an interrupted M-1.
+            That the original is the file of project A at the pinned commit is checked by
+            `stage-config --check`, which reads the clone."""
+            root = os.path.realpath(self.config_root(ctx))
+            findings, kept = [], []
+            try:
+                root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
+                                  os.O_CLOEXEC)
+            except OSError:
+                return ({"m1_removals": 0, "m1_derogation_ok": False},
+                        [("m1-derogation-invalid", f"{CONFIG_DIR}/ is not readable")])
+            try:
+                unreadable = []
+                originals = project.files_below(root_fd, [project.M1_ORIGINALS],
+                                                unreadable) or []
+                kept = [rel for rel in originals if rel != project.G3_FILE]
+                consumed = {os.path.relpath(p, root) for p in (inputs or {}).get("configs",
+                                                                                 [])}
+                for rel in kept:
+                    where = f"{CONFIG_DIR}/{rel}"
+                    status, original = project.read_below(
+                        root_fd, [project.M1_ORIGINALS] + rel.split("/"))
+                    found, staged = project.read_below(root_fd, rel.split("/"))
+                    if status != "ok" or found != "ok":
+                        findings.append(("m1-derogation-invalid",
+                                         f"{where}: original {status}, copy {found}"))
+                        continue
+                    if consumed and rel not in consumed:
+                        findings.append(("m1-derogation-invalid", f"{where} is not consumed"))
+                    problems, _ = project.m1_check(original, staged, where)
+                    findings += [("m1-derogation-invalid", text) for text in problems]
+                if len(kept) > 1:
+                    findings.append(("m1-more-than-one", f"{len(kept)} files"))
+                temporary = [rel for rel in project.files_below(root_fd, [], unreadable) or []
+                             if os.path.basename(rel).startswith(".") and
+                             rel.endswith(project.M1_TEMPORARY)]
+                if temporary:
+                    findings.append(("m1-interrupted", f"{len(temporary)} file(s)"))
+                if unreadable:
+                    findings.append(("m1-derogation-invalid",
+                                     f"{len(unreadable)} entries of {CONFIG_DIR}/ not "
+                                     "readable: the M-1 state is not known"))
+            finally:
+                os.close(root_fd)
+            return {"m1_removals": len(kept), "m1_derogation_ok": not findings}, findings
 
         def resources(self, ctx):
             """Option T-a: the memory and the free disk of the private folder, in MiB,
@@ -1373,6 +1463,9 @@ def make_profile(engine, compare, project):
             g3_facts, g3_findings = self.g3_state(ctx, inputs)
             facts.update(g3_facts)
             findings += g3_findings
+            m1_facts, m1_findings = self.m1_state(ctx, inputs)
+            facts.update(m1_facts)
+            findings += m1_findings
             steps.add("test-config", "ok", facts=facts, findings=findings)
             steps.add("resources", "ok", facts=self.resources(ctx),
                       notes=["recorded before the step; the needs of a real generation "
