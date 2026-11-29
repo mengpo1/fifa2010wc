@@ -12,6 +12,7 @@
   b1-extract,
   b1-closure,
   b2-codegen,
+  b2-m1,
 }:
 
 let
@@ -1115,6 +1116,84 @@ in
         fi
         [ -z "$(find "$W" -newer "$TMPDIR/diagnose.marker" -print)" ] \
           || { find "$W" -newer "$TMPDIR/diagnose.marker"; echo "diagnose wrote"; exit 1; }
+
+        # M-1 (D-022), through the packaged command, on the same run folder, under the name
+        # of the run of the mandate, the only one the tool accepts: its reason is not
+        # millicode-config, so the check refuses, shows nothing private and writes nothing,
+        # even when --apply is asked.
+        mv "$run" "$P/logs/b2-run-20261128T194208Z"
+        for mode in "" --apply; do
+          touch "$TMPDIR/m1.marker"
+          status=0
+          (cd "$W" && HOME="$H" WC2010_PRIVATE_DIR="$P" ${b2-m1}/bin/fifa2010wc-b2-m1 \
+            --repo "$R" --source "$A" --commit "$C" --run-folder b2-run-20261128T194208Z \
+            --module 1 --include 3 $mode) > "$out/5-m1$mode.txt" 2>&1 || status=$?
+          cat "$out/5-m1$mode.txt"
+          [ "$status" -eq 1 ] || { echo "M-1 must refuse another reason"; exit 1; }
+          grep -q "^M-1: refused: the reason of the run is not millicode-config" \
+            "$out/5-m1$mode.txt" || { echo "M-1 did not name its refusal"; exit 1; }
+          if grep -qE -e "/" -e "0x" -e "[0-9A-Fa-f]{8}" -e "xex|wc2010|game:" \
+              "$out/5-m1$mode.txt"; then
+            echo "M-1 showed a path, an address, a name or a value"; exit 1
+          fi
+          [ -z "$(find "$W" -newer "$TMPDIR/m1.marker" -print)" ] \
+            || { find "$W" -newer "$TMPDIR/m1.marker"; echo "M-1 wrote"; exit 1; }
+        done
+      '';
+
+  # J2, step B2, the derogation M-1 (D-022, docs/J2_B2_M1.md): its tests, on a synthetic
+  # clone of project A staged by the real stage-config and synthetic run folders; then the
+  # packaged command answers --help. No game data is used or produced.
+  b2-m1-selftest =
+    pkgs.runCommand "b2-m1-selftest"
+      {
+        nativeBuildInputs = [
+          pkgs.git
+          pkgs.util-linux
+          pkgs.bubblewrap
+        ];
+      }
+      ''
+        set -euo pipefail
+        mkdir -p "$out"
+        B1_REAL_BWRAP=${pkgs.bubblewrap}/bin/bwrap B1_SANDBOX_MODE_FILE="$out/sandbox-mode.txt" \
+          B1_PYTHON_CLOSURE=${pkgs.closureInfo { rootPaths = [ python ]; }} \
+          ${python}/bin/python3 -I ${self}/tools/test_b2_m1.py > "$out/selftest.txt" 2>&1 \
+          || { cat "$out/selftest.txt"; exit 1; }
+        tail -n 3 "$out/selftest.txt"
+        if grep -q "skipped" "$out/selftest.txt"; then
+          echo "a test was skipped: they must all run as the unprivileged build user"; exit 1
+        fi
+        ${python}/bin/python3 -I -c '
+        import re, sys
+        text = open(sys.argv[1]).read()
+        missing = [t for t in sys.argv[2:] if not re.search(
+            "^" + t + r" \([^)]*\)(\n[^\n]*)? \.\.\. ok$", text, re.M)]
+        sys.exit("did not run or failed: " + ", ".join(missing) if missing else 0)
+        ' "$out/selftest.txt" \
+          test_check_is_ready_and_writes_nothing \
+          test_apply_removes_one_line_and_keeps_everything_else \
+          test_repetition_is_refused_and_writes_nothing \
+          test_parameters_outside_the_mandate_are_refused test_refusals_write_nothing \
+          test_a_removal_by_hand_is_refused_even_of_the_seed_of_the_reason \
+          test_a_change_of_any_element_of_the_proof_is_refused \
+          test_a_second_removal_is_refused_by_every_check \
+          test_no_second_removal_after_a_restoration \
+          test_a_change_before_the_exchange_is_exchanged_back_and_kept \
+          test_a_failed_write_before_the_exchange_leaves_nothing \
+          test_a_journal_that_cannot_start_writes_nothing \
+          test_an_undoing_that_fails_is_not_called_a_rollback \
+          test_errors_after_the_exchange_are_interrupted_until_restored \
+          test_an_interruption_is_seen_by_every_check_and_restored test_the_lock_is_common \
+          test_restore_after_apply_keeps_every_trace \
+          test_a_restoration_never_overwrites_a_change_of_another_process \
+          test_a_restoration_that_stops_is_resumed \
+          test_stage_config_checks_and_never_overwrites \
+          test_one_whole_seed_line_and_nothing_else \
+          test_the_reader_checks_the_file_before_and_after \
+          test_the_patterns_of_the_reason_are_those_of_b2
+        ${b2-m1}/bin/fifa2010wc-b2-m1 --help > "$out/help.txt"
+        grep -q -- "--apply" "$out/help.txt" && grep -q -- "--restore" "$out/help.txt"
       '';
 
   private-project-selftest =
@@ -1259,6 +1338,7 @@ in
           address-compare
           b1-extract
           b2-codegen
+          b2-m1
         ];
       };
     in

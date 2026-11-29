@@ -412,6 +412,11 @@ class PrepareTest(B2Fixture):
                 self.assertEqual(self.tool("run"), 1)
                 self.assertIn(f"finding {code}", self.output)
                 self.assertIsNone(self.recorded())
+                if folder.endswith("extra"):
+                    # The state of M-1 (D-022) is not known either: a finding, not a crash.
+                    self.assertEqual(self.tool("prepare"), 1)
+                    self.assertIn("finding m1-derogation-invalid", self.output)
+                    self.assertNotIn("Traceback", self.output)
                 os.chmod(folder, 0o700)
                 if folder.endswith("extra"):
                     os.rmdir(folder)

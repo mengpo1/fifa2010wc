@@ -30,6 +30,7 @@
 | D-019 | Arbitrage de B1 : le bac à sable ne montre du magasin Nix que la fermeture de la commande empaquetée | **Acceptée** (2026-11-25) ; extraction réelle autorisée ensuite (D-020) |
 | D-020 | Extraction réelle de B1 autorisée et exécutée ; B1 validée, PB-1 franchi | **Acceptée** (2026-11-27) ; B2 soumis à un mandat distinct |
 | D-021 | Arbitrages de la procédure B2 : C-a, F-a, T-a, L-a, et G-3 pour le conflit entre C-a et F-a | **Acceptée** (2026-11-27) ; B2 toujours soumis à un mandat distinct |
+| D-022 | Dérogation M-1 à C-a : retrait de la seule entrée de configuration refusée par le premier essai de B2 (`millicode-config`) | **Acceptée** (2026-11-29) ; application par le porteur après revue et fusion ; aucune génération autorisée |
 
 ---
 
@@ -605,7 +606,8 @@
 - **G-3, l'arbitrage du conflit** (2026-11-27) : le porteur déclare « Je valide
   l'arbitrage G-3. » Décision relayée par l'orchestrateur dans la PR #35,
   [commentaire 7223839067](https://github.com/mengpo1/fifa2010wc/pull/35#issuecomment-7223839067).
-  - **Unique dérogation documentée à C-a**, pour respecter F-a : dans la copie privée de
+  - **Unique dérogation documentée à C-a** à cette date (une seconde, M-1, est décidée
+    ensuite : D-022), pour respecter F-a : dans la copie privée de
     `default.toml` destinée au test, seule la ligne du paramètre `function_table_base` est
     retirée.
   - **Original conservé, intact** : `project/config/original/default.toml`, copie octet pour
@@ -635,3 +637,77 @@
   - la revue de l'orchestrateur sur `2a683e8` est favorable sur les corrections
     examinées, mais ciblée : ce n'est pas un avis final de fusion. Aucune fusion sans la
     revue finale et l'accord explicite du porteur.
+
+## D-022 — Dérogation M-1 à C-a : retrait d'une seule entrée de configuration
+
+- **Statut** : **Acceptée** (2026-11-29). Le porteur valide explicitement M-1, à la suite
+  de la corrélation réelle consignée au
+  [commentaire 7257143970](https://github.com/mengpo1/fifa2010wc/issues/32#issuecomment-7257143970).
+  Arbitrage et mandat relayés par l'orchestrateur au ticket #32,
+  [commentaire 7257220285](https://github.com/mengpo1/fifa2010wc/issues/32#issuecomment-7257220285).
+  Options de `docs/J2_B2_MILLICODE.md` §7.
+- **Le constat** :
+  - le premier essai réel de B2 (`b2-run-20261128T194208Z`) a échoué au stade
+    `analysis`, raison `millicode-config` : ReXGlue v0.11.0 refuse une entrée
+    `[functions]` posée sur une entrée millicode ;
+  - `diagnose` a établi la corrélation, sur les octets mêmes que l'essai a consommés :
+    module 1, inclusion 3, profondeur 1, une seule entrée à l'adresse, champ `name` seul,
+    nom de la forme `sub_<son adresse>`, clé canonique, dans une liste de pointeurs du
+    projet A, hors autofix ; entrypoint 0, couche partagée 0.
+- **La décision** : **deuxième dérogation documentée à C-a**, après G-3 ; aucune autre
+  sans nouvel arbitrage. Dans la copie privée de test, seule la ligne entière de cette
+  entrée est retirée.
+  - **Original conservé, intact** : `project/config/original/<fichier>`, copie octet pour
+    octet du fichier au commit `498d18ae09175d4991b24b633a9a5f2e0e1cc73e`, à côté de celui
+    de G-3. Aucune inclusion ne l'atteint.
+  - **Vérifiée** par la même fonction (`private_project.m1_verify`), à trois endroits :
+    l'outil M-1, chaque `prepare` de B2, et `stage-config --check`, qui n'écrase jamais.
+    La copie est l'original moins une seule ligne entière, de la forme
+    `0x<adresse> = { name = "sub_<adresse>" }` ; la table lue est celle de l'original
+    moins cette seule clé ; aucune autre clé ne désigne la même adresse.
+  - **Liée à la preuve de l'essai autorisé** (revue de `6839953`,
+    [PR #38, commentaire 7258486404](https://github.com/mengpo1/fifa2010wc/pull/38#issuecomment-7258486404),
+    R01) :
+    - les paramètres du mandat sont inscrits dans le code : l'essai
+      `b2-run-20261128T194208Z`, le module 1, l'inclusion 3 ; tout autre est refusé ;
+    - l'adresse n'est jamais inscrite dans le dépôt : elle est relue, à chaque contrôle,
+      sur l'unique ligne « Failed: » complète de cet essai, dans le dossier privé ;
+    - le retrait n'est accepté qu'avec son journal privé d'application, cohérent avec
+      l'essai, le module, l'inclusion, le fichier que le manifeste privé nomme à cette
+      place, l'original gardé, la ligne et la copie ;
+    - refusés : le retrait d'une autre graine, même unique ; un retrait fait à la main,
+      même de la bonne ligne ; une seconde application, y compris après une restauration.
+  - **Un outil local à part**, `.#b2-m1` (`docs/J2_B2_M1.md`), distinct de `diagnose` et
+    de `run` : contrôle sans écriture par défaut ; `--apply` sur commande explicite du
+    porteur seulement, après revue et fusion ; `--restore` sans perte de preuve.
+  - **Transaction ou refus**, sans état partiel prétendu défait (R02, R03) :
+    - le fichier et la copie sont échangés d'un coup (`renameat2`, `RENAME_EXCHANGE`) ;
+      le fichier remplacé est relu, et l'échange est refait en sens inverse si un autre
+      processus l'a changé ;
+    - un retour en arrière n'est annoncé que vérifié ; sinon, comme après tout échec
+      postérieur à l'échange, l'état est « interrompu » et tous les contrôles refusent
+      jusqu'à la restauration ;
+    - la restauration n'écrase jamais une modification étrangère et ne supprime rien ;
+    - un verrou consultatif commun exclut l'outil, `prepare` et `stage-config --check`
+      entre eux ; l'exclusivité envers d'autres processus reste une hypothèse, documentée ;
+    - journal privé minimal dans `logs/`, à garder comme le dossier de l'essai.
+  - **Refusés** : corrélation non établie, inclusion non lue, configuration changée
+    depuis l'essai, plus d'une entrée à l'adresse, entrée non canonique ou avec d'autres
+    champs, autre module ou autre inclusion, copie privée différente du commit hors G-3,
+    lien ou fichier spécial, dossier illisible, original déjà gardé, application répétée,
+    écrasement.
+- **Ce qui n'est pas présumé** : que ce conflit soit le seul. ReXGlue n'en signale qu'un
+  par essai.
+- **Toute autre suppression** demande un nouvel arbitrage. Aucune boucle automatique :
+  les trois contrôles refusent un second fichier amputé d'une ligne.
+- **Sorties partageables** (CP-5) : catégories fixes et nombres. Aucune adresse, clé, nom
+  de fonction, chemin, valeur ni empreinte privée. Aucun contenu du projet A n'entre dans
+  le dépôt (CP-7).
+- **Ce qui ne change pas** :
+  - SDK v0.11.0 ; D-007, D-018 à D-021 ; G-3, F-a, T-a et L-a ;
+  - R-01 reste ouvert ; PB-2 n'est pas franchi ;
+  - **aucune génération réelle** n'est autorisée par cette décision ; un nouvel essai de
+    B2 demande un mandat distinct ;
+  - le défaut de C2.1 sur stderr est traité dans une PR distincte
+    (`docs/J2_B2_C21_STDERR.md`) ;
+  - aucune fusion sans la revue et l'accord explicite du porteur.
