@@ -908,15 +908,25 @@ in
           test_an_inconsistent_stderr_measures_nothing \
           test_the_sequence_of_the_sdk_is_measured test_anything_else_is_inconsistent \
           test_findings_are_classified_by_place_nature_and_time \
+          test_a_consistent_record_of_known_paths_is_concluded_on_now_only \
           test_the_time_of_each_change_is_placed_in_the_window \
-          test_repeated_lines_shared_identities_and_counts_are_told \
-          test_a_hard_link_to_a_private_entry_is_signalled \
-          test_an_alias_of_the_private_folder_is_authorized_and_signalled \
-          test_an_incomplete_index_or_output_concludes_nothing \
+          test_the_record_must_match_the_report test_a_name_with_a_line_break_is_ambiguous \
+          test_an_incomplete_check_index_or_output_concludes_nothing \
+          test_repeated_identities_and_links_are_counted \
+          test_a_shared_identity_is_signalled_even_on_a_partial_record \
+          test_an_alias_of_the_private_folder_is_signalled \
           test_a_run_without_written_outside_finding_is_told_so \
+          test_the_walk_counts_and_follows_no_link \
+          test_the_limit_counts_folders_and_the_depth_is_bounded \
+          test_changes_and_replacements_during_the_walk_are_seen \
+          test_a_folder_on_another_file_system_is_not_walked \
           test_each_refusal_of_parse_log_has_its_category \
           test_the_lines_of_the_log_are_counted_by_family \
-          test_a_refused_log_is_diagnosed_without_disclosure
+          test_the_same_refusal_is_reproduced_without_disclosure \
+          test_a_refusal_is_not_reproduced_without_the_same_record \
+          test_a_global_refusal_comes_before_the_lines \
+          test_a_log_larger_than_the_scan_is_partial \
+          test_an_unreadable_log_reproduces_nothing
         cat "$out/sandbox-mode.txt"
         B=${b2-codegen}/bin/fifa2010wc-b2-codegen
         "$B" --help > "$out/help.txt"
@@ -1136,7 +1146,7 @@ in
                     "  presumed stage           none: the stage is read on a complete Failed line" \
                     "codegen diagnosis: stage modules (from the Failed line), reason entry-load; the cause is not known from these outputs" \
                     "config correlation: not applicable to the reason entry-load" \
-                    "postflight: no written-outside finding to classify" \
+                    "postflight: no written-outside finding in the report" \
                     "c21 log refusal: none in the report"; do
           grep -qxF "$line" "$out/4-diagnose.txt" || { echo "diagnose lacks: $line"; exit 1; }
         done

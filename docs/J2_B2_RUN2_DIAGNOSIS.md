@@ -1,6 +1,9 @@
 # Étape B2 — diagnostic du deuxième essai réel : `guard-written-outside` et `codegen-log-refused`
 
 > Mandat de l'orchestrateur : [ticket #32, commentaire 7261851098](https://github.com/mengpo1/fifa2010wc/issues/32#issuecomment-7261851098).
+> Revue : [PR #40, commentaire 7263059484](https://github.com/mengpo1/fifa2010wc/pull/40#issuecomment-7263059484)
+> (R01 à R03 : conclusions du postflight, parcours du dossier privé, rapprochement du
+> journal).
 > **Diagnostic rétrospectif local, en lecture seule**, sur le dossier de l'essai
 > `b2-run-20261129T194052Z` (`main` à `2c8bfb2`), que le porteur garde.
 > - L'outil est la commande `diagnose` de `.#b2-codegen`, étendue de deux sections.
@@ -71,60 +74,98 @@ Rien de ce qui suit ne présume de la cause : l'outil classe, il n'attribue pas.
 
 ## 3. L'outil : la section `postflight findings` de `diagnose` [V, essais synthétiques]
 
-### 3.1 Ce qu'il lit, et comment
+> Revue : [PR #40, commentaire 7263059484](https://github.com/mengpo1/fifa2010wc/pull/40#issuecomment-7263059484)
+> (R01 : complétude et attribution ; R02 : lecture du dossier privé).
 
-- **`report.json`** : l'étape `postflight` et ses constats.
-- **La sortie du garde** (`postflight.txt`), par `RunFolder` :
-  - sans suivre de lien ;
-  - bornée à 64 Mio.
+### 3.1 Deux parties : ce que l'essai a laissé, puis l'état actuel
 
-  Seules les lignes `FINDING: file written outside the private folder:` sont retenues.
-- **Les dates de modification**, et seulement elles, de quatre éléments :
-  - `b2.marker` ;
-  - `codegen.stdout`, `codegen.stderr` et `codegen.log` ;
-  - la sortie du garde.
+- **`postflight record (the run)`** : ce que l'essai a laissé, contrôlé pour sa cohérence
+  (§3.2).
+- **`postflight state now`** : les métadonnées lues le jour du diagnostic (§3.3). C'est une
+  observation de l'état actuel, **jamais une preuve** de ce qui s'est passé pendant
+  l'essai.
+
+### 3.2 Ce que l'essai a laissé : la cohérence du rapport et de la sortie du garde
+
+| Ligne | Ce qui est vérifié |
+|---|---|
+| `findings in the report` | les constats de l'étape `postflight` du rapport, par code : `guard-written-outside`, `guard-incomplete`, `guard-error`, autres |
+| `guard output` | la sortie du garde (`postflight.txt`), lue en entier par `RunFolder`, sans lien, bornée à 64 Mio : nombre de lignes, lignes de forme inconnue, lignes de constat, et leur total, qui doit être celui que le garde imprime (`N finding(s)`) |
+| `correspondence` | autant de lignes `written outside` que de constats dans le rapport, et **les mêmes détails** : chaque chemin de la sortie, expurgé comme le rapport l'a été (`$HOME`, `$REPO`, `$WC2010_PRIVATE_DIR`), doit être un détail du rapport, en même nombre |
+| `distinct paths` | chaque chemin une seule fois : le garde n'en répète aucun |
+
+- **Le découpage est celui du rapport.** La sortie est découpée en lignes comme
+  `guard_step` l'a fait pour le rapport (`splitlines`).
+- **Un nom qui contient un saut de ligne** donne donc une ligne de forme inconnue, et un
+  chemin tronqué, qui n'existe pas aujourd'hui. Les deux empêchent toute conclusion
+  globale.
+
+### 3.3 L'état actuel : ce que l'outil lit, et comment
+
 - **Pour chaque chemin, ses seules métadonnées** :
   - chaque dossier du chemin est ouvert depuis `/`, un par un, en `O_PATH | O_NOFOLLOW` ;
   - aucun lien n'est suivi, aucun fichier n'est ouvert ;
   - rien n'est écrit, pas même une date d'accès.
-- **Le dossier privé** : les seules identités (périphérique, inode) de ses entrées.
-  - Il est parcouru sans suivre de lien, borné à 2 millions d'entrées.
-  - Aucun nom n'est gardé, aucun fichier n'est ouvert.
-  - Noms et contenus ne sont jamais comparés : l'accès aux données privées se limite à
-    ces identités.
+- **Les dates de modification**, et seulement elles :
+  - de `b2.marker` ;
+  - des sorties de `codegen` ;
+  - de la sortie du garde.
+- **Le dossier privé, par descripteurs** (`private_index`, R02) :
+  - chaque dossier est ouvert depuis son parent, sans jamais suivre de lien
+    (`O_NOFOLLOW`, `O_DIRECTORY`) ;
+  - il est vérifié avant la lecture : même identité que l'entrée listée par le parent ;
+  - il est listé, puis vérifié après : même identité, mêmes dates de modification et de
+    changement, toujours à sa place ;
+  - seules les identités (périphérique, inode) sont gardées. Aucun nom n'est gardé, aucun
+    fichier n'est ouvert ;
+  - les dossiers et les autres entrées comptent ensemble, bornés à 2 millions ; la
+    profondeur est bornée à 128 ;
+  - un dossier sur un autre système de fichiers (un montage dans le dossier privé) n'est
+    pas parcouru.
+- **Tout écart rend l'index incomplet**, nommé dans une catégorie fixe :
+  - illisible ;
+  - remplacé ou modifié pendant le parcours ;
+  - autre système de fichiers ;
+  - trop profond ;
+  - limite atteinte.
+- **La limite de concurrence est explicite.** Le parcours n'est pas atomique. Un
+  changement entre deux lectures n'est vu que s'il change l'identité ou les dates d'un
+  dossier.
 
-### 3.2 Ce qu'il affiche : des catégories fixes et des nombres
+### 3.4 Ce qu'il affiche sur l'état actuel
 
 | Ligne | Catégories |
 |---|---|
-| `findings in the report` | écrits hors du dossier privé, contrôle incomplet, autres |
-| `postflight output` | lignes lues ; autant que le rapport, ou non |
-| `distinct paths` | chemins distincts, lignes répétées |
-| `location` | `authorized`, `external`, `unknown` (§3.3) |
+| `location now` | `private folder by path or identity`, `external`, `unknown` (§3.5) |
 | `where` | dossier personnel, montage sous lui, `/tmp`, montage sous lui, dépôt, autre montage, aucun lieu surveillé ; nombre de montages touchés |
 | `under home` | `.cache`, `.config`, `.local/share`, `.local/state`, autre `.local`, autre dossier caché, dossier visible, premier niveau |
 | `now` | fichier ordinaire, lien, autre type, disparu, atteint par un lien, illisible, chemin non absolu ; entrées à plusieurs liens |
 | `owner now` | l'utilisateur, `root`, un autre |
 | `last change seen now` | avant le marqueur ; entre le marqueur et `codegen` ; pendant `codegen` ; après `codegen`, avant le postflight ; changé à nouveau depuis le postflight ; dans la fenêtre, dates de `codegen` inconnues ; inconnu |
-| `identities` | identités distinctes, identités partagées par plusieurs chemins |
-| `relation to private folder` | même identité qu'une entrée privée ; sous un alias du dossier privé |
+| `identities now` | identités distinctes, identités partagées par plusieurs chemins |
+| `private index` | dossiers et autres entrées comptés ; `complete`, ou `INCOMPLETE` et ses catégories |
+| `relation now` | même identité qu'une entrée privée ; sous un alias du dossier privé |
 
 Aucun chemin, nom, valeur, adresse ni empreinte n'est affiché (CP-5).
 
-### 3.3 Emplacements autorisés, externes, inconnus
+### 3.5 Les emplacements, aujourd'hui
 
-- **`authorized`** : le dossier privé lui-même, atteint par un autre chemin.
-  - Un dossier du chemin a l'identité d'un dossier privé : c'est un montage lié, un
-    alias.
-  - L'écriture était permise ; le garde l'a vue de l'extérieur.
-- **`external`** : un lieu surveillé, hors du dossier privé, dont chaque dossier du chemin
-  est connu aujourd'hui.
+Les trois catégories répondent aux emplacements « autorisés, externes, inconnus » du
+mandat, mais elles décrivent l'état actuel seulement.
+- **`private folder by path or identity`** : le chemin est sous le dossier privé, ou un
+  de ses dossiers, ou lui-même, a aujourd'hui l'identité d'une entrée privée (un alias,
+  un lien physique).
+  - Cela ne prouve **ni une autorisation pendant l'essai, ni l'absence de copie**.
+  - C'est un signal, qui donne `ATTENTION` (§3.7).
+- **`external`** : un lieu surveillé, hors du dossier privé, dont l'entrée existe et se
+  lit aujourd'hui.
 - **`unknown`** : le reste :
   - aucun lieu surveillé ;
-  - un dossier du chemin disparu, illisible, ou devenu un lien ;
+  - une entrée disparue ou illisible ;
+  - un dossier du chemin devenu un lien ;
   - un chemin non absolu.
 
-### 3.4 Observation temporelle, pas attribution causale
+### 3.6 Observation temporelle, pas attribution causale
 
 - **Le créneau de `last change seen now` est une observation** des métadonnées actuelles.
   « Pendant `codegen` » ne veut pas dire « écrit par `codegen` ».
@@ -136,30 +177,46 @@ Aucun chemin, nom, valeur, adresse ni empreinte n'est affiché (CP-5).
   constat est perdue.
 - **Un fichier disparu** n'a plus de date : `not known`.
 
-### 3.5 Ce que l'outil conclut
+### 3.7 Ce que l'outil conclut
 
-- **Aucune relation avec le dossier privé**, et l'index privé est complet : `postflight:
-  N paths outside the private folder, none with the identity or a folder of the private
-  folder; …; which process wrote them is not known`.
-- **Index privé incomplet** : `not concluded`.
-- **Au moins une relation** (même identité, ou alias) : la ligne `postflight: ATTENTION`.
-  Les mesures conservatoires sont alors **non destructives** :
-  - garder le dossier de l'essai, le dossier privé et ces fichiers tels quels ;
-  - ne rien supprimer, ne rien déplacer, ne rien ouvrir ;
-  - ne lancer aucun essai ;
-  - transmettre les nombres au ticket #32 et attendre l'arbitrage.
+- **`postflight: ATTENTION`** dès qu'un chemin partage aujourd'hui une identité ou un
+  dossier avec le dossier privé.
+  - La ligne s'affiche **même si le reste est partiel**.
+  - Les mesures conservatoires sont **non destructives** :
+    - garder le dossier de l'essai, le dossier privé et ces fichiers tels quels ;
+    - ne rien supprimer, ne rien déplacer, ne rien ouvrir ;
+    - ne lancer aucun essai ;
+    - transmettre les nombres au ticket #32 et attendre l'arbitrage.
+- **Une conclusion globale** n'est donnée que si toutes ces conditions sont réunies :
+  - la sortie du garde est lue en entier, chaque ligne est d'une forme connue, et son
+    total concorde ;
+  - les constats et leurs détails sont ceux du rapport, sans répétition ;
+  - le rapport n'a ni `guard-incomplete` ni `guard-error` ;
+  - l'index du dossier privé est complet ;
+  - chaque chemin est `external` aujourd'hui ;
+  - aucune identité n'est partagée.
 
-### 3.6 Limites
+  Elle se limite alors à l'état actuel : `postflight: now, the N paths of a consistent
+  record are outside the private folder and share no identity with it; this is the state
+  now: it proves neither what was written during the run nor by whom, nor that no copy
+  was made`.
+- **Sinon** : `postflight: no global conclusion:`, suivi de ses raisons, en mots fixes.
+- **Si la sortie du garde ne se lit pas en entier**, aucun chemin n'est classé, et aucun
+  signal ne peut donc être cherché. Il faut alors tout garder en l'état.
+
+### 3.8 Limites
 
 - **Les métadonnées sont celles du jour du diagnostic**, pas celles du postflight.
 - **Les lieux sont ceux de la commande `diagnose`** : son `HOME`, son `--tmp-watch` et son
-  `--repo`. Le porteur doit les reprendre tels qu'ils étaient pour l'essai (par défaut,
-  aucun `--tmp-watch`).
+  `--repo`, comme pour l'expurgation qui sert à comparer les détails. Le porteur doit les
+  reprendre tels qu'ils étaient pour l'essai (par défaut, aucun `--tmp-watch`).
 - **Une copie d'un fichier privé (autre inode) n'est pas reconnue.** Noms et contenus ne
   sont pas comparés, à dessein. [H] Le bac à sable rend une telle copie impossible pour
   `codegen`.
-- **Un chemin contenant un saut de ligne** compterait pour plusieurs lignes : l'écart
-  apparaîtrait dans `postflight output`.
+- **Un nom qui imiterait, après un saut de ligne, une ligne du garde** ne se distingue pas
+  d'une vraie ligne. Le chemin tronqué qu'il laisse reste `unknown`.
+- **Le parcours du dossier privé n'est pas atomique** (§3.3). Un montage dans le dossier
+  privé le rend incomplet.
 
 ## 4. `codegen-log-refused` : la raison exacte
 
@@ -218,21 +275,43 @@ cible, **après une validation réussie**, pendant l'écriture :
   format connu ne les reconnaît. D'où le refus `diagnostic in an unknown format`.
 - [I] **Pourquoi la validation laisse passer ces cibles** n'est pas établi ici.
 
-### 4.4 Ce que l'outil affiche (section `c21 log refusal`)
+### 4.4 Ce que l'outil affiche (section `c21 log refusal`, R03)
+
+L'outil sépare trois choses :
+- ce que l'essai a laissé ;
+- ce qu'on observe aujourd'hui ;
+- le rapprochement des deux, quand il est vérifiable.
 
 | Ligne | Contenu |
 |---|---|
-| `reason in the report` | la catégorie du §4.1 |
-| `log` | lignes ; fin de ligne finale ou non ; lignes non UTF-8 ; plus grand que la lecture ou non |
-| `lines by level` | E, W, I, autre niveau, autre format |
-| `known lines` | appels non résolus, erreurs *millicode*, résumés d'échec, `Codegen summary`, clés refusées, diagnostics connus |
-| `lines in no known format` | par famille : les six messages du §4.3, autre |
-| `first line refused` | la famille de la première ligne que `parse_log` refuse, dans son ordre de lecture |
+| `refusals in the report` | le nombre de refus du rapport, et leur catégorie (§4.1) |
+| `fingerprint of the log` | **aucune empreinte du journal n'a été gardée par l'essai** |
+| `log now` | lignes ; `complete`, ou `PARTIAL` : plus grand que la lecture, dernière ligne coupée, lignes non UTF-8 ; modifié ou non après le rapport, par sa date |
+| `parser now` | la catégorie du refus que donne aujourd'hui `parse_log`, ou `accepts the log` |
+| `concordance` | `the same refusal as the report`, `NOT the refusal of the report`, ou `not established` (plusieurs refus, ou journal modifié après le rapport) |
+| `refused line now` | seulement en cas de concordance sur un refus de ligne : la famille de la ligne refusée |
+| `lines by level`, `known lines`, `no known format` | les comptes, marqués `complete` ou `partial` |
 
-Il compte les lignes dans l'ordre même de `parse_log` : résumé d'échec, clé refusée,
-erreurs, diagnostics, puis suspects. Un journal qui n'est pas en UTF-8 est refusé en
-entier, avant toute ligne, et l'outil le dit. Aucune ligne, adresse, nom ni valeur n'est
-affiché.
+- **`parse_log` est rejoué** avec les arguments de l'étape `c21` :
+  - la fin de `codegen` sur 0 ;
+  - le résumé de stderr, relu par le diagnostic de stderr.
+
+  Ses contrôles globaux passent donc avant les lignes, comme dans l'essai : UTF-8, journal
+  vide, dernière ligne, `Codegen summary`. Le refus d'aujourd'hui est le premier refus réel
+  du parseur, pas la première ligne suspecte.
+- **Le refus est dit reproduit** seulement si toutes ces conditions sont réunies :
+  - le rapport n'en a qu'un ;
+  - le journal n'a pas été modifié après le rapport ;
+  - le parseur donne aujourd'hui exactement le même texte.
+
+  Même alors, faute d'empreinte, c'est le journal lu aujourd'hui, pas la preuve que c'est
+  celui de l'essai.
+- **Sinon, aucune cause n'est conclue.** La catégorie du rapport reste la seule
+  information sur l'essai.
+- **Des comptes partiels ne confirment pas C2.1 et n'excluent aucun autre diagnostic.**
+  L'outil le dit chaque fois.
+- **L'hypothèse du §4.3** n'est retenue que si le refus est reproduit, sur la même ligne,
+  et que cette ligne appartient à l'une des six familles du constructeur.
 
 ### 4.5 Ce que cela change pour C2.1
 
@@ -269,25 +348,49 @@ génération, avec le même utilisateur et le même `HOME` que pour l'essai :
    `c21 log refusal` : elles ne contiennent que des noms fixes et des nombres.
 4. **Ne pas publier `postflight.txt` ni le journal**, ne rien supprimer, ne rien déplacer,
    ne rien relancer. Si la ligne `postflight: ATTENTION` paraît, appliquer les seules
-   mesures du §3.5.
+   mesures du §3.7.
 
 ## 6. Essais sans données du jeu [V]
 
 Dans `tools/test_b2_codegen.py`, en `nobody`, exigés par `b2-codegen-selftest` :
-- **`PostflightTest`** (7 essais) :
-  - les lieux, la nature, le propriétaire et le créneau, de bout en bout par `diagnose` ;
+- **`PostflightTest`** (10 essais, R01) :
+  - les lieux, la nature, le propriétaire et le créneau, de bout en bout par `diagnose`.
+    Avec des chemins disparus, atteints par un lien ou non absolus : pas de conclusion
+    globale ;
+  - un rapport cohérent, dont chaque chemin est connu : conclusion sur l'état actuel
+    seulement ;
   - chacun des sept créneaux de temps ;
-  - les lignes répétées, les liens physiques et les identités partagées ;
-  - l'écart entre le rapport et la sortie ;
-  - un lien physique vers un fichier privé, qui donne `ATTENTION` ;
-  - un alias du dossier privé, `authorized`, qui donne `ATTENTION` ;
-  - un index incomplet, une sortie absente, un dossier illisible, qui ne concluent rien ;
+  - le rapport et la sortie qui diffèrent :
+    - autant de constats, mais d'autres chemins ;
+    - un constat de plus ;
+    - un chemin répété ;
+    - un total faux ;
+  - un nom avec un saut de ligne : ligne de forme inconnue, chemin disparu ;
+  - `guard-incomplete`, un index incomplet, une sortie absente, un dossier illisible : pas
+    de conclusion ;
+  - les identités partagées et les liens physiques ;
+  - un lien physique vers un fichier privé, sur un rapport partiel : `ATTENTION` quand
+    même ;
+  - un alias du dossier privé : `ATTENTION` ;
   - un essai sans constat.
-- **`LogRefusalTest`** (3 essais) :
+- **`PrivateIndexTest`** (4 essais, R02) :
+  - le parcours compte dossiers et entrées et ne suit aucun lien ;
+  - la limite compte les dossiers, la profondeur est bornée, et un dossier privé absent
+    ou atteint par un lien n'est pas lu ;
+  - un dossier remplacé, et un dossier modifié pendant le parcours, sont vus ;
+  - un dossier sur un autre système de fichiers n'est pas parcouru.
+- **`LogRefusalTest`** (7 essais, R03) :
   - chaque refus réel de `parse_log` et de `c21` reçoit sa catégorie ;
   - les lignes sont comptées par famille, dont les six messages du constructeur ;
-  - un journal non UTF-8 est refusé en entier ;
-  - de bout en bout par `diagnose`, sans divulgation.
+  - le même refus, sur la même ligne, est reproduit, de bout en bout, sans divulgation ;
+  - pas de rapprochement :
+    - quand le rapport nomme une autre ligne ;
+    - quand il a plusieurs refus ;
+    - quand le journal a été modifié après lui ;
+  - un refus global passe avant les lignes : dernière ligne coupée, encodage,
+    `Codegen summary` absent ; les comptes sont alors partiels ;
+  - un journal plus grand que la lecture : refus reproduit, comptes partiels ;
+  - un journal illisible : rien n'est reproduit.
 - **Sur le vrai `codegen`**, `b2-codegen-selftest` vérifie aussi les deux nouvelles
   conclusions sur le dossier que l'échec synthétique laisse, et que `diagnose` n'écrit
   rien.
@@ -298,8 +401,9 @@ Les chemins, noms et adresses des essais sont fabriqués. Aucune sortie ne les m
 
 - Le porteur lance le diagnostic (§5) et en transmet les deux sections.
 - L'orchestrateur décide de la suite :
-  - pour le postflight, selon `location`, `where` et `relation to private folder` ;
-  - pour C2.1, l'arbitrage du §4.5, si `format` et les familles du constructeur se
-    confirment.
+  - pour le postflight, selon la cohérence du rapport, `location now`, `where` et
+    `relation now` ;
+  - pour C2.1, l'arbitrage du §4.5, si le refus est reproduit sur une ligne du
+    constructeur.
 - D'ici là : aucun essai, aucune suppression, aucune restauration, aucun changement du
   garde ni des règles.

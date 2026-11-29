@@ -727,18 +727,25 @@ def measure_sequence(events, names, reason, reason_stage, exit_code):
 
 # --- Issue #32, comment 7261851098: the findings of the second real run, read only ---------
 #
-# postflight_lines classifies the "file written outside the private folder" findings of a
-# run's postflight (tools/private_guard.py, changed_since): where they are, what they are
-# now, when they last changed against the marker and the codegen, and whether they share an
-# identity with the private folder or one of its entries. It reads the paths in the
-# postflight output of the run folder (RunFolder), and of each path only its metadata, each
-# folder on the way opened as a path (O_PATH), never followed through a link; it opens no
-# file outside the private folder, and of the private folder it keeps only identities, no
-# name. A change seen in the window is an observation: the guard does not know, and this
-# cannot tell, which process made it (docs/J2_B2_RUN2_DIAGNOSIS.md).
+# Two sections of diagnose (docs/J2_B2_RUN2_DIAGNOSIS.md), each in two parts: the record of
+# the run (the report and the outputs it left), and observations made now. An observation
+# made now is never a proof of what happened during the run.
+#
+# postflight_lines classifies the "file written outside the private folder" findings of the
+# postflight (tools/private_guard.py, changed_since). The record: the findings of the
+# report, the guard output of the run folder read in full (RunFolder), each line in a known
+# form, the same findings, with the same redacted details, as the report, each path once.
+# Now: of each path only its metadata, each folder on the way opened as a path (O_PATH)
+# and never followed through a link; of the private folder only identities (device,
+# inode), walked with descriptors (private_index); no file outside the private folder is
+# opened, no name of the private folder is kept. It never says which process wrote a file.
+# A global conclusion is given only when the record is consistent and every path is known
+# now; any shared identity is signalled whatever else is missing.
 
 WRITTEN_OUTSIDE = "FINDING: file written outside the private folder: "
+GUARD_LINE = re.compile(r"(?:note: |FINDING: |OK: |error: ).*|\d+ finding\(s\)")
 MAX_PRIVATE_ENTRIES = 2_000_000
+MAX_PRIVATE_DEPTH = 128
 HOME_AREAS = (((".cache",), "cache"), ((".config",), "config"), ((".local", "share"), "data"),
               ((".local", "state"), "state"))
 PLACES = ("home", "mount under home", "tmp", "mount under tmp", "repository",
@@ -747,10 +754,20 @@ HOME_CATEGORIES = ("cache", "config", "data", "state", "other .local", "other hi
                    "visible", "top level")
 NOW_STATES = ("regular file", "link", "other type", "gone", "through a link", "unreadable",
               "not absolute")
-LOCATIONS = ("authorized", "external", "unknown")
+LOCATIONS = ("private folder by path or identity", "external", "unknown")
 WHEN = ("before the marker", "after the marker, before the codegen", "during the codegen",
         "after the codegen, before postflight", "changed again since postflight",
         "in the window, codegen times not known", "not known")
+INDEX_PROBLEMS = ("unreadable", "replaced during the walk", "changed during the walk",
+                  "another file system", "too deep", "limit reached")
+
+
+def row(label, text):
+    return f"  {label:<30} {text}"
+
+
+def counts_line(label, counts, order):
+    return row(label, ", ".join(f"{k} {counts.get(k, 0)}" for k in order))
 
 
 def path_metadata(path):
@@ -801,34 +818,108 @@ def path_metadata(path):
         os.close(fd)
 
 
-def private_index(private, limit=MAX_PRIVATE_ENTRIES):
-    """The identities (device, inode) of the folders and of the other entries of the private
-    folder, walked without following a link: (folders, entries, complete). Only metadata is
-    read, and only compared: no name is kept, no file is opened."""
+def private_index(private, limit=MAX_PRIVATE_ENTRIES, depth=MAX_PRIVATE_DEPTH):
+    """(folders, entries, counts, problems): the identities (device, inode) of the folders
+    and of the other entries of the private folder, the numbers of each, and what made the
+    walk incomplete, by INDEX_PROBLEMS category (empty: complete).
+
+    The walk uses descriptors only: each folder is opened from its parent, never through a
+    link (O_NOFOLLOW, O_DIRECTORY), checked to be the entry its parent listed (same
+    identity), listed, then checked unchanged (same identity, same modification and change
+    times) and still at its place. Only metadata is read: no file is opened, no name is kept.
+    A folder on another file system is not walked: a mount in the private folder makes the
+    walk incomplete. Folders and other entries both count towards `limit`; `depth` bounds
+    the nesting. The walk is not atomic: a change between two of its reads is seen only when
+    it changes the identity or the times of a folder; anything else is outside what it can
+    tell."""
     folders, entries = set(), set()
-    complete = [True]
+    counts = {"folders": 0, "other entries": 0}
+    problems = {}
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
-    def failed(_error):
-        complete[0] = False
+    def problem(kind):
+        problems[kind] = problems.get(kind, 0) + 1
 
-    count = 0
-    for top, dirs, files in os.walk(private, followlinks=False, onerror=failed):
+    def same(a, b):
+        return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+    def walk(fd, st, level):
+        """Walks the open folder `fd`; False when the limit is reached."""
+        folders.add((st.st_dev, st.st_ino))
+        counts["folders"] += 1
         try:
-            st = os.lstat(top)
-            folders.add((st.st_dev, st.st_ino))
+            names = os.listdir(fd)
         except OSError:
-            complete[0] = False
-        for name in files + [d for d in dirs if os.path.islink(os.path.join(top, d))]:
-            count += 1
-            if count > limit:
-                return folders, entries, False
+            problem("unreadable")
+            return True
+        for name in names:
+            if counts["folders"] + counts["other entries"] >= limit:
+                problem("limit reached")
+                return False
             try:
-                st = os.lstat(os.path.join(top, name))
-            except OSError:
-                complete[0] = False
+                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                problem("changed during the walk")
                 continue
-            entries.add((st.st_dev, st.st_ino))
-    return folders, entries, complete[0]
+            except OSError:
+                problem("unreadable")
+                continue
+            if not stat.S_ISDIR(entry.st_mode):
+                entries.add((entry.st_dev, entry.st_ino))
+                counts["other entries"] += 1
+                continue
+            if entry.st_dev != st.st_dev:
+                folders.add((entry.st_dev, entry.st_ino))
+                counts["folders"] += 1
+                problem("another file system")
+                continue
+            if level >= depth:
+                problem("too deep")
+                continue
+            try:
+                child = os.open(name, flags, dir_fd=fd)
+            except OSError as exc:
+                problem("replaced during the walk" if exc.errno in (errno.ELOOP,
+                                                                     errno.ENOTDIR)
+                        else "unreadable")
+                continue
+            try:
+                opened = os.fstat(child)
+                if not same(opened, entry):
+                    problem("replaced during the walk")
+                    continue
+                if not walk(child, opened, level + 1):
+                    return False
+                after = os.fstat(child)
+                if (after.st_mtime_ns, after.st_ctime_ns) != (opened.st_mtime_ns,
+                                                              opened.st_ctime_ns):
+                    problem("changed during the walk")
+            finally:
+                os.close(child)
+            try:
+                again = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not same(again, entry):
+                    problem("replaced during the walk")
+            except OSError:
+                problem("changed during the walk")
+        return True
+
+    try:
+        before = os.lstat(private)
+        fd = os.open(private, flags)
+    except OSError:
+        return folders, entries, counts, {"unreadable": 1}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(before.st_mode) or not same(st, before):
+            return folders, entries, counts, {"replaced during the walk": 1}
+        walk(fd, st, 0)
+        after = os.fstat(fd)
+        if (after.st_mtime_ns, after.st_ctime_ns) != (st.st_mtime_ns, st.st_ctime_ns):
+            problem("changed during the walk")
+    finally:
+        os.close(fd)
+    return folders, entries, counts, problems
 
 
 def under(path, top):
@@ -865,46 +956,98 @@ def home_category(path, home):
     return "other hidden" if parts[0].startswith(".") else "visible"
 
 
-def counts_line(label, counts, order):
-    return f"  {label:<28} " + ", ".join(f"{k} {counts.get(k, 0)}" for k in order)
-
-
-def postflight_lines(ctx, folder, state, steps, run_step=RUN_STEP):
-    """The classification of the written-outside findings of a run (see above)."""
-    lines = ["postflight findings: read only; no path, name, value or hash is shown; a change "
-             "seen in the window is an observation, never an attribution"]
-    item = steps.get("postflight")
+def postflight_record(ctx, folder, item):
+    """The record of the postflight: (lines, paths, reasons, written). `paths` is None when
+    the report holds no written-outside finding (`written`, their number, is then 0), or
+    when the guard output cannot be read in full; `reasons` lists, in fixed words, what
+    forbids a global conclusion."""
     findings = item.get("findings") if isinstance(item, dict) else None
     findings = [f for f in findings if isinstance(f, dict)] if isinstance(findings,
                                                                           list) else []
     codes = {}
     for f in findings:
-        code = f.get("code") if f.get("code") in ("guard-written-outside",
-                                                  "guard-incomplete") else "other"
+        code = f.get("code")
+        code = code if code in ("guard-written-outside", "guard-incomplete",
+                                "guard-error") else "other"
         codes[code] = codes.get(code, 0) + 1
-    written = codes.get("guard-written-outside", 0)
-    lines.append(f"  {'findings in the report':<28} written outside {written}, incomplete "
-                 f"{codes.get('guard-incomplete', 0)}, other {codes.get('other', 0)}")
+    written = [f.get("detail") for f in findings if f.get("code") == "guard-written-outside"]
+    lines = [counts_line("findings in the report", codes, ("guard-written-outside",
+                                                           "guard-incomplete", "guard-error",
+                                                           "other"))]
+    reasons = []
+    if codes.get("guard-incomplete") or codes.get("guard-error"):
+        reasons.append("the postflight check was incomplete")
     if not written:
-        return lines + ["postflight: no written-outside finding to classify"]
+        return lines, None, reasons, 0
     output = item.get("output") if isinstance(item.get("output"), str) else "postflight.txt"
     try:
         status, data, large = folder.read(output, MAX_SCAN)
     except ValueError:
         status, data, large = "invalid name", b"", False
     if status != "ok" or large:
-        return lines + [f"  {'postflight output':<28} {status if status != 'ok' else 'large'}",
-                        "postflight: not classified, the output of the guard is not readable "
-                        "in full"]
-    raw = [line for line in data.decode("utf-8", "surrogateescape").split("\n")
-           if line.startswith(WRITTEN_OUTSIDE)]
-    paths = [line[len(WRITTEN_OUTSIDE):] for line in raw]
-    distinct = sorted(set(paths))
-    lines.append(f"  {'postflight output':<28} written-outside lines {len(raw)}, "
-                 f"{'as many as the report' if len(raw) == written else 'NOT as many as the report'}")
-    lines.append(f"  {'distinct paths':<28} {len(distinct)} (repeated {len(paths) - len(distinct)})")
+        lines.append(row("guard output", status if status != "ok" else "larger than the scan"))
+        return lines, None, reasons + ["the guard output is not readable in full"], len(written)
+    # Split as guard_step split it for the report: a name with a line break makes a line in
+    # no known form.
+    text = data.decode("utf-8", "surrogateescape")
+    out_lines = text.splitlines()
+    unknown = [line for line in out_lines if not GUARD_LINE.fullmatch(line)]
+    finding_lines = [line for line in out_lines if line.startswith("FINDING: ")]
+    total = [line for line in out_lines if re.fullmatch(r"\d+ finding\(s\)", line)]
+    total_ok = (len(total) == 1 and int(total[0].split()[0]) == len(finding_lines))
+    lines.append(row("guard output", f"lines {len(out_lines)}, in no known form "
+                                     f"{len(unknown)}, finding lines {len(finding_lines)}, "
+                                     f"their count {'matches' if total_ok else 'differs'}"))
+    if unknown:
+        reasons.append("lines of the guard output in no known form")
+    if not total_ok:
+        reasons.append("the finding count of the guard output differs")
+    paths = [line[len(WRITTEN_OUTSIDE):] for line in finding_lines
+             if line.startswith(WRITTEN_OUTSIDE)]
+    redact = getattr(ctx, "redact", None)
+    shown = sorted(redact(line[len("FINDING: "):]) for line in finding_lines
+                   if line.startswith(WRITTEN_OUTSIDE)) if redact else None
+    if shown is None:
+        same = "not known"
+    elif shown == sorted(d if isinstance(d, str) else "" for d in written):
+        same = "the same details as the report"
+    else:
+        expected, found = {}, {}
+        for d in written:
+            expected[d] = expected.get(d, 0) + 1
+        for d in shown:
+            found[d] = found.get(d, 0) + 1
+        differ = sum(abs(found.get(k, 0) - expected.get(k, 0)) for k in set(found) | set(
+            expected))
+        same = f"NOT the same details as the report ({differ} differ)"
+    lines.append(row("correspondence", f"written-outside lines {len(paths)}, in the report "
+                                       f"{len(written)}; {same}"))
+    if same != "the same details as the report":
+        reasons.append("the output and the report differ")
+    distinct = set(paths)
+    lines.append(row("distinct paths", f"{len(distinct)} (repeated {len(paths) - len(distinct)})"))
+    if len(distinct) != len(paths):
+        reasons.append("repeated paths")
+    return lines, sorted(distinct), reasons, len(written)
+
+
+def postflight_lines(ctx, folder, state, steps, run_step=RUN_STEP):
+    """The classification of the written-outside findings of a run (see above)."""
+    lines = ["postflight findings: read only; no path, name, value or hash is shown; the "
+             "record of the run, then the state now, which proves nothing of the past"]
+    item = steps.get("postflight") if isinstance(steps.get("postflight"), dict) else {}
+    record, paths, reasons, written = postflight_record(ctx, folder, item)
+    lines.append("postflight record (the run):")
+    lines += record
+    if not written:
+        return lines + ["postflight: no written-outside finding in the report"
+                        + "".join(f"; {reason}" for reason in reasons)]
+    if paths is None:
+        return lines + ["postflight: no classification and no global conclusion: "
+                        + "; ".join(reasons)]
     # The window: the marker, the codegen (its end, the last write of its outputs, less its
-    # duration in the report) and the postflight output. Only their modification times.
+    # duration in the report) and the guard output. Only their modification times.
+    output = item.get("output") if isinstance(item.get("output"), str) else "postflight.txt"
     times = {}
     for name, key in (("b2.marker", "marker"), (output, "postflight")):
         meta = {}
@@ -918,21 +1061,17 @@ def postflight_lines(ctx, folder, state, steps, run_step=RUN_STEP):
         if folder.read(name, 1, meta)[0] == "ok" and meta.get("identity"):
             ends.append(meta["identity"][3])
     if ends and isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
-        # The last write of its outputs, and its duration in the report, rounded to 0.1 s.
+        # The duration in the report is rounded to 0.1 s.
         times["codegen end"] = max(ends)
         times["codegen start"] = times["codegen end"] - int((seconds + 1) * 1e9)
-    folders, entries, complete = private_index(ctx.private)
+    folders, entries, index_counts, problems = private_index(ctx.private)
     home, tmp = ctx.home, ctx.tmp_watch
     mounts = [m for m in state.get("watch", []) if isinstance(m, str)]
-    places, home_cats, now, owners, when, mounts_seen = {}, {}, {}, {}, {}, set()
-    # authorized: the private folder itself, reached by another path (a folder on the way
-    # has its identity); external: a watched place, outside the private folder, every folder
-    # on the way known now; unknown: the rest (no watched place, or a folder on the way that
-    # is gone, unreadable or now a link).
-    locations = {}
+    places, home_cats, now, owners, when, locations = {}, {}, {}, {}, {}, {}
+    mounts_seen = set()
     relation = {"same identity as a private entry": 0, "under an alias of the private folder": 0}
-    identities, hard_links, user, suspect = {}, 0, os.getuid(), 0
-    for path in distinct:
+    identities, hard_links, user, suspect, unresolved = {}, 0, os.getuid(), 0, 0
+    for path in paths:
         place, top = place_of(path, home, tmp, getattr(ctx, "repo", None), mounts)
         places[place] = places.get(place, 0) + 1
         if place.startswith("mount"):
@@ -941,29 +1080,29 @@ def postflight_lines(ctx, folder, state, steps, run_step=RUN_STEP):
             cat = home_category(path, home)
             home_cats[cat] = home_cats.get(cat, 0) + 1
         status, st, ancestors = path_metadata(path)
-        if status == "ok":
-            kind = ("regular file" if stat.S_ISREG(st.st_mode) else
-                    "link" if stat.S_ISLNK(st.st_mode) else "other type")
-        else:
-            kind = status
+        kind = status if status != "ok" else (
+            "regular file" if stat.S_ISREG(st.st_mode) else
+            "link" if stat.S_ISLNK(st.st_mode) else "other type")
         now[kind] = now.get(kind, 0) + 1
         alias = any(a in folders for a in ancestors[1:])
-        if alias:
-            relation["under an alias of the private folder"] += 1
-        known = len(ancestors) == len(path.split("/")) - 1 and status in ("ok", "gone")
-        location = ("authorized" if alias or under(path, ctx.private) else
-                    "external" if known and place != "none" else "unknown")
+        same = status == "ok" and ((st.st_dev, st.st_ino) in entries or
+                                   (st.st_dev, st.st_ino) in folders)
+        relation["under an alias of the private folder"] += alias
+        relation["same identity as a private entry"] += same
+        suspect += alias or same
+        if alias or same or under(path, ctx.private):
+            location = "private folder by path or identity"
+        elif status == "ok" and place != "none":
+            location = "external"
+        else:
+            location = "unknown"
+            unresolved += 1
         locations[location] = locations.get(location, 0) + 1
         if status != "ok":
-            suspect += alias
             when["not known"] = when.get("not known", 0) + 1
             continue
         ident = (st.st_dev, st.st_ino)
         identities[ident] = identities.get(ident, 0) + 1
-        same = ident in entries or ident in folders
-        if same:
-            relation["same identity as a private entry"] += 1
-        suspect += alias or same
         if st.st_nlink > 1 and not stat.S_ISDIR(st.st_mode):
             hard_links += 1
         owner = "the user" if st.st_uid == user else "root" if st.st_uid == 0 else "another"
@@ -984,7 +1123,8 @@ def postflight_lines(ctx, folder, state, steps, run_step=RUN_STEP):
         else:
             slot = "after the codegen, before postflight"
         when[slot] = when.get(slot, 0) + 1
-    lines.append(counts_line("location", locations, LOCATIONS))
+    lines.append("postflight state now (metadata read today, not at the run):")
+    lines.append(counts_line("location now", locations, LOCATIONS))
     lines.append(counts_line("where", places, PLACES)
                  + f" (in {len(mounts_seen)} of {len(mounts)} watched mounts)")
     if home_cats:
@@ -993,25 +1133,43 @@ def postflight_lines(ctx, folder, state, steps, run_step=RUN_STEP):
     lines.append(counts_line("owner now", owners, ("the user", "root", "another")))
     lines.append(counts_line("last change seen now", when, WHEN))
     shared = sum(1 for n in identities.values() if n > 1)
-    lines.append(f"  {'identities':<28} distinct {len(identities)}, shared by several paths "
-                 f"{shared}")
-    lines.append(counts_line("relation to private folder", relation, list(relation)) +
-                 ("" if complete else "; the private folder was not read in full"))
+    lines.append(row("identities now", f"distinct {len(identities)}, shared by several "
+                                       f"paths {shared}"))
+    lines.append(row("private index", f"folders {index_counts['folders']}, other entries "
+                                      f"{index_counts['other entries']}; "
+                     + ("complete" if not problems else "INCOMPLETE: " + ", ".join(
+                         f"{k} {problems[k]}" for k in INDEX_PROBLEMS if k in problems))))
+    lines.append(counts_line("relation now", relation, list(relation)))
+    if problems:
+        reasons.append("the private folder was not read in full")
+    if unresolved:
+        reasons.append(f"{unresolved} paths not known now")
     if suspect:
+        # Signalled whatever else is missing: a shared identity, now.
         lines.append(f"postflight: ATTENTION, {suspect} findings share an identity or a folder "
-                     "with the private folder: keep the run folder, the private folder and "
-                     "these files as they are; delete, move or open nothing; start no run; "
+                     "with the private folder now: keep the run folder, the private folder "
+                     "and these files as they are; delete, move or open nothing; start no run; "
                      "share these counts")
-    elif not complete:
-        lines.append("postflight: not concluded, the private folder could not be read in full")
+    if suspect or reasons:
+        lines.append("postflight: no global conclusion: "
+                     + "; ".join(reasons + (["a shared identity"] if suspect else [])))
     else:
-        lines.append(f"postflight: {len(distinct)} paths outside the private folder, none with "
-                     "the identity or a folder of the private folder; when they changed is an "
-                     "observation; which process wrote them is not known")
+        lines.append(f"postflight: now, the {len(paths)} paths of a consistent record are "
+                     "outside the private folder and share no identity with it; this is the "
+                     "state now: it proves neither what was written during the run nor by "
+                     "whom, nor that no copy was made")
     return lines
 
 
 # --- codegen-log-refused: why parse_log refused the log, read only ---------------------------
+#
+# The record: the refusals of the report (their category, from their text). Now: the log
+# read once, bounded, through RunFolder, counted by fixed category, and parsed again by
+# parse_log with the arguments of the c21 step. A refusal is reproduced only when there is
+# one in the report, the log was not modified after the report, and the parser gives now
+# the very same refusal; the run kept no fingerprint of the log, so even then it is the
+# log read now, not a proof of the one read at the run. Counts of a log that is too large,
+# not UTF-8 or cut are partial: they confirm nothing and exclude nothing.
 
 REFUSAL_REASONS = (
     ("size", r"larger than the scan"),
@@ -1051,25 +1209,42 @@ BUILDER_LINES = tuple((name, re.compile(pattern)) for name, pattern in (
     ("unresolved bl", r"Unresolved bl target 0x[0-9A-Fa-f]{8} from 0x[0-9A-Fa-f]{8}$"),
 ))
 BUILDER_NAMES = tuple(name for name, _ in BUILDER_LINES)
+REFUSED_AT = re.compile(r"^codegen\.log:(\d+): ")
 
 
 def refusal_reason(detail):
-    """The fixed category of the reason parse_log gave (the detail of codegen-log-refused)."""
+    """The fixed category of a refusal of parse_log or of the c21 step, from its text."""
     for name, pattern in REFUSAL_REASONS:
         if re.search(pattern, detail):
             return name
     return "other"
 
 
+def line_family(line, compare):
+    """The fixed family of one log line, in the order parse_log reads it."""
+    line = line.rstrip()
+    if compare.FAILED_RUN.search(line):
+        return "a failure summary"
+    if compare.INVALID_KEY.search(line):
+        return "a [functions] key refused by ReXGlue"
+    if any(p.search(line) for _, p in compare.ERRORS):
+        return "a known error"
+    if any(p.search(line) for _, p in compare.DIAGNOSTICS):
+        return "a known diagnostic"
+    if compare.SUSPECT.search(line):
+        family = next((n for n, p in BUILDER_LINES if p.search(line)), None)
+        return f"builder: {family}" if family else "a line about an entry in no known format"
+    return "another line"
+
+
 def log_lines_count(data, compare):
-    """The lines of a codegen log by fixed category, in the order parse_log reads them, and
-    the category of the first one it refuses. Counts only."""
+    """The lines of a codegen log by fixed category, in the order parse_log reads them.
+    Counts only."""
     counts = {"lines": 0, "not UTF-8": 0, "other format": 0, "E": 0, "W": 0, "I": 0,
               "other level": 0, "unresolved calls": 0, "millicode": 0, "failure summaries": 0,
               "Codegen summary": 0, "refused keys": 0, "known diagnostics": 0,
               "no known format": 0}
     builder = dict.fromkeys(BUILDER_NAMES + ("other",), 0)
-    first = None
     raw = data.split(b"\n")
     if raw and raw[-1] == b"":
         raw.pop()
@@ -1089,73 +1264,129 @@ def log_lines_count(data, compare):
             counts["other format"] += 1
         if compare.CODEGEN_SUMMARY.search(line):
             counts["Codegen summary"] += 1
-        if compare.FAILED_RUN.search(line):
+        family = line_family(line, compare)
+        if family == "a failure summary":
             counts["failure summaries"] += 1
-            continue
-        if compare.INVALID_KEY.search(line):
+        elif family == "a [functions] key refused by ReXGlue":
             counts["refused keys"] += 1
-            first = first or "a [functions] key refused by ReXGlue"
-            continue
-        kind = next((k for k, p in compare.ERRORS if p.search(line)), None)
-        if kind:
+        elif family == "a known error":
+            kind = next(k for k, p in compare.ERRORS if p.search(line))
             counts["unresolved calls" if kind == "unresolved_call" else "millicode"] += 1
-            continue
-        if any(p.search(line) for _, p in compare.DIAGNOSTICS):
+        elif family == "a known diagnostic":
             counts["known diagnostics"] += 1
-            continue
-        if compare.SUSPECT.search(line):
+        elif family != "another line":
             counts["no known format"] += 1
-            family = next((n for n, p in BUILDER_LINES if p.search(line)), "other")
-            builder[family] += 1
-            first = first or (f"builder: {family}" if family != "other"
-                              else "a line about an entry in no known format")
-    if counts["not UTF-8"]:
-        # parse_log decodes the whole log first: it refuses it before any line.
-        first = "none: the whole log is refused, it is not UTF-8"
-    return counts, builder, first
+            builder[family[len("builder: "):] if family.startswith("builder: ")
+                    else "other"] += 1
+    return counts, builder
 
 
-def log_refusal_lines(folder, steps, compare):
-    """Why the log of a run was refused for C2.1 (codegen-log-refused), read only: the
-    category of the reason in the report, then the lines of the log by fixed category, read
-    once through RunFolder, bounded. No line, address, name or value is shown."""
+def log_refusal_lines(folder, state, steps, compare, facts):
+    """Why the log of a run was refused for C2.1 (codegen-log-refused), read only (see
+    above). `facts` is the diagnosis of the run's stderr (codegen_diagnosis), which gives the
+    stderr summary c21 used. No line, address, name or value is shown."""
     item = steps.get("c21")
     findings = item.get("findings") if isinstance(item, dict) else None
     refused = [f for f in findings if isinstance(f, dict) and f.get("code") ==
                "codegen-log-refused"] if isinstance(findings, list) else []
-    lines = ["c21 log refusal: read only; no line, address, name or value is shown"]
+    lines = ["c21 log refusal: read only; no line, address, name or value is shown; the "
+             "record of the run, then the log read now"]
     if not refused:
         return lines + ["c21 log refusal: none in the report"]
-    detail = refused[0].get("detail") if isinstance(refused[0].get("detail"), str) else ""
-    lines.append(f"  {'reason in the report':<28} {refusal_reason(detail)}")
-    status, data, large = folder.read("codegen.log", MAX_SCAN)
+    details = [f.get("detail") if isinstance(f.get("detail"), str) else "" for f in refused]
+    categories = sorted({refusal_reason(d) for d in details})
+    lines.append("c21 log refusal record (the run):")
+    lines.append(row("refusals in the report", f"{len(refused)}; category "
+                     + ", ".join(categories)))
+    lines.append(row("fingerprint of the log", "none was kept at the run"))
+    out, report_meta = {}, {}
+    status, data, large = folder.read("codegen.log", MAX_SCAN, out)
+    folder.read("report.json", 1, report_meta)
+    lines.append("c21 log refusal now (the log read today):")
     if status != "ok":
-        return lines + [f"  {'log':<28} {status}"]
-    counts, builder, first = log_lines_count(data, compare)
-    ending = "ends with a new line" if data.endswith(b"\n") else "last line cut"
-    lines.append(f"  {'log':<28} lines {counts['lines']}, {ending}, "
-                 f"not UTF-8 {counts['not UTF-8']}, larger than the scan "
-                 f"{'yes' if large else 'no'}")
-    lines.append(f"  {'lines by level':<28} E {counts['E']}, W {counts['W']}, I {counts['I']}, "
-                 f"other level {counts['other level']}, other format {counts['other format']}")
-    lines.append(f"  {'known lines':<28} unresolved calls {counts['unresolved calls']}, "
-                 f"millicode {counts['millicode']}, failure summaries "
-                 f"{counts['failure summaries']}, Codegen summary {counts['Codegen summary']}, "
-                 f"refused keys {counts['refused keys']}, known diagnostics "
-                 f"{counts['known diagnostics']}")
-    lines.append(f"  {'lines in no known format':<28} {counts['no known format']}: "
-                 + ", ".join(f"builder {k} {v}" if k != "other" else f"other {v}"
-                             for k, v in builder.items()))
-    lines.append(f"  {'first line refused':<28} {first or 'none'}")
-    built = sum(v for k, v in builder.items() if k != "other")
-    if built:
-        lines.append(f"c21 log refusal: the log holds {built} lines of the code builder about "
-                     "unresolved targets, written after the validation, in a format parse_log "
-                     "does not know; codegen returns 0 with them; C2.1 stays not measured "
-                     "(D-023); to count them is a change of the rule, for arbitration")
+        lines.append(row("log now", status))
+        return lines + ["c21 log refusal: not reproduced, the log is not readable now; no "
+                        "cause is concluded; C2.1 stays not measured (D-023)"]
+    if out.get("identity") and report_meta.get("identity"):
+        changed = out["identity"][3] > report_meta["identity"][3]
+        since = "yes" if changed else "no (by its modification time)"
     else:
-        lines.append("c21 log refusal: the category above is the reason; C2.1 stays not "
-                     "measured (D-023)")
+        changed, since = True, "not known"
+    partial = [reason for reason, cut in (("larger than the scan", large),
+                                          ("last line cut", not data.endswith(b"\n")))
+               if cut]
+    counts, builder = log_lines_count(data, compare)
+    if counts["not UTF-8"]:
+        partial.append("not UTF-8")
+    lines.append(row("log now", f"lines {counts['lines']}, "
+                                f"{'complete' if not partial else 'PARTIAL: ' + ', '.join(partial)}"
+                                f"; changed after the report {since}"))
+    # parse_log again, with the arguments of the c21 step: its global checks first (UTF-8,
+    # empty, last line, Codegen summary), then its lines, then the summaries.
+    completed = state.get("codegen_status") == 0
+    summary = (facts.get("_validation_summary")
+               if facts.get("failure_line") == "one, complete" else None)
+    if large:
+        current = "codegen.log: larger than the scan"
+    else:
+        try:
+            compare.parse_log("codegen.log", completed=completed, stderr_summary=summary,
+                              data=data)
+            current = None
+        except compare.Refused as exc:
+            current = str(exc)
+    lines.append(row("parser now", refusal_reason(current) if current is not None
+                     else "accepts the log"))
+    if len(refused) != 1:
+        concordance = "not established: several refusals in the report"
+    elif changed:
+        concordance = "not established: the log may have changed after the report"
+    elif current != details[0]:
+        concordance = "NOT the refusal of the report"
+    else:
+        concordance = "the same refusal as the report"
+    lines.append(row("concordance", concordance))
+    family = None
+    if concordance == "the same refusal as the report":
+        match = REFUSED_AT.match(current)
+        if match:
+            text = data.decode("utf-8").split("\n")
+            number = int(match.group(1))
+            family = line_family(text[number - 1], compare) if 0 < number <= len(
+                text) else None
+            lines.append(row("refused line now", family or "not found"))
+    state_word = "complete" if not partial else "partial"
+    lines.append(row(f"lines by level ({state_word})",
+                     f"E {counts['E']}, W {counts['W']}, I {counts['I']}, other level "
+                     f"{counts['other level']}, other format {counts['other format']}"))
+    lines.append(row(f"known lines ({state_word})",
+                     f"unresolved calls {counts['unresolved calls']}, millicode "
+                     f"{counts['millicode']}, failure summaries {counts['failure summaries']}, "
+                     f"Codegen summary {counts['Codegen summary']}, refused keys "
+                     f"{counts['refused keys']}, known diagnostics "
+                     f"{counts['known diagnostics']}"))
+    lines.append(row(f"no known format ({state_word})", f"{counts['no known format']}: "
+                     + ", ".join(f"builder {k} {v}" if k != "other" else f"other {v}"
+                                 for k, v in builder.items())))
+    built = sum(v for k, v in builder.items() if k != "other")
+    if concordance != "the same refusal as the report":
+        lines.append(f"c21 log refusal: not reproduced ({concordance}); the category of the "
+                     f"report stays {', '.join(categories)}; no cause is concluded; C2.1 "
+                     "stays not measured (D-023)")
+    elif family and family.startswith("builder: "):
+        lines.append(f"c21 log refusal: reproduced on the log read now: the refusal of the "
+                     f"report, at the same line, a line of the code builder about an "
+                     f"unresolved target ({family[len('builder: '):]}); the log holds {built} "
+                     "such lines; the log was not fingerprinted at the run; C2.1 stays not "
+                     "measured (D-023); to count such lines is a change of the rule, for "
+                     "arbitration")
+    else:
+        lines.append(f"c21 log refusal: reproduced on the log read now: the refusal of the "
+                     f"report ({', '.join(categories)}); the log was not fingerprinted at the "
+                     "run; C2.1 stays not measured (D-023)")
+    if partial:
+        lines.append(f"c21 log refusal: the counts are partial ({', '.join(partial)}): they "
+                     "neither confirm C2.1 nor exclude another diagnosis")
     return lines
 
 
@@ -2486,7 +2717,7 @@ def make_profile(engine, compare, project):
             # Issue #32, comment 7261851098: the findings of postflight and the refusal of
             # the log, read only.
             return (lines + postflight_lines(ctx, folder, state, steps)
-                    + log_refusal_lines(folder, steps, compare))
+                    + log_refusal_lines(folder, state, steps, compare, facts))
 
         def correlation_lines(self, ctx, folder, state, facts):
             if facts["reason"] not in LOCATED_REASONS:
