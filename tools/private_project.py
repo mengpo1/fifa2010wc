@@ -49,6 +49,7 @@ Exit status: 0 when nothing is found, 1 when something is found, 2 on bad usage.
 
 import argparse
 import importlib.util
+import json
 import os
 import posixpath
 import re
@@ -139,6 +140,454 @@ def g3_check(original, staged):
         return [f"G-3: {CONFIG_DIR}/{G3_FILE} is not the original less its {TABLE_BASE_KEY} "
                 "line: another change"]
     return []
+
+
+# Derogation M-1 to C-a (D-022): after G-3, the only other change to the pinned
+# configuration. The test copy of the one file the established correlation names lacks the
+# one whole line of the [functions] entry ReXGlue v0.11.0 refused (millicode-config); the
+# original is kept, intact, in config/original/, where no include reaches it. One removal,
+# decided once: any other needs a new arbitration.
+#
+# PR #38, review 7258486404 (R01): the removal is bound to the proof of the run the owner
+# authorised, kept in the private folder and checked at each use: the parameters of the
+# mandate below, the address read on the one complete Failed line of that run (never
+# written in the repository), the include of that module in the private manifest, the
+# journal of the application (logs/m1-<UTC time>/journal.json) and the pinned original.
+M1_DECISION = "D-022"
+M1_RUN = "b2-run-20261128T194208Z"  # issue #32, comments 7257143970 and 7257220285
+M1_MODULE, M1_INCLUDE = 1, 3
+M1_ORIGINALS = "original"
+M1_TEMPORARY = ".m1"
+M1_JOURNAL = "journal.json"
+M1_JOURNAL_DIR = re.compile(r"^m1-\d{8}T\d{6}Z(?:-\d{1,2})?$")
+M1_LINE = re.compile(rb'^(0[xX]([0-9A-Fa-f]{8}))[ \t]*=[ \t]*\{[ \t]*name[ \t]*=[ \t]*'
+                     rb'"sub_([0-9A-Fa-f]{8})"[ \t]*\}[ \t]*(?:#[^\r\n]*)?$')
+KEY_TOKEN = re.compile(rb"""^[ \t]*["']?([0-9A-Za-z_+-]+)["']?[ \t]*=""")
+# The Failed line of ReXGlue v0.11.0 (main.cpp:146-153) and the millicode-config reason
+# (phase_register.cpp:698-704): the same patterns as tools/b2_codegen.py, which the tests
+# compare.
+M1_FAILED = re.compile(r"^Failed: (.*?)(?: \(after \d+(?:\.\d+)?s\))?$")
+M1_REASON = re.compile(r"^function 0x([0-9A-Fa-f]{8}) is millicode, which no config entry "
+                       r"may replace$")
+M1_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+MAX_FILE_READ = 64 << 20
+MAX_JOURNAL_READ = 1 << 20
+# Phases of a journal. The last three end an attempt; any other is an interrupted one.
+M1_ENDED = ("applied", "rolled back", "restored")
+M1_PHASES = ("started", "interrupted", "restore started", "restore stopped") + M1_ENDED
+
+
+def identity_of(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def read_regular(dir_fd, name, limit=MAX_FILE_READ):
+    """(status, bytes, identity) of the regular file `name` of the folder `dir_fd`, read
+    without following a link and without waiting on a FIFO (R03 of review 7258486404):
+    lstat, then open and fstat (a regular file, the same device and inode, one link, at most
+    `limit` bytes), then a bounded read, then fstat and lstat again (the same identity, the
+    same change time, as many bytes as its size). status is "ok", "absent", "not a regular
+    file", "large", "changed" or "unreadable"; identity is (device, inode, size, mtime)."""
+    try:
+        before = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return "absent", None, None
+    except OSError:
+        return "unreadable", None, None
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        return "not a regular file", None, None
+    if before.st_size > limit:
+        return "large", None, None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY |
+                     getattr(os, "O_CLOEXEC", 0), dir_fd=dir_fd)
+    except FileNotFoundError:
+        return "changed", None, None
+    except OSError:
+        return "unreadable", None, None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or \
+                (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
+            return "changed", None, None
+        chunks, total = [], 0
+        while total <= limit:
+            chunk = os.read(fd, min(1 << 20, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            return "large", None, None
+        data = b"".join(chunks)
+        after = os.fstat(fd)
+    except OSError:
+        return "unreadable", None, None
+    finally:
+        os.close(fd)
+    if identity_of(after) != identity_of(st) or after.st_ctime_ns != st.st_ctime_ns or \
+            len(data) != st.st_size:
+        return "changed", None, None
+    try:
+        again = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return "changed", None, None
+    if identity_of(again) != identity_of(st):
+        return "changed", None, None
+    return "ok", data, identity_of(st)
+
+
+def read_below(root_fd, parts, limit=MAX_FILE_READ, out=None):
+    """(status, bytes) of the regular file root/parts..., each folder opened without
+    following a link (open_below), the file read by read_regular; `out`, a dict, receives
+    its identity. status is "ok", "absent", "not a regular file", "large", "changed" or
+    "unreadable"."""
+    try:
+        folder = open_below(root_fd, parts[:-1], create=False)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "not a regular file", None
+    try:
+        status, data, ident = read_regular(folder, parts[-1], limit)
+    finally:
+        os.close(folder)
+    if out is not None:
+        out["identity"] = ident
+    return status, data
+
+
+def files_below(root_fd, parts, unreadable):
+    """The relative paths of the regular files below root/parts..., links and special
+    files included as found (they are refused by the callers), or None when the folder is
+    absent. A folder that cannot be opened or listed is appended to `unreadable` ("" for
+    the folder itself), never left out in silence: the caller makes it a finding."""
+    try:
+        top = open_below(root_fd, parts, create=False)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        unreadable.append("")
+        return []
+    found, stack = [], [(top, "")]
+    try:
+        while stack:
+            fd, rel = stack.pop()
+            try:
+                names = sorted(os.listdir(fd))
+            except OSError:
+                unreadable.append(rel)
+                names = []
+            try:
+                for name in names:
+                    path = f"{rel}/{name}" if rel else name
+                    try:
+                        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        if stat.S_ISDIR(st.st_mode):
+                            stack.append((os.open(name, DIR_FLAGS, dir_fd=fd), path))
+                            continue
+                    except OSError:
+                        unreadable.append(path)
+                        continue
+                    found.append(path)
+            finally:
+                os.close(fd)
+    finally:
+        for fd, _ in stack:
+            os.close(fd)
+    return sorted(found)
+
+
+def m1_removed_line(original, staged):
+    """The index of the one whole line of `original` that `staged` lacks, or None when
+    `staged` is not `original` less exactly one whole line."""
+    lines, kept = original.splitlines(keepends=True), staged.splitlines(keepends=True)
+    if len(lines) != len(kept) + 1:
+        return None
+    index = next((i for i, (a, b) in enumerate(zip(lines, kept)) if a != b), len(kept))
+    return index if lines[:index] + lines[index + 1:] == kept else None
+
+
+def m1_check(original, staged, name="the file"):
+    """The problems of a staged file against its kept original under M-1, and what was
+    removed: (problems, info). The staged file must be the original less one whole line,
+    a canonical seed `0x<address> = { name = "sub_<address>" }` (a trailing comment
+    allowed), the same address twice; the parsed table must be the original's less that
+    one [functions] entry, whose value was its name only; no other canonical key of the
+    original names that address. info holds the line number, the key and the address:
+    private, never shown."""
+    index = m1_removed_line(original, staged)
+    if index is None:
+        return [f"M-1: {name} is not the original less one whole line"], None
+    line = original.splitlines(keepends=True)[index].rstrip(b"\r\n")
+    match = M1_LINE.match(line)
+    if not match or match.group(2).upper() != match.group(3).upper():
+        return [f"M-1: the line removed from {name} is not one canonical seed of a "
+                "[functions] entry with its name only"], None
+    key, address = match.group(1).decode(), int(match.group(2), 16)
+    try:
+        before = tomllib.loads(original.decode("utf-8"))
+        after = tomllib.loads(staged.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        return [f"M-1: {name} is not TOML ({type(error).__name__})"], None
+    functions = before.get("functions")
+    if not isinstance(functions, dict) or \
+            functions.get(key) != {"name": f"sub_{match.group(3).decode()}"}:
+        return [f"M-1: the line removed from {name} is not an entry of its [functions] "
+                "table with its name only"], None
+    same = [k for k in functions if k != key and re.fullmatch(r"0[xX][0-9A-Fa-f]{8}", k)
+            and int(k[2:], 16) == address]
+    if same:
+        return [f"M-1: another key of {name} names the same address: ambiguous"], None
+    expected = dict(before, functions={k: v for k, v in functions.items() if k != key})
+    if after != expected:
+        return [f"M-1: removing the line from {name} changes more than that entry"], None
+    return [], {"line": index + 1, "key": key, "address": address}
+
+
+def m1_derive(original, key, name="the file"):
+    """The M-1 copy of `original`: its bytes less the one whole line that spells `key`
+    at its start, checked by m1_check. Returns (copy, info, problems)."""
+    lines = original.splitlines(keepends=True)
+    hits = [i for i, line in enumerate(lines)
+            if (match := KEY_TOKEN.match(line)) and match.group(1) == key.encode()]
+    if len(hits) != 1:
+        return None, None, [f"M-1: {name} spells the key of the entry on {len(hits)} lines, "
+                            "not one"]
+    copy = b"".join(lines[:hits[0]] + lines[hits[0] + 1:])
+    problems, info = m1_check(original, copy, name)
+    return (None, None, problems) if problems else (copy, info, [])
+
+
+def m1_lock(fd, exclusive):
+    """The common lock of M-1 (R03 of review 7258486404): an advisory flock on the folder
+    project/config/, exclusive while the M-1 tool checks and writes, shared while prepare
+    and stage-config --check read. Returns False when another holder has it: the caller
+    refuses rather than waits. Processes that do not take it are not stopped; the writes
+    of M-1 then rely on the checks of identity and content around the exchange."""
+    import fcntl
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def m1_reason_address(root_fd):
+    """(status, address) of the reason of the run of the mandate (M1_RUN): the one complete
+    Failed line of its codegen.stderr, a millicode-config reason. Read with read_regular,
+    bounded; stderr must end with a new line. The address is never shown or written."""
+    status, data = read_below(root_fd, ["logs", M1_RUN, "codegen.stderr"])
+    if status != "ok":
+        return f"stderr of the run {status}", None
+    if not data.endswith(b"\n"):
+        return "stderr of the run cut", None
+    lines = [M1_ANSI.sub("", line.decode("utf-8", "replace")).rstrip("\r")
+             for line in data.split(b"\n")[:-1]]
+    failed = [m.group(1) for m in (M1_FAILED.match(line) for line in lines) if m]
+    if len(failed) != 1:
+        return f"{len(failed)} Failed lines in the run, not one", None
+    match = M1_REASON.match(failed[0])
+    if not match:
+        return "the reason of the run is not millicode-config", None
+    return "ok", int(match.group(1), 16)
+
+
+def m1_target(root_fd):
+    """(status, rel): the file of include M1_INCLUDE of module M1_MODULE in the private
+    manifest, relative to config/: the one file M-1 may change."""
+    status, data = read_below(root_fd, [PROJECT_DIR, MANIFEST_NAME])
+    if status != "ok":
+        return f"the private manifest is {status}", None
+    try:
+        table = tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return "the private manifest is not TOML", None
+    tables = [binary for _, binary in binaries(table)]
+    if M1_MODULE >= len(tables):
+        return f"the private manifest has no module {M1_MODULE}", None
+    includes = tables[M1_MODULE].get("includes", [])
+    if not isinstance(includes, list) or len(includes) < M1_INCLUDE or \
+            not isinstance(includes[M1_INCLUDE - 1], str):
+        return f"module {M1_MODULE} has no include {M1_INCLUDE}", None
+    path = posixpath.normpath(includes[M1_INCLUDE - 1])
+    if not path.startswith(CONFIG_DIR + "/") or path.count("/") < 1 or ".." in path.split("/"):
+        return "the include is not a file of config/", None
+    rel = path[len(CONFIG_DIR) + 1:]
+    if rel == G3_FILE or rel.split("/")[0] == M1_ORIGINALS:
+        return "the include is not a file M-1 may change", None
+    return "ok", rel
+
+
+def m1_journals(root_fd):
+    """The journals of M-1 in logs/, by folder name: (name, record or None, status). A
+    folder without a readable, valid journal has the record None."""
+    try:
+        logs_fd = open_below(root_fd, ["logs"], create=False)
+    except OSError:
+        return None
+    found = []
+    try:
+        for name in sorted(os.listdir(logs_fd)):
+            if not name.startswith("m1-"):
+                continue
+            if not M1_JOURNAL_DIR.fullmatch(name):
+                found.append((name, None, "not a journal folder name"))
+                continue
+            status, data = read_below(logs_fd, [name, M1_JOURNAL], MAX_JOURNAL_READ)
+            if status != "ok":
+                found.append((name, None, f"journal {status}"))
+                continue
+            try:
+                record = json.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                found.append((name, None, "journal not JSON"))
+                continue
+            found.append((name, record, "ok") if isinstance(record, dict)
+                         else (name, None, "journal not an object"))
+    except OSError:
+        return None
+    finally:
+        os.close(logs_fd)
+    return found
+
+
+def m1_record_ok(record, rel, commit=None):
+    """Whether a journal is one of D-022, for the parameters of the mandate and the file
+    they name. `commit`, when known (the tool, stage-config --check, which read the clone),
+    must be the one the journal names; prepare, without the clone, checks its form."""
+    named = record.get("project_a_commit") if isinstance(record, dict) else None
+    return (isinstance(record, dict) and record.get("tool") == "b2_m1" and
+            record.get("decision") == M1_DECISION and record.get("run_folder") == M1_RUN and
+            record.get("module") == M1_MODULE and record.get("include") == M1_INCLUDE and
+            isinstance(named, str) and re.fullmatch(r"[0-9a-f]{40}", named) is not None and
+            (commit is None or named == commit) and
+            record.get("phase") in M1_PHASES and rel is not None and
+            record.get("file") == f"{PROJECT_DIR}/{CONFIG_DIR}/{rel}")
+
+
+def m1_sha256(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def m1_verify(root_fd, blobs=None, commit=None):
+    """The state of M-1 in the private folder `root_fd`, checked against its proof, read
+    only (R01 of review 7258486404). The same function serves the M-1 tool, every prepare
+    of B2 and stage-config --check; `blobs`, the files of project A at the pinned commit
+    (stage-config --check, the tool), adds the comparison of the kept original with its
+    pinned file. Returns a dict:
+    - state: "not applied", "applied", "restored", "interrupted" or "invalid";
+    - problems: fixed texts, without a path of the private folder, an address or a value;
+    - removals: the kept originals but the one of G-3;
+    - rel, applied, unresolved, restored, ever: what the tool needs.
+    "applied" needs every element of the proof: one journal of D-022 in phase applied, for
+    the run, module and include of the mandate and the file the private manifest names
+    there; the kept original of that file, whose digest the journal holds (and which is the
+    pinned file); the file, whose digest the journal holds, that original less one whole
+    seed line (m1_check), the line the journal names; and the address of that line, the one
+    the complete Failed line of the run gives. Any other removal, even of a unique seed, a
+    removal without its journal, a second application (after a restoration too), an
+    interrupted attempt and any doubt are refused."""
+    result = {"state": "invalid", "problems": [], "removals": 0, "rel": None,
+              "applied": None, "unresolved": [], "restored": [], "ever": 0}
+    problems = result["problems"]
+    unreadable = []
+    originals = files_below(root_fd, [PROJECT_DIR, CONFIG_DIR, M1_ORIGINALS], unreadable) or []
+    kept = [rel for rel in originals if rel != G3_FILE]
+    result["removals"] = len(kept)
+    temporary = [rel for rel in files_below(root_fd, [PROJECT_DIR, CONFIG_DIR], unreadable) or []
+                 if posixpath.basename(rel).startswith(".") and rel.endswith(M1_TEMPORARY)]
+    journals = m1_journals(root_fd)
+    if unreadable or journals is None:
+        problems.append("M-1: a folder of the configuration or of the logs is not readable: "
+                        "the state of M-1 is not known")
+        return result
+    status, rel = m1_target(root_fd)
+    result["rel"] = rel
+    if not kept and not temporary and not journals:
+        result["state"] = "not applied"
+        return result
+    if rel is None:
+        problems.append(f"M-1: {status}")
+        return result
+    applied, restored, unresolved, resolved = [], [], [], set()
+    for name, record, journal_status in journals:
+        if record is None:
+            unresolved.append(name)
+        elif not m1_record_ok(record, rel, commit):
+            problems.append("M-1: a journal is not one of D-022 for the run, module and "
+                            "include of the mandate")
+        elif record["phase"] == "applied":
+            applied.append((name, record))
+        elif record["phase"] == "restored":
+            restored.append((name, record))
+            refs = record.get("restores")
+            resolved.update(refs if isinstance(refs, list) else [])
+        elif record["phase"] != "rolled back":
+            unresolved.append(name)
+    if problems:
+        return result
+    # A restoration resolves the journals it names, and those they name in turn (a
+    # restoration that stopped names the application it was restoring).
+    records = {name: record for name, record, _ in journals if isinstance(record, dict)}
+    pending = list(resolved)
+    while pending:
+        refs = (records.get(pending.pop()) or {}).get("restores")
+        for ref in refs if isinstance(refs, list) else []:
+            if isinstance(ref, str) and ref not in resolved:
+                resolved.add(ref)
+                pending.append(ref)
+    result["ever"] = len(applied) + len(restored)
+    result["restored"] = [name for name, _ in restored]
+    result["unresolved"] = [name for name in unresolved if name not in resolved]
+    active = [(name, record) for name, record in applied if name not in resolved]
+    if len(active) == 1:
+        result["applied"] = active[0][0]
+    if result["unresolved"] or temporary:
+        result["state"] = "interrupted"
+        problems.append("M-1: an application or a restoration was interrupted, or its state "
+                        "is not known: run the M-1 tool with --restore")
+        return result
+    if len(applied) > 1:
+        problems.append("M-1: more than one application: any removal after the first needs "
+                        "a new arbitration (D-022)")
+        return result
+    if not active:
+        if kept:
+            problems.append("M-1: a kept original without the application of the mandate: "
+                            "a removal outside the tool or after a restoration is refused")
+            return result
+        result["state"] = "restored" if restored else "not applied"
+        return result
+    name, record = active[0]
+    if kept != [rel]:
+        problems.append("M-1: the kept originals are not the one of the file of the mandate")
+        return result
+    parts = [PROJECT_DIR, CONFIG_DIR]
+    status, original = read_below(root_fd, parts + [M1_ORIGINALS] + rel.split("/"))
+    found, staged = read_below(root_fd, parts + rel.split("/"))
+    if status != "ok" or found != "ok":
+        problems.append(f"M-1: the kept original is {status}, the file is {found}")
+        return result
+    if m1_sha256(original) != record.get("original_sha256") or \
+            (blobs is not None and blobs.get(rel) != original):
+        problems.append("M-1: the kept original is not the pinned file the journal names")
+    if m1_sha256(staged) != record.get("copy_sha256"):
+        problems.append("M-1: the file is not the copy the journal names")
+    line_problems, info = m1_check(original, staged, "the file")
+    problems += line_problems
+    if info is not None:
+        reason, address = m1_reason_address(root_fd)
+        if info["line"] != record.get("line"):
+            problems.append("M-1: the line removed is not the one the journal names")
+        if address is None:
+            problems.append(f"M-1: the proof of the run is not readable: {reason}")
+        elif info["address"] != address:
+            problems.append("M-1: the line removed is not the entry of the reason of the run")
+    if not problems:
+        result["state"] = "applied"
+    return result
 
 
 def canonical(path):
@@ -732,6 +1181,94 @@ def stage_config(private, source, guard_path, repo=None, git="git",
     return check, notes
 
 
+def stage_check(private, source, guard_path, repo=None, git="git", commit=PROJECT_A_COMMIT):
+    """`stage-config --check`: the staged configuration against the pinned commit, read
+    only, under the common lock of M-1, shared (staged_findings). Returns (findings, notes,
+    m1): m1 counts the M-1 removals found and verified. Messages name public paths of
+    project A only, never a key, an address or a value."""
+    guard = load_guard(guard_path)
+    findings = [f"CP-1: {finding}" for finding in guard.check_dir(private, repo=repo, git=git)]
+    if findings:
+        return findings, [], 0
+    files, includes, found, notes = project_a_inputs(git, source, commit)
+    if found:
+        return found, notes, 0
+    root_fd = os.open(canonical(private), DIR_FLAGS)
+    lock_fd = None
+    try:
+        try:
+            lock_fd = open_below(root_fd, [PROJECT_DIR, CONFIG_DIR], create=False)
+        except OSError:
+            return [f"{CONFIG_DIR}/ is not readable"], notes, 0
+        if not m1_lock(lock_fd, exclusive=False):
+            return ["M-1: the M-1 tool is running: check again once it ends"], notes, 0
+        findings, m1, verify = staged_findings(root_fd, files, includes, commit)
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        os.close(root_fd)
+    notes.append(f"project A at {commit}: {len(files)} files checked against the private "
+                 f"copy; G-3 derived; M-1 state {verify['state'] if verify else 'not checked'};"
+                 f" M-1 removals verified: {m1}")
+    return findings, notes, m1
+
+
+def staged_findings(root_fd, files, includes, commit):
+    """The checks of stage-config --check on the private folder `root_fd`, the caller holding
+    the common lock: every file C-a copied must be the blob of the commit, except two
+    derogations: config/default.toml is its original less the function_table_base line
+    (G-3), and the file of M-1, once applied, whose state m1_verify checks against its proof
+    (the journal, the run of the mandate, the private manifest), its kept original compared
+    with the blob. The private manifest must name the includes of project A;
+    config/original/ holds nothing else. Returns (findings, m1, verify)."""
+    findings = []
+    status, data = read_below(root_fd, [PROJECT_DIR, MANIFEST_NAME])
+    if status != "ok":
+        return [f"{PROJECT_DIR}/{MANIFEST_NAME}: {status}"], 0, None
+    try:
+        table = tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        return [f"{PROJECT_DIR}/{MANIFEST_NAME}: {type(error).__name__}"], 0, None
+    for label, binary in binaries(table):
+        xex = os.path.basename(str(binary.get("file_path", ""))).lower()
+        if binary.get("includes", []) != includes.get(xex):
+            findings.append(f"{label}.includes is not that of project A at {commit}")
+    verify = m1_verify(root_fd, blobs=files, commit=commit)
+    findings += verify["problems"]
+    applied = verify["state"] == "applied"
+    unreadable = []
+    originals = files_below(root_fd, [PROJECT_DIR, CONFIG_DIR, M1_ORIGINALS], unreadable) or []
+    expected_originals = {G3_FILE} | ({verify["rel"]} if applied else set())
+    for rel, blob in sorted(files.items()):
+        where = f"{CONFIG_DIR}/{rel}"
+        status, staged = read_below(root_fd, [PROJECT_DIR, CONFIG_DIR] + rel.split("/"))
+        if status != "ok":
+            findings.append(f"{where}: {status}")
+            continue
+        if rel == G3_FILE:
+            status, original = read_below(root_fd, [PROJECT_DIR, CONFIG_DIR, M1_ORIGINALS,
+                                                    G3_FILE])
+            if status != "ok":
+                findings.append(f"{CONFIG_DIR}/{G3_ORIGINAL}: {status}")
+            elif original != blob:
+                findings.append(f"{CONFIG_DIR}/{G3_ORIGINAL} is not the file of project A at "
+                                f"{commit}")
+            else:
+                findings += g3_check(blob, staged)
+        elif applied and rel == verify["rel"]:
+            continue  # checked by m1_verify, against the blob
+        elif staged != blob:
+            findings.append(f"{where} is not the file of project A at {commit}")
+    for rel in originals:
+        if rel not in expected_originals:
+            findings.append(f"{CONFIG_DIR}/{M1_ORIGINALS}/{rel}: not the original of a file "
+                            "of option C-a, or a removal outside M-1")
+    if unreadable:
+        findings.append(f"{CONFIG_DIR}/: {len(unreadable)} entries not readable; the "
+                        "derogations cannot be checked")
+    return findings, (1 if applied and not findings else 0), verify
+
+
 def report(findings, notes=(), ok_message="nothing found"):
     for note in notes:
         print(f"note: {note}")
@@ -761,6 +1298,9 @@ def main(argv):
     stg.add_argument("--source", required=True, help="a local clone of project A")
     stg.add_argument("--commit", default=PROJECT_A_COMMIT,
                      help="the full commit id (default: that of option C-a)")
+    stg.add_argument("--check", action="store_true",
+                     help="check the staged copy against the commit and write nothing: G-3 "
+                          "and M-1 (D-022) are the only differences allowed")
     chk = sub.add_parser("check", help="check the manifest of the private folder")
     chk.add_argument("--manifest", default=None,
                      help=f"default: <private folder>/{PROJECT_DIR}/{MANIFEST_NAME}")
@@ -779,6 +1319,11 @@ def main(argv):
         findings, notes = init(args.private_dir, args.template, args.guard, repo=args.repo,
                                git=args.git)
         return report(findings, notes, ok_message="the project is ready in the private folder")
+    if args.command == "stage-config" and args.check:
+        findings, notes, _ = stage_check(args.private_dir, args.source, args.guard,
+                                         repo=args.repo, git=args.git, commit=args.commit)
+        return report(findings, notes, ok_message="the staged configuration is that of "
+                                                  "the pinned commit, but for G-3 and M-1")
     if args.command == "stage-config":
         findings, notes = stage_config(args.private_dir, args.source, args.guard,
                                        repo=args.repo, git=args.git, commit=args.commit)

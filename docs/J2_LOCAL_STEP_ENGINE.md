@@ -75,6 +75,14 @@ Sans cela, le résumé les écarte comme invalides.
 7. **Un succès de l'outil tiers se prouve par ses sorties**, pas seulement par son code de
    sortie : ce qu'il écrit, et une ligne de fin de son journal (B2 : `codegen.stamp`,
    `codegen.d`, « Codegen summary »).
+8. **Une action sur les entrées privées, hors de l'étape, est un outil à part**, qui
+   réutilise le moteur comme module sans être un profil : il ne lance rien dans le bac à
+   sable. Ainsi M-1 (D-022, `tools/b2_m1.py`, `J2_B2_M1.md`) :
+   - lit le dossier d'essai par `RunFolder`, et `project/` par `ReadOnlyTree` ;
+   - reprend la corrélation du profil B2 (`consumed_layers`, `inputs_since_run`,
+     `correlate`), sans la recopier ;
+   - contrôle sans écriture par défaut, et n'écrit que sur commande explicite ;
+   - son état se vérifie aussi par `prepare_last` du profil, par la même fonction.
 
 ## 5. Ce qui reste propre à ce projet
 

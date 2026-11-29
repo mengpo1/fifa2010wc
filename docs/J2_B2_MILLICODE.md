@@ -13,6 +13,9 @@
 > D-007, D-018, D-019, D-020 et D-021 restent en vigueur ; C-a et G-3 sont inchangés ;
 > R-01 reste ouvert ; PB-2 n'est pas franchi.
 >
+> **Suite** (2026-11-29) : la corrélation réelle est établie, et le porteur a choisi
+> **M-1** (D-022). Son outil et sa procédure : `docs/J2_B2_M1.md`.
+>
 > Étiquettes : **[V]** fait vérifié, **[H]** hypothèse, **[I]** inconnue. Les références
 > `fichier:ligne` sans préfixe désignent les sources de ReXGlue v0.11.0 du flake ;
 > `bd833a2:` désigne la base du SDK du projet A. Aucune adresse du projet A ne figure ici
@@ -283,6 +286,10 @@ sans rien modifier :
 
 **Aucune n'est appliquée.** Toute option qui modifie la copie privée, le SDK ou la
 procédure demande un arbitrage, puis un nouveau mandat d'exécution de B2.
+
+**Arbitrage** (2026-11-29, D-022) : **M-1 retenue**, pour la seule entrée que la
+corrélation réelle désigne. Les autres options ne sont pas appliquées. Mise en œuvre :
+`docs/J2_B2_M1.md`.
 
 | Option | Ce qui serait fait | C-a | G-3 | C2.1 | Préalable |
 |---|---|---|---|---|---|

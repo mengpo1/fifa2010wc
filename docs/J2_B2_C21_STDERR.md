@@ -12,9 +12,8 @@
 > - les critères de C2.1 et de PB-2 sont conservés ; C2.1 n'est atteint que s'il est
 >   mesuré.
 >
-> Aucune génération n'est relancée. SDK v0.11.0, D-007, D-018 à D-021, G-3, F-a, T-a et L-a
-> restent en vigueur, comme la décision M-1, proposée dans sa propre PR ; R-01 reste
-> ouvert ; PB-2 n'est pas franchi.
+> Aucune génération n'est relancée. SDK v0.11.0, D-007, D-018 à D-022 (M-1), G-3, F-a,
+> T-a et L-a restent en vigueur ; R-01 reste ouvert ; PB-2 n'est pas franchi.
 >
 > Étiquettes : **[V]** fait vérifié, **[H]** hypothèse, **[I]** inconnue.
 

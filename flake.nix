@@ -146,6 +146,24 @@
             --store-closure ${b1-closure} "$@"
         '';
       };
+
+      # J2, step B2, the derogation M-1 (D-022, docs/J2_B2_M1.md): an explicit local tool,
+      # distinct from `diagnose` and `run`, that removes the one configuration line the
+      # run in failure named, after the owner's arbitration. It runs nothing in a sandbox
+      # and nothing of project A; it checks without writing unless `--apply` is given.
+      b2-m1 = pkgs.writeShellApplication {
+        name = "fifa2010wc-b2-m1";
+        runtimeInputs = [
+          pkgs.python3
+          pkgs.git
+        ];
+        text = ''
+          exec python3 -I ${./tools/b2_m1.py} --b2 ${./tools/b2_codegen.py} \
+            --engine ${b1-tool} --address-compare ${./tools/address_compare.py} \
+            --private-project ${./tools/private_project.py} \
+            --guard ${./tools/private_guard.py} "$@"
+        '';
+      };
     in
     {
       packages.${system} = {
@@ -158,6 +176,7 @@
           address-compare
           b1-extract
           b2-codegen
+          b2-m1
           ;
         default = rexglue-sdk;
       };
@@ -198,6 +217,11 @@
           program = "${b2-codegen}/bin/fifa2010wc-b2-codegen";
           meta.description = "Compatibility check, a first rexglue codegen, step B2 (J2)";
         };
+        b2-m1 = {
+          type = "app";
+          program = "${b2-m1}/bin/fifa2010wc-b2-m1";
+          meta.description = "The derogation M-1 of step B2: remove one arbitrated line (J2)";
+        };
       };
 
       checks.${system} = import ./nix/checks.nix {
@@ -214,6 +238,7 @@
           b1-extract
           b1-closure
           b2-codegen
+          b2-m1
           ;
       };
 

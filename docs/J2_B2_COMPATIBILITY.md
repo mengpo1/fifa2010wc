@@ -400,11 +400,16 @@ l'étape 9 génère du code, et seulement après le mandat**.
    - copie chaque fichier octet pour octet, sans jamais écraser, puis remplace
      `includes = []` dans les deux tables de binaire de la copie privée ;
    - ne copie pas `pc/fixes/` ;
-   - applique **G-3**, la seule dérogation : `config/default.toml` est le fichier épinglé
+   - applique **G-3**, la seule dérogation qu'il fait : `config/default.toml` est le fichier épinglé
      sans sa ligne `function_table_base`, et l'original reste intact dans
      `config/original/default.toml`, qu'aucune inclusion n'atteint ;
    - refuse, sans rien écrire, tout ce que G-3 ne couvre pas : ligne absente, clé nommée
      deux fois, ligne d'une autre forme ou dans une table, une autre valeur héritée.
+   - `stage-config --check` refait ces contrôles sans rien écrire : la copie privée est
+     celle du commit, sauf G-3 et, une fois appliquée, M-1.
+
+   **M-1** (D-022) : après le premier essai, la seule entrée refusée est retirée par son
+   propre outil, sur commande explicite du porteur (`docs/J2_B2_M1.md` §8).
 
 **Contrôles avant la demande de mandat**
 
@@ -420,6 +425,9 @@ l'étape 9 génère du code, et seulement après le mandat**.
    - Attendu avec G-3 : `table_base_settings 0`, `g3_original_present True`,
      `g3_derogation_ok True`, `config_unused_files 1` (l'original). Le moindre constat
      arrête la procédure ; le porteur ne corrige pas la configuration à la main.
+   - Avec M-1 appliquée, en plus : `m1_removals 1`, `m1_state applied`,
+     `m1_derogation_ok True`, et `config_unused_files 2` (les deux originaux). Sans M-1 :
+     `m1_state not applied` ; après une restauration : `m1_state restored`.
 6. **Répétition de B2**, qui apporte la preuve de l'option B propre au profil B2 :
 
    ```bash
@@ -668,7 +676,7 @@ gabarits du code généré, et donc l'exécution future, en dépendent.
 | **G-3** | Copier `default.toml` sans sa seule ligne `function_table_base`, écart consigné | Modifiée, d'un écart unique et documenté | Tenue |
 | **G-4** | Renoncer à `default.toml` | Amputée de ses débuts de fonctions | Tenue, mais C2.1 ne dirait plus rien de la configuration du projet A |
 
-**Choix : G-3** (D-021), seule dérogation documentée à C-a :
+**Choix : G-3** (D-021), première dérogation documentée à C-a (la seconde est M-1, §11.6) :
 - `stage-config` conserve l'original **intact**, octet pour octet, dans
   `config/original/default.toml`. Aucune inclusion ne l'atteint ;
 - dans `config/default.toml`, la copie destinée au test, il retire **une seule ligne
@@ -681,6 +689,25 @@ gabarits du code généré, et donc l'exécution future, en dépendent.
 - elle tourne à la copie, puis à chaque `prepare` de B2 ;
 - tout autre cas est refusé : ligne absente, ambiguë ou inattendue, autre modification,
   autre valeur héritée ailleurs, original absent ou consommé. Rien n'est jamais écrasé.
+
+### 11.6 Refus `millicode-config` du premier essai : réglé par M-1
+
+**Constat** (`J2_B2_MILLICODE.md`) : le premier essai réel a échoué au stade `analysis`.
+ReXGlue v0.11.0 refuse une entrée `[functions]` du module 1, issue d'une liste de pointeurs
+du projet A, posée sur une entrée millicode. La corrélation avec l'essai est établie.
+
+**Choix : M-1** (D-022), seconde dérogation documentée à C-a :
+- dans la copie de test du seul fichier en cause, la ligne entière de cette seule entrée
+  est retirée ;
+- l'original reste intact dans `config/original/`, à côté de celui de G-3 ;
+- la vérification est celle de G-3, étendue à une ligne de `[functions]`
+  (`private_project.m1_check`), et liée à la preuve de l'essai autorisé
+  (`private_project.m1_verify` : paramètres du mandat, journal de l'application, adresse
+  relue sur la ligne « Failed: » de l'essai), à l'outil M-1, à chaque `prepare` et à
+  `stage-config --check` ;
+- l'application se fait par un outil à part, `.#b2-m1`, sur commande explicite du
+  porteur (`docs/J2_B2_M1.md`) ;
+- un autre conflit, s'il en apparaît un, demande un nouvel arbitrage.
 
 ## 12. Ce qui revient dans le dépôt après B2
 

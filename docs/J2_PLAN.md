@@ -401,6 +401,14 @@ décision explicite) :
   sur une entrée millicode, que la base `bd833a2` du projet A acceptait en silence.
   Recherche, corrélation en lecture seule et options de résolution, aucune appliquée :
   `J2_B2_MILLICODE.md`. Proposition distincte pour C2.1 et stderr : `J2_B2_C21_STDERR.md`.
+- **Corrélation réelle et arbitrage M-1** (2026-11-29, D-022) : l'entrée en cause est
+  une seule entrée d'une liste de pointeurs du module 1. Le porteur a choisi M-1 : la
+  retirer de la copie de test, seule, original gardé, retrait vérifié octet pour octet.
+  - Outil à part, `.#b2-m1`, appliqué par le porteur après revue et fusion
+    (`J2_B2_M1.md`) ; vérifié par `prepare` et `stage-config --check`.
+  - Un autre conflit, s'il en apparaît un, demande un nouvel arbitrage.
+  - Le défaut de C2.1 sur stderr est corrigé dans une PR distincte, avant toute nouvelle
+    génération. Aucune génération n'est autorisée ; PB-2 n'est pas franchi.
 - **Correction de C2.1 et stderr** (2026-11-29, mandat du ticket #32) : S-1 à S-3, dans une
   PR distincte de M-1 (`J2_B2_C21_STDERR.md` §5). La raison est lue sur stderr ; C2.1 n'est
   mesuré que si la validation de chaque module est prouvée sur un stderr complet, selon la
