@@ -1122,13 +1122,14 @@ def make_profile(engine, compare, project):
                                  "function_table_base line (G-3), or is not consumed",
         "g3-original-consumed": "an include reaches config/original/: the kept original "
                                 "must stay out of the consumed inputs (G-3)",
-        "m1-derogation-invalid": "a file of config/ with a kept original in config/original/ "
-                                 "is not that original less one seed line of [functions], "
-                                 "or is not consumed (M-1, D-022)",
+        "m1-derogation-invalid": "M-1 (D-022) does not match its proof: the journal, the run "
+                                 "and the include of the mandate, the kept original, the "
+                                 "line of the reason; or a removal outside the tool",
         "m1-more-than-one": "more than one file has lost a line: M-1 removes one entry, any "
                             "other removal needs a new arbitration (D-022)",
-        "m1-interrupted": "a temporary file of an interrupted M-1 is left in config/: "
-                          "restore first (docs/J2_B2_M1.md)",
+        "m1-interrupted": "an application or a restoration of M-1 was interrupted, or its "
+                          "state is not known: restore first (docs/J2_B2_M1.md)",
+        "m1-busy": "the M-1 tool runs: prepare checks again once it ends",
         "test-config-invalid": "an included configuration is missing, unreadable, not "
                                "TOML, circular, too deep, or sets a key of the manifest",
         "app-config-present": "app/rexglue.toml exists: ReXGlue would read it",
@@ -1146,7 +1147,7 @@ def make_profile(engine, compare, project):
                                     "timeout-above-t-a", "g3-original-missing",
                                     "g3-derogation-invalid", "g3-original-consumed",
                                     "m1-derogation-invalid", "m1-more-than-one",
-                                    "m1-interrupted"))
+                                    "m1-interrupted", "m1-busy"))
     engine.PROBE_CHECK_NAMES.update(("write-denied-game", "write-denied-project-config",
                                      "writable-generated", "writable-project",
                                      "shm-private"))
@@ -1163,7 +1164,11 @@ def make_profile(engine, compare, project):
                         "function_entries": _int, "crt_entries": _int,
                         "table_base_settings": _int, "timeout_seconds": _int,
                         "g3_original_present": _bool, "g3_derogation_ok": _bool,
-                        "m1_removals": _int, "m1_derogation_ok": _bool},
+                        "m1_removals": _int,
+                        "m1_state": engine._enum("not applied", "applied", "restored",
+                                                 "interrupted", "invalid", "busy",
+                                                 "not known"),
+                        "m1_derogation_ok": _bool},
         "resources": {"memory_total_mib": _int, "memory_available_mib": _int,
                       "swap_total_mib": _int, "disk_free_mib": _int,
                       "shm_default_limit_mib": _int},
@@ -1254,55 +1259,47 @@ def make_profile(engine, compare, project):
             return {"g3_original_present": present, "g3_derogation_ok": ok}, findings
 
         def m1_state(self, ctx, inputs):
-            """Derogation M-1 (D-022), checked at each prepare by the same function as the
-            M-1 tool and `stage-config --check` (private_project.m1_check): each file of
-            config/original/ but the G-3 original is the kept original of a consumed file
-            of config/, which is that original less one seed line of [functions] and
-            nothing else; one such file at most; no temporary file of an interrupted M-1.
-            That the original is the file of project A at the pinned commit is checked by
-            `stage-config --check`, which reads the clone."""
-            root = os.path.realpath(self.config_root(ctx))
-            findings, kept = [], []
+            """Derogation M-1 (D-022), checked at each prepare against its proof by the same
+            function as the M-1 tool and `stage-config --check` (private_project.m1_verify,
+            PR #38, review 7258486404): the journal of the application, the run, module and
+            include of the mandate, the file the private manifest names there, its kept
+            original, and the address of the complete Failed line of that run. That the
+            original is the file of project A at the pinned commit is checked by the tool
+            and by `stage-config --check`, which read the clone; prepare checks it is the
+            one the journal names. Under the common lock, shared: while the M-1 tool runs,
+            prepare refuses. The details are fixed texts: no path, address or value."""
+            facts = {"m1_removals": 0, "m1_state": "not known", "m1_derogation_ok": False}
             try:
-                root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
-                                  os.O_CLOEXEC)
+                root_fd = os.open(os.path.realpath(ctx.private), os.O_RDONLY | os.O_DIRECTORY
+                                  | os.O_NOFOLLOW | os.O_CLOEXEC)
             except OSError:
-                return ({"m1_removals": 0, "m1_derogation_ok": False},
-                        [("m1-derogation-invalid", f"{CONFIG_DIR}/ is not readable")])
+                return facts, [("m1-derogation-invalid", "the private folder is not readable")]
+            lock_fd = None
             try:
-                unreadable = []
-                originals = project.files_below(root_fd, [project.M1_ORIGINALS],
-                                                unreadable) or []
-                kept = [rel for rel in originals if rel != project.G3_FILE]
-                consumed = {os.path.relpath(p, root) for p in (inputs or {}).get("configs",
-                                                                                 [])}
-                for rel in kept:
-                    where = f"{CONFIG_DIR}/{rel}"
-                    status, original = project.read_below(
-                        root_fd, [project.M1_ORIGINALS] + rel.split("/"))
-                    found, staged = project.read_below(root_fd, rel.split("/"))
-                    if status != "ok" or found != "ok":
-                        findings.append(("m1-derogation-invalid",
-                                         f"{where}: original {status}, copy {found}"))
-                        continue
-                    if consumed and rel not in consumed:
-                        findings.append(("m1-derogation-invalid", f"{where} is not consumed"))
-                    problems, _ = project.m1_check(original, staged, where)
-                    findings += [("m1-derogation-invalid", text) for text in problems]
-                if len(kept) > 1:
-                    findings.append(("m1-more-than-one", f"{len(kept)} files"))
-                temporary = [rel for rel in project.files_below(root_fd, [], unreadable) or []
-                             if os.path.basename(rel).startswith(".") and
-                             rel.endswith(project.M1_TEMPORARY)]
-                if temporary:
-                    findings.append(("m1-interrupted", f"{len(temporary)} file(s)"))
-                if unreadable:
-                    findings.append(("m1-derogation-invalid",
-                                     f"{len(unreadable)} entries of {CONFIG_DIR}/ not "
-                                     "readable: the M-1 state is not known"))
+                try:
+                    lock_fd = project.open_below(root_fd, CONFIG_DIR.split(os.sep),
+                                                 create=False)
+                except OSError:
+                    return facts, [("m1-derogation-invalid", "config/ is not readable")]
+                if not project.m1_lock(lock_fd, exclusive=False):
+                    return dict(facts, m1_state="busy"), [("m1-busy", "the M-1 tool runs")]
+                verify = project.m1_verify(root_fd)
             finally:
+                if lock_fd is not None:
+                    os.close(lock_fd)
                 os.close(root_fd)
-            return {"m1_removals": len(kept), "m1_derogation_ok": not findings}, findings
+            state = verify["state"]
+            findings = []
+            if state == "interrupted":
+                findings.append(("m1-interrupted", "restore first (docs/J2_B2_M1.md)"))
+            elif any("more than one application" in p for p in verify["problems"]):
+                findings.append(("m1-more-than-one", "a new arbitration is needed"))
+            elif state == "invalid":
+                findings.append(("m1-derogation-invalid", f"{len(verify['problems'])} "
+                                                          "problems"))
+            return {"m1_removals": verify["removals"], "m1_state": state,
+                    "m1_derogation_ok": state in ("not applied", "applied", "restored")
+                    and not verify["problems"]}, findings
 
         def resources(self, ctx):
             """Option T-a: the memory and the free disk of the private folder, in MiB,

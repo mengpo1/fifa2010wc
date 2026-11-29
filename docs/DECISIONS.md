@@ -660,15 +660,37 @@
   - **Original conservé, intact** : `project/config/original/<fichier>`, copie octet pour
     octet du fichier au commit `498d18ae09175d4991b24b633a9a5f2e0e1cc73e`, à côté de celui
     de G-3. Aucune inclusion ne l'atteint.
-  - **Vérifiée** par la même fonction (`private_project.m1_check`), à trois endroits :
+  - **Vérifiée** par la même fonction (`private_project.m1_verify`), à trois endroits :
     l'outil M-1, chaque `prepare` de B2, et `stage-config --check`, qui n'écrase jamais.
     La copie est l'original moins une seule ligne entière, de la forme
     `0x<adresse> = { name = "sub_<adresse>" }` ; la table lue est celle de l'original
     moins cette seule clé ; aucune autre clé ne désigne la même adresse.
+  - **Liée à la preuve de l'essai autorisé** (revue de `6839953`,
+    [PR #38, commentaire 7258486404](https://github.com/mengpo1/fifa2010wc/pull/38#issuecomment-7258486404),
+    R01) :
+    - les paramètres du mandat sont inscrits dans le code : l'essai
+      `b2-run-20261128T194208Z`, le module 1, l'inclusion 3 ; tout autre est refusé ;
+    - l'adresse n'est jamais inscrite dans le dépôt : elle est relue, à chaque contrôle,
+      sur l'unique ligne « Failed: » complète de cet essai, dans le dossier privé ;
+    - le retrait n'est accepté qu'avec son journal privé d'application, cohérent avec
+      l'essai, le module, l'inclusion, le fichier que le manifeste privé nomme à cette
+      place, l'original gardé, la ligne et la copie ;
+    - refusés : le retrait d'une autre graine, même unique ; un retrait fait à la main,
+      même de la bonne ligne ; une seconde application, y compris après une restauration.
   - **Un outil local à part**, `.#b2-m1` (`docs/J2_B2_M1.md`), distinct de `diagnose` et
     de `run` : contrôle sans écriture par défaut ; `--apply` sur commande explicite du
     porteur seulement, après revue et fusion ; `--restore` sans perte de preuve.
-  - **Transaction ou refus**, sans état partiel ; journal privé minimal dans `logs/`.
+  - **Transaction ou refus**, sans état partiel prétendu défait (R02, R03) :
+    - le fichier et la copie sont échangés d'un coup (`renameat2`, `RENAME_EXCHANGE`) ;
+      le fichier remplacé est relu, et l'échange est refait en sens inverse si un autre
+      processus l'a changé ;
+    - un retour en arrière n'est annoncé que vérifié ; sinon, comme après tout échec
+      postérieur à l'échange, l'état est « interrompu » et tous les contrôles refusent
+      jusqu'à la restauration ;
+    - la restauration n'écrase jamais une modification étrangère et ne supprime rien ;
+    - un verrou consultatif commun exclut l'outil, `prepare` et `stage-config --check`
+      entre eux ; l'exclusivité envers d'autres processus reste une hypothèse, documentée ;
+    - journal privé minimal dans `logs/`, à garder comme le dossier de l'essai.
   - **Refusés** : corrélation non établie, inclusion non lue, configuration changée
     depuis l'essai, plus d'une entrée à l'adresse, entrée non canonique ou avec d'autres
     champs, autre module ou autre inclusion, copie privée différente du commit hors G-3,

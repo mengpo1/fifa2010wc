@@ -411,8 +411,9 @@ l'étape 9 génère du code, et seulement après le mandat**.
    - Attendu avec G-3 : `table_base_settings 0`, `g3_original_present True`,
      `g3_derogation_ok True`, `config_unused_files 1` (l'original). Le moindre constat
      arrête la procédure ; le porteur ne corrige pas la configuration à la main.
-   - Avec M-1 appliquée, en plus : `m1_removals 1`, `m1_derogation_ok True`, et
-     `config_unused_files 2` (les deux originaux).
+   - Avec M-1 appliquée, en plus : `m1_removals 1`, `m1_state applied`,
+     `m1_derogation_ok True`, et `config_unused_files 2` (les deux originaux). Sans M-1 :
+     `m1_state not applied` ; après une restauration : `m1_state restored`.
 6. **Répétition de B2**, qui apporte la preuve de l'option B propre au profil B2 :
 
    ```bash
@@ -685,7 +686,9 @@ du projet A, posée sur une entrée millicode. La corrélation avec l'essai est 
   est retirée ;
 - l'original reste intact dans `config/original/`, à côté de celui de G-3 ;
 - la vérification est celle de G-3, étendue à une ligne de `[functions]`
-  (`private_project.m1_check`), à l'outil M-1, à chaque `prepare` et à
+  (`private_project.m1_check`), et liée à la preuve de l'essai autorisé
+  (`private_project.m1_verify` : paramètres du mandat, journal de l'application, adresse
+  relue sur la ligne « Failed: » de l'essai), à l'outil M-1, à chaque `prepare` et à
   `stage-config --check` ;
 - l'application se fait par un outil à part, `.#b2-m1`, sur commande explicite du
   porteur (`docs/J2_B2_M1.md`) ;
