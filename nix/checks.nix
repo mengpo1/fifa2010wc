@@ -899,7 +899,11 @@ in
           test_changes_missing_log_cut_reason_and_no_entry \
           test_other_reasons_are_not_correlated \
           test_no_conclusion_without_an_established_correlation \
-          test_the_inputs_are_those_surveyed
+          test_the_inputs_are_those_surveyed \
+          test_a_failure_before_validate_measures_nothing \
+          test_the_summary_of_stderr_is_checked_against_the_log \
+          test_c21_is_measured_only_on_a_complete_stderr_for_every_module \
+          test_a_failure_after_the_validation_is_measured
         cat "$out/sandbox-mode.txt"
         B=${b2-codegen}/bin/fifa2010wc-b2-codegen
         "$B" --help > "$out/help.txt"
@@ -1063,13 +1067,24 @@ in
                     "configuration inputs unchanged (project/config/, project/): match" \
                     "manifest changed only by its sdk_version line: match" \
                     "codegen exit status: expected 0, found 1: DIFFERS" \
-                    "unresolved calls: expected 0, found 0: match" \
+                    "codegen-reason       ok                codegen_reason entry-load, codegen_stage modules, failure_line one, complete" \
+                    "codegen reason (stderr): entry-load, stage modules, Failed line one, complete" \
+                    "c21                  finding           modules_measured 0, c21_measured False, c21_met False" \
+                    "finding c21-not-measured (x1)" \
+                    "C2.1 measured (the validation of every module known from a complete stderr): no, 0 of 2 modules" \
+                    "unresolved calls: not measured" \
+                    "millicode errors: not measured" \
+                    "diagnostics on configured entries: not measured" \
                     "C2.1 met: no" \
                     "generation complete (every listed output, every kind, the entry files, the log summary): no" \
                     "B2 result for PB-2 (C2.1 met and generation complete): no" \
                     "decision: this tool does not declare PB-2"; do
           grep -qF "$line" "$run/summary.txt" || { echo "summary lacks: $line"; exit 1; }
         done
+        # S-2: no module was validated, so no count is shown as a measured zero.
+        if grep -qE "(calls|errors): expected 0, found 0" "$run/summary.txt"; then
+          echo "a count that was not measured is shown as a zero"; exit 1
+        fi
         grep -q "Unknown module magic" "$run/codegen.log" \
           || { echo "codegen did not read the synthetic module"; exit 1; }
         if grep -qE -e "$W" -e "[0-9a-f]{64}" -e "0x8" "$run/summary.txt" "$out/2-run.txt"; then
@@ -1207,7 +1222,8 @@ in
              test_paths_outside_the_private_folder_are_refused \
              test_paths_are_checked_before_any_file_is_read test_stop_lines_print_no_address \
              test_badly_typed_claims_are_refused_and_cannot_lift_a_stop \
-             test_report_parent_swapped_for_a_link_is_refused; do
+             test_report_parent_swapped_for_a_link_is_refused \
+             test_the_summary_of_stderr_stands_for_the_one_the_log_lacks; do
       grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
     done
 

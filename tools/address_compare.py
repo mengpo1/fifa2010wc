@@ -144,14 +144,21 @@ def codegen_summary(text, path="log"):
     return tuple(int(group) for group in found[0].groups()) if found else None
 
 
-def parse_log(path, completed=False):
+def parse_log(path, completed=False, stderr_summary=None):
     """Diagnostics by address, errors and whether the run failed. An empty log, or a line
     about an entry in no known format, is refused.
 
     With `completed` (the code generation returned 0), the log must also be whole: end
     with a new line, and hold the `Codegen summary` line that ReXGlue writes at the info
     level once the generation is done, and no failure summary. A log cut before that line
-    is refused, even if it holds no error."""
+    is refused, even if it holds no error.
+
+    `stderr_summary` (S-3, docs/J2_B2_C21_STDERR.md): the counts (unresolved calls,
+    millicode errors) of the `Validation failed` summary read on the one complete Failed
+    line of stderr, where ReXGlue v0.11.0 writes it (phase_validate.cpp:197-200,
+    main.cpp:146-153), while the detail of the errors goes to the log
+    (analyze.cpp:100-130). It stands for the summary the log lacks; when the log holds one
+    too, both must be the same. Either way the errors the log lists must agree with it."""
     text = read_text(path)
     if not text.strip():
         raise Refused(f"{path}: the log is empty: no diagnostic to rely on")
@@ -191,6 +198,11 @@ def parse_log(path, completed=False):
                 break
         if not found and SUSPECT.search(line):
             raise Refused(f"{path}:{number}: diagnostic in an unknown format")
+    if stderr_summary is not None:
+        stderr_summary = tuple(stderr_summary)
+        if failed is not None and failed != stderr_summary:
+            raise Refused(f"{path}: the log and stderr give different failure summaries")
+        failed = stderr_summary
     if failed is None:
         if errors:
             raise Refused(f"{path}: errors without the 'Validation failed' summary: partial log")

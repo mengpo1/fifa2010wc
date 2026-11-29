@@ -418,7 +418,10 @@ MARKERS = tuple((name, re.compile(pattern)) for name, pattern in (
     ("done", r"^Done in \d"),
 ))
 MARKER_NAMES = tuple(name for name, _ in MARKERS)
-PHASE_LINE = re.compile(r"^  phase  .*: (\w+)$")
+# "  phase  <module>: <phase>" (ui/progress.cpp:124), once per phase of each module, in the
+# order of the run: the modules are analysed one after the other, and a phase that fails
+# ends the run (project_recompiler.cpp:536-552, analyze.cpp:24-77).
+PHASE_LINE = re.compile(r"^  phase  (.*): (\w+)$")
 PHASES = ("Register", "Scan", "Discover", "GapFill", "Merge", "Validate", "Write")
 
 
@@ -510,17 +513,28 @@ def codegen_diagnosis(folder, expected_binaries, summary):
     stderr_families = dict.fromkeys(FAMILY_NAMES[:-1], 0)
     reasons = []
     last_family, last_family_at, last_progress_at = None, -1, -1
+    # S-2: the modules whose validation is known. A module passed Validate when a line of
+    # progress follows its Validate line: the next module starts, or the writing does. The
+    # module whose Validate line nothing follows is `pending`: its validation failed only
+    # if the Failed line says so (see below).
+    validated, pending = set(), None
     for index, line in enumerate(texts["codegen.stderr"]):
         failed = FAILED_LINE.match(line)
         if failed:
             reasons.append(failed.group(1))
             continue
         phase = PHASE_LINE.match(line)
+        marker = None if phase else next((name for name, pattern in MARKERS
+                                          if pattern.search(line)), None)
+        if (phase or marker) and pending is not None:
+            validated.add(pending)
+            pending = None
         if phase:
-            phases[phase.group(1) if phase.group(1) in PHASES else "other"] += 1
+            phases[phase.group(2) if phase.group(2) in PHASES else "other"] += 1
+            if phase.group(2) == "Validate":
+                pending = phase.group(1)
             last_progress_at = index
             continue
-        marker = next((name for name, pattern in MARKERS if pattern.search(line)), None)
         if marker:
             markers[marker] += 1
             last_progress_at = index
@@ -543,6 +557,10 @@ def codegen_diagnosis(folder, expected_binaries, summary):
         address = REASON_ADDRESS.match(reasons[0])
         if address:
             facts["_reason_address"] = int(address.group(1), 16)
+        summary_counts = VALIDATION_REASON.match(reasons[0])
+        if summary_counts:
+            facts["_validation_summary"] = (int(summary_counts.group(1)),
+                                            int(summary_counts.group(2)))
     failure_line = ("no readable stderr" if not readable else "several" if len(reasons) > 1
                     else FAILURE_LINES[stderr_kind] if reasons else "none")
     # The three categories: read on one complete Failed line, presumed, or unknown.
@@ -582,6 +600,12 @@ def codegen_diagnosis(folder, expected_binaries, summary):
                  reached=reached,
                  later_stages=LATER_STAGES.get(stderr_kind, "not known: no readable stderr"),
                  failure_stage=failure, presumed_stage=presumed, presumed_basis=basis)
+    # S-2: the validation of a module is known when it passed, or when it is the one whose
+    # validation the one complete Failed line of a complete stderr reports, with its counts
+    # (S-3). Only on a complete stderr: a cut one can lose a later module.
+    if failure_line == "one, complete" and reason == "validation" and pending is not None:
+        validated.add(pending)
+    facts["modules_validated"] = len(validated) if stderr_kind == "text" else None
     # Never shown: they only serve the correlation with the configuration (see below).
     facts["_failed_targets"] = failed_targets
     return facts
@@ -660,10 +684,17 @@ def diagnosis_lines(facts, exit_code):
 # a value or a hash. Every file is read through the engine's ReadOnlyTree (no link, only
 # regular files, never waited for, bounded).
 LOCATED_REASONS = ("millicode-config",)
+# The values codegen_diagnosis gives, for the summary of run (S-1): identifiers only.
+REASON_IDS = tuple(rid for rid, _, _ in REASONS) + ("none", "several", "unknown")
+FAILURE_LINE_VALUES = ("no readable stderr", "several", "none") + tuple(FAILURE_LINES.values())
 REASON_ADDRESS = re.compile(r"^function 0x([0-9A-Fa-f]{8}) is millicode, which no config "
                             r"entry may replace$")
 # project_recompiler.cpp:549 (REXCG_FAIL, logged at the error level before the return).
 ANALYSIS_FAILED = re.compile(r"^Analysis failed for '([^']*)'$")
+# The reason of a failed validation, phase_validate.cpp:197-200: its counts are those of
+# the summary the log lacks (S-3).
+VALIDATION_REASON = re.compile(r"^Validation failed: (\d+) unresolved calls, (\d+) "
+                               r"millicode errors$")
 # The marker under which project A's tools/autofix_codegen.py appends its seeds (a public
 # file of project A, read, never run).
 AUTOFIX_MARKER = "# --- autofix ---"
@@ -1052,7 +1083,7 @@ def make_profile(engine, compare, project):
         "game-tree", "project", "test-config", "resources", "game-before",
         "before-codegen", RUN_STEP,
         "game-after", "config-after", "manifest-after", "generated", "outputs",
-        "codegen-inputs", "c21")
+        "codegen-inputs", "codegen-reason", "c21")
     engine.FINDING_CODES.update({
         "game-tree-differs": "game/ is not the tree validated at PB-1 (counts, anomalies or "
                              "module hashes)",
@@ -1105,6 +1136,8 @@ def make_profile(engine, compare, project):
                                "format (address_compare refused it)",
         "c21-not-met": "C2.1 is not met: an unresolved call, a millicode error or a "
                        "configuration error",
+        "c21-not-measured": "C2.1 is not measured: the validation of every module is not "
+                            "known from a complete stderr (docs/J2_B2_C21_STDERR.md)",
     })
     engine.EXTRACTION_GATES.update(("test-config-absent", "table-base-conflict",
                                     "timeout-above-t-a", "g3-original-missing",
@@ -1144,7 +1177,11 @@ def make_profile(engine, compare, project):
                     "generation_complete": _bool},
         "codegen-inputs": {"depfile_found": _bool, "depfile_inputs": _int,
                            "unexpected_inputs": _int, "configs_not_in_depfile": _int},
-        "c21": {"unresolved_calls": _int, "millicode_errors": _int, "config_errors": _int,
+        "codegen-reason": {"codegen_reason": engine._enum(*REASON_IDS),
+                           "codegen_stage": engine._enum(*STAGES, "unknown"),
+                           "failure_line": engine._enum(*FAILURE_LINE_VALUES)},
+        "c21": {"modules_measured": _int, "c21_measured": _bool,
+                "unresolved_calls": _int, "millicode_errors": _int, "config_errors": _int,
                 "entry_diagnostics": _int, "validation_failed": _bool, "c21_met": _bool},
     })
 
@@ -1666,32 +1703,78 @@ def make_profile(engine, compare, project):
                 steps.add("codegen-inputs", "ok", facts=facts, findings=findings)
                 return True
 
+            def codegen_reason():
+                """S-1 (docs/J2_B2_C21_STDERR.md): the reason of the run, read on stderr by
+                the classifier of diagnose, through RunFolder (regular files only, bounded,
+                never waited for). Fixed identifiers only, never the text."""
+                binaries = state.get("binaries")
+                expected = len(binaries) if isinstance(binaries, list) and binaries else None
+                try:
+                    with engine.RunFolder(run_dir) as folder:
+                        facts = codegen_diagnosis(folder, expected, compare.CODEGEN_SUMMARY)
+                except OSError:
+                    # Not readable: nothing is known, and C2.1 is not measured.
+                    facts = {"reason": "none", "failure_stage": "unknown",
+                             "failure_line": "no readable stderr", "modules_validated": None}
+                results["codegen"] = {
+                    "reason": facts["reason"], "stage": facts["failure_stage"],
+                    "failure_line": facts["failure_line"],
+                    "validated": facts["modules_validated"], "expected": expected,
+                    "summary": (facts.get("_validation_summary")
+                                if facts["failure_line"] == "one, complete" else None)}
+                steps.add("codegen-reason", "ok",
+                          facts={"codegen_reason": facts["reason"],
+                                 "codegen_stage": facts["failure_stage"],
+                                 "failure_line": facts["failure_line"]})
+                return True
+
             def c21():
+                """C2.1 (docs/J2_B2_COMPATIBILITY.md §6.1). S-2: it is measured only when
+                the validation of every module is known from a complete stderr; counts
+                without that measure are never shown as zeros. S-3: the counts of the
+                `Validation failed` summary of stderr stand for the one the log lacks."""
                 log = os.path.join(run_dir, "codegen.log")
                 status = state.get("codegen_status")
+                outcome = results.get("codegen") or {}
+                expected, validated = outcome.get("expected"), outcome.get("validated")
+                measured_modules = validated if engine._int(validated) else 0
+                measured = bool(expected) and measured_modules == expected
                 try:
-                    diagnostics, errors, failed = compare.parse_log(log,
-                                                                    completed=status == 0)
+                    diagnostics, errors, failed = compare.parse_log(
+                        log, completed=status == 0, stderr_summary=outcome.get("summary"))
                 except compare.Refused as exc:
                     results["c21"] = None
-                    steps.add("c21", "finding", facts={"c21_met": False},
+                    steps.add("c21", "finding",
+                              facts={"modules_measured": measured_modules,
+                                     "c21_measured": False, "c21_met": False},
                               findings=[("codegen-log-refused", str(exc))])
                     return True
                 unresolved = sum(1 for kind, _, _ in errors if kind == "unresolved_call")
                 millicode = sum(1 for kind, _, _ in errors if kind == "millicode")
                 kinds = [kind for found in diagnostics.values() for kind in found]
                 config_errors = kinds.count("config_error")
-                met = (status == 0 and not failed and not unresolved and not millicode
-                       and not config_errors)
+                found = bool(failed or unresolved or millicode or config_errors)
+                met = measured and status == 0 and not found
                 results["c21"] = {"status": status, "unresolved": unresolved,
                                   "millicode": millicode, "config_errors": config_errors,
-                                  "diagnostics": len(kinds) - config_errors, "met": met}
-                steps.add("c21", "ok",
-                          facts={"unresolved_calls": unresolved, "millicode_errors": millicode,
-                                 "config_errors": config_errors,
-                                 "entry_diagnostics": len(kinds) - config_errors,
-                                 "validation_failed": failed, "c21_met": met},
-                          findings=[] if met else [("c21-not-met", "see the local report")])
+                                  "diagnostics": len(kinds) - config_errors, "met": met,
+                                  "measured": measured, "modules": measured_modules,
+                                  "expected": expected}
+                facts = {"modules_measured": measured_modules, "c21_measured": measured}
+                if measured_modules or found:
+                    facts.update(unresolved_calls=unresolved, millicode_errors=millicode,
+                                 config_errors=config_errors,
+                                 entry_diagnostics=len(kinds) - config_errors,
+                                 validation_failed=failed)
+                facts["c21_met"] = met
+                if met:
+                    findings = []
+                elif found or measured:
+                    findings = [("c21-not-met", "see the local report")]
+                else:
+                    findings = [("c21-not-measured", f"{measured_modules} of {expected} "
+                                                     "modules")]
+                steps.add("c21", "ok", facts=facts, findings=findings)
                 return True
 
             controls = []
@@ -1700,7 +1783,8 @@ def make_profile(engine, compare, project):
                              ("manifest-after", manifest_after)]
                 if state.get("phase_reached_extraction"):
                     controls += [("generated", generated), ("outputs", outputs),
-                                 ("codegen-inputs", codegen_inputs), ("c21", c21)]
+                                 ("codegen-inputs", codegen_inputs),
+                                 ("codegen-reason", codegen_reason), ("c21", c21)]
             return controls
 
         def result(self, results):
@@ -1755,6 +1839,10 @@ def make_profile(engine, compare, project):
             if "manifest_ok" in results:
                 lines.append("  manifest changed only by its sdk_version line: "
                              f"{mark(results['manifest_ok'])}")
+            reason = results.get("codegen")
+            if reason:
+                lines.append(f"  codegen reason (stderr): {reason['reason']}, stage "
+                             f"{reason['stage']}, Failed line {reason['failure_line']}")
             c21 = results.get("c21")
             if c21 is None and "c21" in results:
                 lines.append("  C2.1: the log was refused, not measured")
@@ -1762,13 +1850,28 @@ def make_profile(engine, compare, project):
                 status = c21["status"] if engine._int(c21["status"]) else "none"
                 lines.append(f"  codegen exit status: expected 0, found {status}: "
                              f"{mark(c21['status'] == 0)}")
+                expected = c21["expected"] if engine._int(c21["expected"]) else "?"
+                lines.append(f"  C2.1 measured (the validation of every module known from a "
+                             f"complete stderr): {'yes' if c21['measured'] else 'no'}, "
+                             f"{c21['modules']} of {expected} modules")
                 for label, key in (("unresolved calls", "unresolved"),
                                    ("millicode errors", "millicode"),
                                    ("configuration errors", "config_errors")):
-                    lines.append(f"  {label}: expected 0, found {c21[key]}: "
-                                 f"{mark(c21[key] == 0)}")
-                lines.append(f"  diagnostics on configured entries: {c21['diagnostics']} "
-                             "(not errors; levels by address_compare)")
+                    if c21["measured"]:
+                        lines.append(f"  {label}: expected 0, found {c21[key]}: "
+                                     f"{mark(c21[key] == 0)}")
+                    elif c21[key]:
+                        lines.append(f"  {label}: expected 0, found at least {c21[key]} "
+                                     f"in {c21['modules']} of {expected} modules: DIFFERS")
+                    else:
+                        lines.append(f"  {label}: not measured"
+                                     + (f" (0 in {c21['modules']} of {expected} modules)"
+                                        if c21["modules"] else ""))
+                if c21["measured"]:
+                    lines.append(f"  diagnostics on configured entries: {c21['diagnostics']}"
+                                 " (not errors; levels by address_compare)")
+                else:
+                    lines.append("  diagnostics on configured entries: not measured")
                 lines.append(f"  C2.1 met: {'yes' if c21['met'] else 'no'}")
             out = results.get("outputs")
             if out:

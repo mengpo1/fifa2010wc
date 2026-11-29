@@ -262,10 +262,20 @@ l'inventaire est une preuve, après coup, de ce qu'il a permis. Il ne détecte p
   - erreurs de configuration des entrées (`Invalid [functions] entry`, `Function 0x…`) ;
   - diagnostics sur les entrées : « not a function entry point », « outranked by »… Ce
     ne sont pas des erreurs ; leurs niveaux sont l'affaire du §7.
-- **C2.1 est atteint** si `codegen` sort avec 0, si le journal est complet (§6.2), sans
-  « Validation failed », sans erreur d'analyse ni erreur de configuration.
+- **C2.1 est mesuré** seulement si la validation de **chaque module** est connue sur un
+  stderr complet (S-2, `J2_B2_C21_STDERR.md` §5.2) : sa ligne `Validate` est suivie d'une
+  progression, ou l'unique ligne « Failed: » complète rapporte l'échec de sa validation.
+- **C2.1 est atteint** s'il est mesuré, si `codegen` sort avec 0, si le journal est
+  complet (§6.2), sans « Validation failed », sans erreur d'analyse ni erreur de
+  configuration.
+- Le résumé « Validation failed » que ReXGlue écrit sur stderr seulement tient lieu de
+  celui que le journal n'a pas ; les erreurs du journal doivent concorder avec lui (S-3).
+- La raison de l'échec est lue sur stderr, par identifiant fixe (S-1, étape
+  `codegen-reason`).
 - Un journal d'un format inconnu, partiel, vide ou tronqué est refusé
   (`codegen-log-refused`) : C2.1 n'est alors **pas mesuré**, et B2 s'arrête.
+- Sans erreur trouvée, une validation inconnue d'un module au moins donne
+  `c21-not-measured`, jamais des zéros.
 
 ### 6.2 Un journal complet
 
@@ -308,6 +318,8 @@ complétude dit que les sorties attendues existent. Elle se vérifie sur ce que 
 - Deux lignes distinctes : « C2.1 met » et « generation complete », puis
   « B2 result for PB-2 », qui n'est `yes` que si les deux le sont et qu'aucun fichier
   n'est hors liste.
+- Avant C2.1 : la raison lue sur stderr, puis « C2.1 measured », avec le nombre de modules
+  mesurés. Un compte non mesuré s'écrit `not measured`, jamais `found 0: match`.
 
 ## 7. Contrôles ciblés, par la méthode M1 (A8, A8-bis)
 
@@ -436,7 +448,7 @@ l'étape 9 génère du code, et seulement après le mandat**.
 
 ## 10. Essais sans données du jeu, et ce qu'ils ne couvrent pas
 
-**Tests** (`tools/test_b2_codegen.py`, 32 tests) : ils reprennent le montage synthétique
+**Tests** (`tools/test_b2_codegen.py`, 53 tests) : ils reprennent le montage synthétique
 des tests de B1 (`tools/test_b1_extract.py`), avec un faux `rexglue codegen` qui écrit les
 sorties, `codegen.stamp`, `codegen.d`, `codegen.build.stamp`, le registre et le journal
 aux formats de ReXGlue (§6.3).
@@ -450,6 +462,7 @@ aux formats de ReXGlue (§6.3).
 | Contre-vérification | `codegen.d` qui liste une autre entrée, ou qui omet les configurations : constats |
 | Succès | Arguments exacts, sans `-f` ; dossier de travail `project/` ; limite `(1, 1)` ; C2.1 atteint ; génération complète ; `game/` et `project/config/` inchangés ; manifeste changé par `sdk_version` seulement ; second passage refusé |
 | C2.1 et journal (point 2) | Appels non résolus et *millicode* : `DIFFERS`, aucune adresse dans le résumé ; journal partiel refusé ; après un code 0, journal sans « Codegen summary », coupé, ou vide : refusé, C2.1 non mesuré |
+| C2.1 et stderr (S-1 à S-3) | Raison lue sur stderr ; refus en `Register` : comptes `not measured`, `c21-not-measured` ; échec de validation au premier ou au dernier module : mesure partielle ou complète ; résumé de stderr comparé au journal ; stderr coupé, absent, ou ligne `Validate` manquante : non mesuré, même après un code 0 ; échec d'écriture après la validation : mesuré (`J2_B2_C21_STDERR.md` §6) |
 | Complétude (point 2) | Après un code 0 et un journal propre : aucune sortie, `codegen.stamp` absent ou invalide, sortie listée absente, registre absent, `codegen.build.stamp` dans le désordre, résumé du journal en désaccord, fichier hors liste, dossier illisible, lien. C2.1 reste atteint, B2 ne l'est pas |
 | `game/` (point 3) | Un module, puis un autre fichier, changés à taille et date de modification inchangées : `game-changed` |
 | Après | Module modifié, autre changement du manifeste, lien dans les sorties : constats |
