@@ -403,8 +403,9 @@ décision explicite) :
   `J2_B2_MILLICODE.md`. Proposition distincte pour C2.1 et stderr : `J2_B2_C21_STDERR.md`.
 - **Correction de C2.1 et stderr** (2026-11-29, mandat du ticket #32) : S-1 à S-3, dans une
   PR distincte de M-1 (`J2_B2_C21_STDERR.md` §5). La raison est lue sur stderr ; C2.1 n'est
-  mesuré que si la validation de chaque module est connue ; un compte non mesuré n'est
-  jamais écrit comme un zéro. Aucune génération n'est relancée.
+  mesuré que si la validation de chaque module est prouvée sur un stderr complet, selon la
+  séquence du SDK ; un compte non mesuré n'est jamais écrit comme un zéro. S-2 renforcé
+  arbitré par le porteur (D-023). Aucune génération n'est relancée.
 
 ### 4.3 B3 — Validation des adresses
 

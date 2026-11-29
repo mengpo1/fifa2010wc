@@ -30,6 +30,7 @@
 | D-019 | Arbitrage de B1 : le bac à sable ne montre du magasin Nix que la fermeture de la commande empaquetée | **Acceptée** (2026-11-25) ; extraction réelle autorisée ensuite (D-020) |
 | D-020 | Extraction réelle de B1 autorisée et exécutée ; B1 validée, PB-1 franchi | **Acceptée** (2026-11-27) ; B2 soumis à un mandat distinct |
 | D-021 | Arbitrages de la procédure B2 : C-a, F-a, T-a, L-a, et G-3 pour le conflit entre C-a et F-a | **Acceptée** (2026-11-27) ; B2 toujours soumis à un mandat distinct |
+| D-023 | C2.1 de B2 : S-2 renforcé, mesuré seulement sur la preuve complète de la validation de chaque module | **Acceptée** (2026-11-29) ; aucune génération autorisée ; D-022 (M-1) est consignée dans sa propre PR |
 
 ---
 
@@ -635,3 +636,30 @@
   - la revue de l'orchestrateur sur `2a683e8` est favorable sur les corrections
     examinées, mais ciblée : ce n'est pas un avis final de fusion. Aucune fusion sans la
     revue finale et l'accord explicite du porteur.
+
+## D-023 — C2.1 de B2 : S-2 renforcé
+
+- **Statut** : **Acceptée** (2026-11-29). Arbitrage explicite du porteur, relayé dans la
+  PR #39, [commentaire 7258506080](https://github.com/mengpo1/fifa2010wc/pull/39#issuecomment-7258506080),
+  sur la proposition S-2 de `docs/J2_B2_C21_STDERR.md` et la revue de `4e4c72d`
+  ([commentaire 7258486859](https://github.com/mengpo1/fifa2010wc/pull/39#issuecomment-7258486859)).
+  Numéro suivant D-022 (dérogation M-1, PR #38), sans collision.
+- **Le constat** : le résumé du premier essai réel montrait des comptes de C2.1 à `0`,
+  `match`, alors que la validation du module 1 n'avait pas eu lieu ; la raison et le
+  résumé « Validation failed » ne vont que sur stderr.
+- **La décision** :
+  - C2.1 ne peut être déclaré mesuré, ni atteint, sur le seul code de sortie 0 ;
+  - il faut une preuve **complète, non ambiguë et cohérente** de la validation de chacun
+    des modules attendus, sur un stderr complet : la séquence du SDK, module par module
+    (`measure_sequence`) ;
+  - les autres critères de C2.1 et les contrôles de sortie sont inchangés : code 0,
+    journal complet, aucun résumé « Validation failed », aucune erreur d'analyse ni de
+    configuration, et, à part, la complétude de la génération ;
+  - si la preuve est insuffisante : `not measured`, jamais un zéro présenté comme une
+    mesure complète ; les erreurs effectivement observées sont conservées et montrées.
+- **Ce qui ne change pas** :
+  - SDK v0.11.0 ; D-007, D-018 à D-021 ; G-3, F-a, T-a et L-a ;
+  - R-01 reste ouvert ; PB-2 n'est pas franchi ; aucune génération réelle n'est autorisée
+    par cette décision ;
+  - la PR #39 est intégrée à `main` après la fusion autorisée de la PR #38, avec les
+    contrôles combinés rejoués ; aucune fusion sans l'accord explicite du porteur.

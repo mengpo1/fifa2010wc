@@ -169,7 +169,8 @@ R01 ; `measure_sequence`) :
 - `c21-not-measured`, nouveau : rien n'est trouvé, mais la validation d'un module au
   moins n'est pas connue.
 
-**Ce qui est plus strict qu'avant**, soumis à la revue :
+**Ce qui est plus strict qu'avant**, arbitré par le porteur : **S-2 renforcé** (D-023,
+[PR #39, commentaire 7258506080](https://github.com/mengpo1/fifa2010wc/pull/39#issuecomment-7258506080)) :
 - `c21_met` exige désormais `c21_measured`, en plus de tous les critères précédents :
   code 0, journal complet (§6.2 de `J2_B2_COMPATIBILITY.md`), aucun résumé « Validation
   failed », aucune erreur d'analyse ni de configuration.
