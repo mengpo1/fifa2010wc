@@ -1479,10 +1479,11 @@ class DiagnoseTest(Fixture):
                    "limit_one_entry_found": False, "foreign_entries": 0,
                    "settings_stable": True, "proof_acquired": False}
 
-    def folder(self, outputs=None, facts=None, pids=(), version=5):
+    def folder(self, outputs=None, facts=None, pids=(), version=5,
+               name="b1-rehearse-20261126T090000Z"):
         """A rehearsal folder as version 5 left it on the owner's machine: the outputs of
         the synthetic programs, state.json and report.json."""
-        run_dir = os.path.join(self.logs, "b1-rehearse-20261126T090000Z")
+        run_dir = os.path.join(self.logs, name)
         os.mkdir(run_dir, 0o700)
         for name in b1.DIAGNOSED_OUTPUTS:
             with open(os.path.join(run_dir, name), "w") as f:
@@ -1497,11 +1498,15 @@ class DiagnoseTest(Fixture):
             json.dump(report, f)
         return os.path.basename(run_dir)
 
-    def diagnose(self, name):
+    def diagnose(self, name, timeout=60):
+        # A diagnosis that waits on a FIFO fails here, at the time-out, instead of hanging.
         before = snapshot(self.w, skip=(self.records,))
-        self.assertEqual(self.tool("diagnose", "--run-folder", name), 0, self.output)
+        self.assertEqual(self.tool("diagnose", "--run-folder", name, timeout=timeout), 0,
+                         self.output)
         self.assertEqual(snapshot(self.w, skip=(self.records,)), before, "diagnose wrote")
         self.assert_shareable(self.output)
+        self.assertNotIn("Traceback", self.output)
+        self.assertNotIn(SENTINEL, self.output)
         return self.output
 
     def test_the_owner_rehearsal_reads_as_crashes_not_started(self):
@@ -1553,6 +1558,108 @@ class DiagnoseTest(Fixture):
         for name in ("../x", "b1-rehearse-x", "b1-run-20261126T090000Z"):
             with self.subTest(name=name):
                 self.assertEqual(self.tool("diagnose", "--run-folder", name), 2)
+        real = self.folder(name="b1-rehearse-20261126T090001Z")
+        os.symlink(real, os.path.join(self.logs, "b1-rehearse-20261126T090002Z"))
+        self.assertEqual(self.tool("diagnose", "--run-folder", "b1-rehearse-20261126T090002Z"),
+                         2)
+        self.assertIn("no such run folder", self.output)
+
+    def make_special(self, path, kind):
+        """A link to a file outside the folder, a FIFO without a writer, a socket or a
+        folder at `path`."""
+        if kind == "link":
+            secret = os.path.join(self.w, "elsewhere.json")
+            if not os.path.exists(secret):
+                self.write_text(secret, json.dumps({"tool_version": 5, "steps": [],
+                                                    "text": f"/{SENTINEL}/secret"}))
+            os.symlink(secret, path)
+        elif kind == "dangling link":
+            os.symlink(os.path.join(self.w, "nowhere"), path)
+        elif kind == "fifo":
+            os.mkfifo(path, 0o600)
+        elif kind == "socket":
+            here = os.getcwd()
+            os.chdir(os.path.dirname(path))  # a short name: AF_UNIX paths are bounded
+            try:
+                with socket.socket(socket.AF_UNIX) as sock:
+                    sock.bind(os.path.basename(path))
+            finally:
+                os.chdir(here)
+        else:
+            os.mkdir(path, 0o700)
+
+    def test_special_files_are_never_read_nor_waited_for(self):
+        # PR #36, review 7245422818, R01 and R03: an output, state.json or report.json that
+        # is a link, a FIFO without a writer, a socket or a folder is neither read nor
+        # waited for, and is left as it is.
+        for index, kind in enumerate(("link", "dangling link", "fifo", "socket", "folder")):
+            with self.subTest(kind=kind):
+                name = self.folder(name=f"b1-rehearse-20261126T09010{index}Z")
+                run_dir = os.path.join(self.logs, name)
+                for file in ("core-control.stdout", b1.STATE_FILE, "report.json"):
+                    os.unlink(os.path.join(run_dir, file))
+                    self.make_special(os.path.join(run_dir, file), kind)
+                modes = {f: stat.S_IFMT(os.lstat(os.path.join(run_dir, f)).st_mode)
+                         for f in os.listdir(run_dir)}
+                out = self.diagnose(name)
+                self.assertIn(f"{'core-control.stdout':<24} not-regular", out)
+                self.assertIn(f"  {'state':<24} not-regular", out)
+                self.assertIn(f"  {'report':<24} not-regular", out)
+                self.assertIn("run folder: rehearse, tool version invalid", out)
+                self.assertIn("crash pids identified    none", out)
+                self.assertIn(f"  {'sandbox':<24} absent", out)
+                self.assertEqual({f: stat.S_IFMT(os.lstat(os.path.join(run_dir, f)).st_mode)
+                                  for f in os.listdir(run_dir)}, modes)
+
+    def test_unexpected_json_gives_fixed_lines_never_a_traceback(self):
+        # R03: a report.json or state.json of another structure, not JSON, not UTF-8, too
+        # deep or larger than the bound is a fixed line; nothing of it is shown.
+        deep = "[" * 200000 + "]" * 200000
+        # (label, content of both files, line of report.json, line of state.json or None
+        # when it is a dict, of whatever keys)
+        cases = (("a list", "[]", "invalid", "invalid"),
+                 ("steps not a list", '{"steps": 5}', "invalid", None),
+                 ("steps a string", '{"steps": "abc"}', "invalid", None),
+                 ("not JSON", f"{SENTINEL} {{", "invalid", "invalid"),
+                 ("not UTF-8", b'{"steps": "\xff"}', "invalid", "invalid"),
+                 ("too deep", deep, "invalid", "invalid"),
+                 ("too large", None, "large", "large"), ("empty", "", "invalid", "invalid"))
+        for index, (label, content, status, state_status) in enumerate(cases):
+            with self.subTest(label=label):
+                name = self.folder(name=f"b1-rehearse-20261126T0902{index:02d}Z")
+                for file in ("report.json", b1.STATE_FILE):
+                    path = os.path.join(self.logs, name, file)
+                    if content is None:
+                        os.truncate(path, b1.DIAGNOSE_JSON_LIMIT + 1)
+                    else:
+                        with open(path, "wb") as f:
+                            f.write(content if isinstance(content, bytes)
+                                    else content.encode())
+                out = self.diagnose(name)
+                self.assertIn(f"  {'report':<24} {status}", out)
+                if state_status:
+                    self.assertIn(f"  {'state':<24} {state_status}", out)
+                else:
+                    self.assertNotIn(f"  {'state':<24}", out)
+                self.assertIn("diagnosis: unknown", out)
+        # Steps and facts of unexpected types are shown as invalid, never raised.
+        name = self.folder(name="b1-rehearse-20261126T090300Z")
+        report = {"steps": [5, None, {"step": ["sandbox"]}, {"step": {"a": 1}},
+                            {"step": "sandbox", "facts": {"probe_checks": 26,
+                                                          "probe_failed_checks": [["x"]]}},
+                            {"step": "core-probe", "facts": [SENTINEL]}]}
+        with open(os.path.join(self.logs, name, "report.json"), "w") as f:
+            json.dump(report, f)
+        with open(os.path.join(self.logs, name, b1.STATE_FILE), "w") as f:
+            json.dump({"tool_version": "5", "core_probe_pids": {SENTINEL: 1}}, f)
+        out = self.diagnose(name)
+        self.assertIn("run folder: rehearse, tool version invalid", out)
+        self.assertIn("crash pids identified    none", out)
+        self.assertIn("  sandbox                  probe_checks 26, probe_failed_checks invalid",
+                      out)
+        self.assertIn(f"  {'core-probe':<24} invalid", out)
+        self.assertNotIn(f"  {'report':<24}", out)
+        self.assertNotIn(f"  {'state':<24}", out)
 
 
 class StoreClosureTest(Fixture):

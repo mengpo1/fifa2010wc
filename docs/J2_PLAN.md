@@ -392,6 +392,10 @@ décision explicite) :
 - **Arbitrages** (D-021) : C-a, F-a, T-a et L-a. C-a et F-a étaient en conflit : la
   configuration épinglée du projet A fixe `function_table_base`. Le porteur l'a réglé par
   G-3, seule dérogation documentée et vérifiée à C-a (`J2_B2_COMPATIBILITY.md` §11.5).
+- **Premier essai réel** (2026-11-28, mandat du ticket #32) : `codegen` sort avec 1, sans
+  sortie ; contrôles d'intégrité et de confinement sans constat. Cause inconnue. Un
+  diagnostic en lecture seule est proposé (`J2_B2_DIAGNOSIS.md`) ; aucune nouvelle
+  génération avant la revue. PB-2 n'est pas franchi.
 
 ### 4.3 B3 — Validation des adresses
 
