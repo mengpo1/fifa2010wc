@@ -1778,6 +1778,97 @@ def log_families_lines(compare, read):
     return lines
 
 
+# --- The decision of the c21 step, one function for the step and for its replay -------------
+#
+# c21_decision gives the facts and the findings of the c21 step from what the step reads:
+# the exit status, the validation of each module known on stderr, and the outcome of
+# parse_log. The step of this tool uses it with kind "under D-024"; measure_now_lines
+# replays it on a kept run, with the kind of the record, and compares every fact and every
+# finding of the record with it (PR #41, review 7281927408, point 1). "before D-024" is
+# the c21 step of PR #39 (D-023), as it decided, kept only to replay its records.
+#
+# Under D-024, a count is a measure only when its measure is complete (point 2): the counts
+# of the validation only when the validation of every module is proved, those of the
+# builder only when every module was written; otherwise only the values seen, as
+# minimums, and never a zero.
+
+VALIDATION_COUNTS = ("unresolved_calls", "millicode_errors", "config_errors",
+                     "entry_diagnostics", "validation_failed")
+VALIDATION_MINIMUMS = ("unresolved_calls_at_least", "millicode_errors_at_least",
+                       "config_errors_at_least")
+
+
+def c21_decision(kind, status, expected, validated, sequence, outcome):
+    """(facts, findings, view): the decision of the c21 step. `outcome` is ("refused",
+    detail, builder messages seen) or ("parsed", diagnostics, errors, failed, builder);
+    `view` is what the summary shows, None for a refused log."""
+    modules = validated if typed(validated, int) else 0
+    validation = bool(expected) and modules == expected and sequence == "consistent"
+    if outcome[0] == "refused":
+        _, detail, seen = outcome
+        seen = {f: n for f, n in seen.items() if n}
+        if kind == "before D-024":
+            facts = {"modules_measured": modules, "c21_measured": False, "c21_met": False}
+        else:
+            facts = {"modules_measured": modules, "validation_measured": validation,
+                     "builder_measured": False, **builder_minimum(seen),
+                     "c21_measured": False, "c21_met": False}
+        return facts, [("codegen-log-refused", detail)], None
+    _, diagnostics, errors, failed, builder = outcome
+    unresolved = sum(1 for k, _, _ in errors if k == "unresolved_call")
+    millicode = sum(1 for k, _, _ in errors if k == "millicode")
+    kinds = [k for found in diagnostics.values() for k in found]
+    config_errors = kinds.count("config_error")
+    counts = {"unresolved_calls": unresolved, "millicode_errors": millicode,
+              "config_errors": config_errors, "entry_diagnostics": len(kinds) - config_errors,
+              "validation_failed": bool(failed)}
+    messages = sum(builder.values())
+    if kind == "before D-024":
+        measured = validation
+        builder_measured = False
+        found = bool(failed or unresolved or millicode or config_errors)
+        met = measured and status == 0 and not found
+        facts = {"modules_measured": modules, "c21_measured": measured}
+        if modules or found:
+            facts.update(counts)
+        facts["c21_met"] = met
+    else:
+        # The messages of the code builder are complete only for a run that wrote every
+        # module: a measured validation and an exit status 0.
+        builder_measured = validation and status == 0
+        measured = validation and builder_measured
+        found = bool(failed or unresolved or millicode or config_errors or messages)
+        met = measured and not found
+        facts = {"modules_measured": modules, "validation_measured": validation}
+        if validation:
+            facts.update(counts)
+        else:
+            facts.update({f"{key}_at_least": value for key, value in
+                          (("unresolved_calls", unresolved), ("millicode_errors", millicode),
+                           ("config_errors", config_errors)) if value})
+            if failed:
+                facts["validation_failed"] = True
+        facts["builder_measured"] = builder_measured
+        if builder_measured:
+            facts.update(builder_messages=messages,
+                         **{builder_fact(f): n for f, n in builder.items()})
+        else:
+            facts.update(builder_minimum({f: n for f, n in builder.items() if n}))
+        facts.update(c21_measured=measured, c21_met=met)
+    if met:
+        findings = []
+    elif found or measured:
+        findings = [("c21-not-met", "see the local report")]
+    else:
+        findings = [("c21-not-measured", f"{modules} of {expected} modules")]
+    view = {"status": status, "unresolved": unresolved, "millicode": millicode,
+            "config_errors": config_errors, "diagnostics": len(kinds) - config_errors,
+            "met": met, "measured": measured, "validation_measured": validation,
+            "modules": modules, "expected": expected, "builder": dict(builder),
+            "builder_measured": builder_measured}
+    return facts, findings, view
+
+
 # --- D-024: C2.1 measured now on a kept run, read only --------------------------------------
 #
 # measure_now_lines measures C2.1 under D-024 on the outputs a run left, without rewriting
@@ -1813,7 +1904,9 @@ def record_types(compare):
     """The facts a c21 step may hold, with their types."""
     types = {"modules_measured": int, "validation_measured": bool, "unresolved_calls": int,
              "millicode_errors": int, "config_errors": int, "entry_diagnostics": int,
-             "validation_failed": bool, "builder_measured": bool, "builder_messages": int,
+             "validation_failed": bool, "unresolved_calls_at_least": int,
+             "millicode_errors_at_least": int, "config_errors_at_least": int,
+             "builder_measured": bool, "builder_messages": int,
              "builder_messages_at_least": int, "c21_measured": bool, "c21_met": bool}
     for family in compare.BUILDER_FAMILIES:
         types[builder_fact(family)] = int
@@ -1822,8 +1915,10 @@ def record_types(compare):
 
 
 def check_record(item, compare):
-    """(kind, problem): the record of the c21 step, typed and consistent. kind is
-    "before D-024" or "under D-024"; problem is None, "invalid" or "contradictory"."""
+    """(kind, problem): the record of the c21 step, typed and consistent with the profile
+    of its kind (PR #41, review 7281927408, point 1). kind is "before D-024" or "under
+    D-024"; problem is None, "invalid" or "contradictory". Its decision is then made again
+    from the outputs by c21_decision and compared, fact by fact (measure_now_lines)."""
     facts, findings = item.get("facts"), item.get("findings")
     if not isinstance(facts, dict) or not isinstance(findings, list):
         return None, "invalid"
@@ -1840,28 +1935,65 @@ def check_record(item, compare):
     d024 = "builder_measured" in facts
     kind = "under D-024" if d024 else "before D-024"
     codes = [f["code"] for f in findings]
-    counts = ("unresolved_calls", "millicode_errors", "config_errors", "entry_diagnostics",
-              "validation_failed")
-    contradictory = (
-        (facts["c21_met"] and not facts["c21_measured"])
-        or len(findings) != (0 if facts["c21_met"] else 1)
-        or ("codegen-log-refused" in codes and (
-            facts["c21_measured"] or any(k in facts for k in counts)))
-        or (not d024 and any(k in facts for k in ("validation_measured", "builder_messages",
-                                                  "builder_messages_at_least",
-                                                  *families, *minimums)))
-        or (d024 and facts["builder_measured"] and (
-            any(k not in facts for k in ("builder_messages", *families))
-            or any(k in facts for k in ("builder_messages_at_least", *minimums))
-            or facts["builder_messages"] != sum(facts[k] for k in families)))
-        or (d024 and not facts["builder_measured"] and (
-            any(k in facts for k in ("builder_messages", *families))
-            or sum(facts.get(k, 0) for k in minimums) != facts.get(
-                "builder_messages_at_least", 0)))
-        or (d024 and "validation_measured" not in facts)
-        or (d024 and facts["c21_measured"] and not (
-            facts["builder_measured"] and facts["validation_measured"])))
-    return kind, ("contradictory" if contradictory else None)
+    refused = codes == ["codegen-log-refused"]
+    present = [k for k in VALIDATION_COUNTS if k in facts]
+    positive = (any(facts.get(k, 0) for k in ("unresolved_calls", "millicode_errors",
+                                              "config_errors", *VALIDATION_MINIMUMS))
+                or facts.get("validation_failed") is True
+                or any(facts.get(k, 0) for k in ("builder_messages",
+                                                 "builder_messages_at_least")))
+    problems = [
+        # One finding, unless C2.1 is met; a refusal alone.
+        len(findings) != (0 if facts["c21_met"] else 1),
+        "codegen-log-refused" in codes and not refused,
+        # Met: measured, and nothing found.
+        facts["c21_met"] and (not facts["c21_measured"] or positive),
+        # Refused: nothing measured, no count of the validation.
+        refused and (facts["c21_measured"] or bool(present) or any(
+            k in facts for k in VALIDATION_MINIMUMS)),
+        # The counts of the validation come whole or not at all.
+        bool(present) and len(present) != len(VALIDATION_COUNTS),
+        # Not met although nothing was found and nothing measured; not measured although
+        # measured.
+        codes == ["c21-not-met"] and not (facts["c21_measured"] or positive),
+        codes == ["c21-not-measured"] and (facts["c21_measured"] or positive),
+    ]
+    if not d024:
+        problems += [
+            any(k in facts for k in ("validation_measured", "builder_messages",
+                                     "builder_messages_at_least", *VALIDATION_MINIMUMS,
+                                     *families, *minimums)),
+            # c21 of PR #39 leaves the counts out only when no module was measured and
+            # nothing was found.
+            not refused and not present and facts["modules_measured"] != 0,
+            facts["c21_measured"] and not present,
+        ]
+    else:
+        validation = facts.get("validation_measured")
+        problems += [
+            validation is None,
+            # The counts of the validation are a measure only when it is measured;
+            # otherwise only minimums, and never a zero.
+            validation is True and not refused and len(present) != len(VALIDATION_COUNTS),
+            validation is True and any(k in facts for k in VALIDATION_MINIMUMS),
+            validation is not True and any(k in facts for k in VALIDATION_COUNTS
+                                           if k != "validation_failed"),
+            validation is not True and facts.get("validation_failed") is False,
+            any(facts.get(k) == 0 for k in VALIDATION_MINIMUMS),
+            # The messages of the builder: whole when measured, minimums otherwise.
+            facts["builder_measured"] and (
+                any(k not in facts for k in ("builder_messages", *families))
+                or any(k in facts for k in ("builder_messages_at_least", *minimums))
+                or facts["builder_messages"] != sum(facts[k] for k in families)),
+            not facts["builder_measured"] and (
+                any(k in facts for k in ("builder_messages", *families))
+                or any(facts.get(k) == 0 for k in ("builder_messages_at_least", *minimums))
+                or sum(facts.get(k, 0) for k in minimums) != facts.get(
+                    "builder_messages_at_least", 0)),
+            facts["builder_measured"] and validation is not True,
+            facts["c21_measured"] != (facts["builder_measured"] and validation is True),
+        ]
+    return kind, ("contradictory" if any(problems) else None)
 
 
 def builder_words(compare, counts, measured):
@@ -1932,6 +2064,9 @@ def measure_now_lines(folder, state, compare, engine, facts, raw, meta):
         if name == "codegen.log" and read == "ok" and not too_large:
             log = content
     # stderr, diagnosed now as c21 did, against the facts the report kept.
+    completed = status == 0
+    summary = (facts.get("_validation_summary")
+               if facts.get("failure_line") == "one, complete" else None)
     reason_item = steps.get("codegen-reason") if isinstance(steps.get("codegen-reason"),
                                                             dict) else {}
     kept = reason_item.get("facts") if isinstance(reason_item.get("facts"), dict) else {}
@@ -1954,45 +2089,26 @@ def measure_now_lines(folder, state, compare, engine, facts, raw, meta):
     shown_validated = validated if validated is not None else "not known"
     lines.append(row("validation now", f"modules {shown_validated} of {expected or '?'}, "
                                        f"stderr sequence {sequence}"))
-    summary = (facts.get("_validation_summary")
-               if facts.get("failure_line") == "one, complete" else None)
-    completed = status == 0
-    # The decision of the run, made again by its own parser.
+    # The exit status of the report and of the state are the same.
+    run_item = steps.get(RUN_STEP) if isinstance(steps.get(RUN_STEP), dict) else {}
+    if run_item.get("exit_code") != status or not typed(status, int):
+        reasons.append("the exit status of the report is not that of the state")
+    # The decision of the run, made again by its own parser and its own rules, then
+    # compared fact by fact and finding by finding (review 7281927408, point 1).
     if log is not None and item is not None and not problem:
-        record = item["facts"]
         replay = {} if kind == "under D-024" else None
         try:
-            old = compare.parse_log("codegen.log", completed=completed, stderr_summary=summary,
-                                    data=log, builder=replay)
-            old_refusal = None
+            outcome = ("parsed",) + compare.parse_log(
+                "codegen.log", completed=completed, stderr_summary=summary, data=log,
+                builder=replay) + (replay or {},)
         except compare.Refused as exc:
-            old, old_refusal = None, str(exc)
-        if refused:
-            same = len(refused) == 1 and old_refusal == refused[0]
-        elif old_refusal is not None:
-            same = False
-        else:
-            kinds = [k for found in old[0].values() for k in found]
-            found = (sum(1 for k, _, _ in old[1] if k == "unresolved_call"),
-                     sum(1 for k, _, _ in old[1] if k == "millicode"),
-                     kinds.count("config_error"), bool(old[2]))
-            if "unresolved_calls" in record:
-                same = (record["unresolved_calls"], record["millicode_errors"],
-                        record["config_errors"], record["validation_failed"]) == found
-            else:
-                # c21 leaves the counts out only when no module was measured and nothing
-                # was found: an absent count is not a zero, it is checked as such.
-                same = record["modules_measured"] == 0 and found == (0, 0, 0, False)
-            if same and kind == "under D-024":
-                if record["builder_measured"]:
-                    same = all(record[builder_fact(f)] == replay.get(f, 0)
-                               for f in compare.BUILDER_FAMILIES)
-                else:
-                    same = all(record.get(builder_fact(f, True), 0) == replay.get(f, 0)
-                               for f in compare.BUILDER_FAMILIES)
-        if not same:
-            reasons.append("the parser of the run does not give now the decision of the "
-                           "report")
+            outcome = ("refused", str(exc), replay or {})
+        again, findings_again, _ = c21_decision(kind, status, expected, validated,
+                                                facts.get("stderr_sequence"), outcome)
+        kept_findings = [(f["code"], f["detail"]) for f in item["findings"]]
+        if again != item["facts"] or findings_again != kept_findings:
+            reasons.append("the decision of the report is not given again by its own "
+                           "rules")
     if not validation:
         reasons.append("the validation of every module is not proved now")
     if not completed:
@@ -2020,9 +2136,16 @@ def measure_now_lines(folder, state, compare, engine, facts, raw, meta):
                                      again.get("identity") != identity):
             reasons.append(f"{name} changed while it was read")
     measured = not reasons
-    if counts is not None:
+    if counts is not None and measured:
         lines.append(row("validation errors now", ", ".join(f"{k} {v}"
                                                             for k, v in counts.items())))
+    elif counts is not None:
+        # Not measured: what was seen, as minimums, and never a zero (point 2).
+        seen = [f"{k} {v}" for k, v in counts.items() if k != "failure summary" and v]
+        if counts["failure summary"] == "yes":
+            seen.append("a failure summary")
+        lines.append(row("validation errors seen now", "at least: " + ", ".join(seen)
+                         if seen else "none seen; not measured"))
     if log is not None:
         lines.append(row("builder messages now", builder_words(compare, builder, measured)))
     total = sum(builder.values())
@@ -2659,6 +2782,8 @@ def make_profile(engine, compare, project):
         "c21": {"modules_measured": _int, "validation_measured": _bool,
                 "unresolved_calls": _int, "millicode_errors": _int, "config_errors": _int,
                 "entry_diagnostics": _int, "validation_failed": _bool,
+                "unresolved_calls_at_least": _int, "millicode_errors_at_least": _int,
+                "config_errors_at_least": _int,
                 "builder_measured": _bool, "builder_messages": _int,
                 **{builder_fact(f): _int for f in compare.BUILDER_FAMILIES},
                 "builder_messages_at_least": _int,
@@ -3296,11 +3421,6 @@ def make_profile(engine, compare, project):
                 RunFolder, bounded: the very bytes the measure and S-3 use (R02)."""
                 status = state.get("codegen_status")
                 outcome = results.get("codegen") or {}
-                expected, validated = outcome.get("expected"), outcome.get("validated")
-                measured_modules = validated if engine._int(validated) else 0
-                # D-023: the validation of every module, proved on a complete stderr.
-                validation_measured = (bool(expected) and measured_modules == expected and
-                                       outcome.get("sequence") == "consistent")
                 _, raw = run_outputs()
                 read_status, data, large = raw.get("codegen.log", ("absent", None, False))
                 # D-024: the six messages of the code builder, counted by family.
@@ -3310,68 +3430,22 @@ def make_profile(engine, compare, project):
                         raise compare.Refused(f"codegen.log: {read_status}")
                     if large:
                         raise compare.Refused("codegen.log: larger than the scan")
-                    diagnostics, errors, failed = compare.parse_log(
+                    parsed = ("parsed",) + compare.parse_log(
                         "codegen.log", completed=status == 0,
-                        stderr_summary=outcome.get("summary"), data=data, builder=builder)
+                        stderr_summary=outcome.get("summary"), data=data,
+                        builder=builder) + (builder,)
                 except compare.Refused as exc:
                     # The log is not valid; the messages of the builder read before the
                     # refusal stay, as a minimum (PR #41, review 7281022608, R03).
-                    seen = {f: n for f, n in builder.items() if n}
-                    results["c21"] = None
-                    results["c21_builder_seen"] = seen
-                    facts = {"modules_measured": measured_modules,
-                             "validation_measured": validation_measured,
-                             "builder_measured": False, **builder_minimum(seen),
-                             "c21_measured": False, "c21_met": False}
-                    steps.add("c21", "finding", facts=facts,
-                              findings=[("codegen-log-refused", str(exc))])
-                    return True
-                unresolved = sum(1 for kind, _, _ in errors if kind == "unresolved_call")
-                millicode = sum(1 for kind, _, _ in errors if kind == "millicode")
-                kinds = [kind for found in diagnostics.values() for kind in found]
-                config_errors = kinds.count("config_error")
-                # D-024: the messages of the code builder are a count of their own, apart
-                # from the measure of the validation; each one blocks C2.1. They are
-                # complete only for a run that wrote every module: a measured validation
-                # and an exit status 0 (the log is then whole, parse_log checked it).
-                # C2.1 is measured only when both are (R03): a write that stopped measures
-                # the validation, not every message of the builder.
-                messages = sum(builder.values())
-                builder_measured = validation_measured and status == 0
-                measured = validation_measured and builder_measured
-                found = bool(failed or unresolved or millicode or config_errors or messages)
-                met = measured and not found
-                results["c21"] = {"status": status, "unresolved": unresolved,
-                                  "millicode": millicode, "config_errors": config_errors,
-                                  "diagnostics": len(kinds) - config_errors, "met": met,
-                                  "measured": measured,
-                                  "validation_measured": validation_measured,
-                                  "modules": measured_modules, "expected": expected,
-                                  "builder": dict(builder),
-                                  "builder_measured": builder_measured}
-                facts = {"modules_measured": measured_modules,
-                         "validation_measured": validation_measured}
-                if measured_modules or found:
-                    facts.update(unresolved_calls=unresolved, millicode_errors=millicode,
-                                 config_errors=config_errors,
-                                 entry_diagnostics=len(kinds) - config_errors,
-                                 validation_failed=failed)
-                facts["builder_measured"] = builder_measured
-                if builder_measured:
-                    facts.update(builder_messages=messages,
-                                 **{builder_fact(f): n for f, n in builder.items()})
-                else:
-                    # Not measured: no zero by family, the counts seen as a minimum.
-                    facts.update(builder_minimum({f: n for f, n in builder.items() if n}))
-                facts.update(c21_measured=measured, c21_met=met)
-                if met:
-                    findings = []
-                elif found or measured:
-                    findings = [("c21-not-met", "see the local report")]
-                else:
-                    findings = [("c21-not-measured", f"{measured_modules} of {expected} "
-                                                     "modules")]
-                steps.add("c21", "ok", facts=facts, findings=findings)
+                    parsed = ("refused", str(exc), builder)
+                facts, findings, view = c21_decision(
+                    "under D-024", status, outcome.get("expected"), outcome.get("validated"),
+                    outcome.get("sequence"), parsed)
+                results["c21"] = view
+                if view is None:
+                    results["c21_builder_seen"] = {f: n for f, n in builder.items() if n}
+                steps.add("c21", "finding" if view is None else "ok", facts=facts,
+                          findings=findings)
                 return True
 
             controls = []

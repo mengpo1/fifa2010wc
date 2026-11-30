@@ -2826,6 +2826,20 @@ class BuilderRunTest(B2Fixture):
             self.assertIn(line, self.output)
         self.assertNotIn("0x82", self.summary())
 
+    def test_an_incomplete_validation_records_minimums_only(self):
+        # PR #41, review 7281927408, point 2: the first module fails its validation; the
+        # counts of the validation are not measured: the facts give the values seen as
+        # minimums, and no zero.
+        self.plan.update(unresolved=3, millicode=1, fail_module=0)
+        self.assertEqual(self.tool("run"), 1)
+        facts = self.step(self.report(), "c21")["facts"]
+        self.assertEqual({k: v for k, v in facts.items() if k not in (
+            "modules_measured", "validation_measured", "builder_measured", "c21_measured",
+            "c21_met")}, {"unresolved_calls_at_least": 3, "millicode_errors_at_least": 1,
+                          "validation_failed": True})
+        self.assertEqual((facts["validation_measured"], facts["c21_measured"]),
+                         (False, False))
+
     def test_with_a_failed_validation_the_log_is_refused(self):
         self.plan.update(unresolved=1, fail_module=1,
                          log_lines=[sink_line("E", BUILDER_SIX[1][1])])
@@ -2846,7 +2860,7 @@ class MeasureNowTest(DiagnoseFixture):
 
     def kept_run(self, log_lines=(), name="b2-run-20261129T194052Z", record=None,
                  reason=None, times=None, stderr=None, status=0, c21=True, d024=False,
-                 findings=None):
+                 findings=None, drop=(), exit_code=None):
         run_dir = os.path.join(self.logs, name)
         os.mkdir(run_dir, 0o700)
         log = "".join(line + "\n" for line in
@@ -2870,46 +2884,27 @@ class MeasureNowTest(DiagnoseFixture):
                 "failure_line": facts["failure_line"],
                 "stderr_sequence": facts["stderr_sequence"]}
         kept.update(reason or {})
-        steps = [{"step": "codegen", "exit_code": status},
+        steps = [{"step": "codegen", "exit_code": status if exit_code is None else exit_code},
                  {"step": "codegen-reason", "status": "ok", "facts": kept, "findings": []}]
         if c21:
-            modules = facts["modules_validated"] or 0
-            validation = modules == 2 and facts["stderr_sequence"] == "consistent"
+            # The decision of c21, by the rules of its kind, as the run would record it;
+            # `record`, `drop` and `findings` then change it.
             builder = {} if d024 else None
             try:
-                parsed = b2_compare.parse_log("codegen.log", completed=status == 0,
-                                              data=log.encode(), builder=builder)
-                refusal = None
+                outcome = ("parsed",) + b2_compare.parse_log(
+                    "codegen.log", completed=status == 0, data=log.encode(),
+                    builder=builder) + (builder or {},)
             except b2_compare.Refused as exc:
-                parsed, refusal = None, str(exc)
-            c21_facts = {"modules_measured": modules}
-            if refusal:
-                c21_findings = [{"code": "codegen-log-refused", "detail": refusal}]
-                c21_facts.update(c21_measured=False, c21_met=False)
-                if d024:
-                    c21_facts.update(validation_measured=validation, builder_measured=False)
-            else:
-                unresolved = sum(1 for k, _, _ in parsed[1] if k == "unresolved_call")
-                if modules:
-                    c21_facts.update(unresolved_calls=unresolved, millicode_errors=0,
-                                     config_errors=0, entry_diagnostics=0,
-                                     validation_failed=parsed[2])
-                messages = sum((builder or {}).values())
-                measured = validation and (status == 0 if d024 else True)
-                met = measured and status == 0 and not (unresolved or messages)
-                if d024:
-                    c21_facts.update(validation_measured=validation,
-                                     builder_measured=validation and status == 0)
-                    if validation and status == 0:
-                        c21_facts.update(builder_messages=messages, **{
-                            b2.builder_fact(f): n for f, n in builder.items()})
-                c21_facts.update(c21_measured=measured, c21_met=met)
-                c21_findings = ([] if met else
-                                [{"code": "c21-not-met" if measured else "c21-not-measured",
-                                  "detail": "see the local report"}])
+                outcome = ("refused", str(exc), builder or {})
+            c21_facts, c21_findings, _ = b2.c21_decision(
+                "under D-024" if d024 else "before D-024", status, 2,
+                facts["modules_validated"], facts["stderr_sequence"], outcome)
             c21_facts.update(record or {})
+            for key in drop:
+                c21_facts.pop(key, None)
             steps.append({"step": "c21", "status": "finding", "facts": c21_facts,
-                          "findings": c21_findings if findings is None else findings})
+                          "findings": [{"code": c, "detail": d} for c, d in c21_findings]
+                          if findings is None else findings})
         with open(os.path.join(run_dir, "report.json"), "w") as f:
             json.dump({"steps": steps}, f)
         now = time.time()
@@ -2978,7 +2973,7 @@ class MeasureNowTest(DiagnoseFixture):
         with open(path, "w") as f:
             json.dump(report, f)
         os.utime(path, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
-        self.assertIn("the parser of the run does not give now the decision of the report",
+        self.assertIn("the decision of the report is not given again by its own rules",
                       self.measured_now(self.diagnose(name)))
 
     def test_a_log_refused_under_d024_stays_not_measured(self):
@@ -3009,7 +3004,7 @@ class MeasureNowTest(DiagnoseFixture):
                              d024=True, record={"builder_unresolved_bl": 2,
                                                 "builder_messages": 7},
                              name="b2-run-20261129T194099Z")
-        self.assertIn("the parser of the run does not give now the decision of the report",
+        self.assertIn("the decision of the report is not given again by its own rules",
                       self.measured_now(self.diagnose(name)))
 
     def test_an_invalid_or_contradictory_record_is_not_measured(self):
@@ -3038,6 +3033,66 @@ class MeasureNowTest(DiagnoseFixture):
                 verdict = self.measured_now(out)
                 self.assertIn(f"the record of c21 is {problem}", verdict)
                 self.assertTrue(verdict.startswith("not measured now: "), verdict)
+
+    def test_the_whole_decision_of_the_record_is_replayed(self):
+        # PR #41, review 7281927408, point 1: the record must have the profile of its kind
+        # (contradictory otherwise), and its decision is made again by the rules of that
+        # kind and compared fact by fact, finding by finding, with the real exit status.
+        six = [sink_line(level, text) for level, text in BUILDER_SIX]
+        cut = sequence_stderr(self.NAMES)[:-2]
+        cases = (
+            # Met, with a positive count: under D-024, and before it.
+            ({"lines": six, "d024": True, "record": {"c21_met": True}, "findings": []},
+             "the record of c21 is contradictory"),
+            ({"lines": [], "record": {"unresolved_calls": 2}}, "the record of c21 is "
+                                                               "contradictory"),
+            # Partial groups of facts.
+            ({"lines": [], "drop": ("entry_diagnostics",)},
+             "the record of c21 is contradictory"),
+            ({"lines": six, "d024": True, "drop": ("builder_unresolved_b",)},
+             "the record of c21 is contradictory"),
+            # A zero of the validation recorded without its measure.
+            ({"lines": six, "d024": True, "stderr": cut, "record": {"unresolved_calls": 0}},
+             "the record of c21 is contradictory"),
+            # Not measured, while the proof of the run measures it: consistent alone,
+            # contradicted by the decision made again.
+            ({"lines": [], "record": {"c21_measured": False, "c21_met": False},
+              "findings": [{"code": "c21-not-measured", "detail": "2 of 2 modules"}]},
+             "the decision of the report is not given again by its own rules"),
+            ({"lines": six, "d024": True, "record": {"c21_measured": False,
+                                                     "builder_measured": False},
+              "drop": ("builder_messages", *[b2.builder_fact(f) for f in
+                                             b2_compare.BUILDER_FAMILIES]),
+              "findings": [{"code": "c21-not-measured", "detail": "2 of 2 modules"}]},
+             "the decision of the report is not given again by its own rules"),
+            # The exit status of the report is not that of the state.
+            ({"lines": [], "exit_code": 1},
+             "the exit status of the report is not that of the state"))
+        for index, (changes, reason) in enumerate(cases):
+            with self.subTest(reason=reason, changes=sorted(changes)):
+                lines = changes.pop("lines")
+                name = self.kept_run(lines, name=f"b2-run-20261129T19412{index}Z", **changes)
+                verdict = self.measured_now(self.diagnose(name))
+                self.assertTrue(verdict.startswith("not measured now: "), verdict)
+                self.assertIn(reason, verdict)
+
+    def test_no_zero_of_the_validation_without_its_measure(self):
+        # Point 2: without the proof of the validation, what is seen now is a minimum; no
+        # count is shown as a zero.
+        cut = sequence_stderr(self.NAMES)[:-2]
+        out = self.diagnose(self.kept_run([], stderr=cut))
+        self.assertIn(b2.row("validation errors seen now", "none seen; not measured"), out)
+        self.assertNotIn("validation errors now", out)
+        self.assertNotIn("unresolved calls 0", out)
+        summary = "Validation failed: 1 unresolved calls, 0 millicode errors"
+        stderr = sequence_stderr(self.NAMES, stop=(1, "Validate"), reason=summary)
+        out = self.diagnose(self.kept_run(
+            [sink_line("E", summary),
+             sink_line("E", "  bl 0x82000040 from 0x82000010 has a target in no function")],
+            stderr=stderr, status=1, name="b2-run-20261129T194130Z"))
+        self.assertIn(b2.row("validation errors seen now", "at least: unresolved calls 1, a "
+                                                           "failure summary"), out)
+        self.assertNotIn("millicode errors 0", out)
 
     def test_outputs_changed_between_the_reads_are_not_measured(self):
         # PR #41, review 7281022608, R02: the log and stderr are those of the reads of the

@@ -947,7 +947,10 @@ in
           test_outputs_changed_between_the_reads_are_not_measured \
           test_each_line_has_its_family test_a_partial_or_absent_log_is_told \
           test_lines_in_no_form_or_of_an_unknown_level_are_told \
-          test_address_values_come_from_strict_families_only
+          test_address_values_come_from_strict_families_only \
+          test_the_whole_decision_of_the_record_is_replayed \
+          test_no_zero_of_the_validation_without_its_measure \
+          test_an_incomplete_validation_records_minimums_only
         cat "$out/sandbox-mode.txt"
         B=${b2-codegen}/bin/fifa2010wc-b2-codegen
         "$B" --help > "$out/help.txt"
