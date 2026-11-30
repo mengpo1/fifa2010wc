@@ -1302,6 +1302,10 @@ REFUSAL_REASONS = (
     ("inconsistency: errors without a failure summary",
      r"errors without the 'Validation failed' summary"),
     ("inconsistency: the counts of the summary and the errors differ", r"the summary counts"),
+    ("format: a message of the code builder in an unexpected form",
+     r"a message of the code builder in an unexpected form"),
+    ("inconsistency: messages of the code builder with a failed validation",
+     r"messages of the code builder with a failed validation"),
     ("read", r"^codegen\.log: (absent|unreadable|not-regular)$|cannot read"),
 )
 # Lines of the code builder of ReXGlue v0.11.0, written to the log only (main.cpp:72 turns
@@ -1315,10 +1319,11 @@ BUILDER_LINES = tuple((name, re.compile(pattern)) for name, pattern in (
                                             r"0x[0-9A-Fa-f]{8} \(no CallTarget in "
                                             r"FunctionNode\)$"),
     ("unresolved function", r"Unresolved function 0x[0-9A-Fa-f]{8} from 0x[0-9A-Fa-f]{8}$"),
-    ("unresolved branch, no call target", r"Unresolved conditional branch to 0x[0-9A-Fa-f]{8} "
-                                          r"from 0x[0-9A-Fa-f]{8} \(no CallTarget\)$"),
-    ("unresolved branch", r"Unresolved conditional branch to 0x[0-9A-Fa-f]{8} from "
-                          r"0x[0-9A-Fa-f]{8}$"),
+    ("unresolved conditional branch, no call target",
+     r"Unresolved conditional branch to 0x[0-9A-Fa-f]{8} from 0x[0-9A-Fa-f]{8} "
+     r"\(no CallTarget\)$"),
+    ("unresolved conditional branch", r"Unresolved conditional branch to 0x[0-9A-Fa-f]{8} "
+                                      r"from 0x[0-9A-Fa-f]{8}$"),
     ("unresolved b", r"Unresolved b target 0x[0-9A-Fa-f]{8} from 0x[0-9A-Fa-f]{8}$"),
     ("unresolved bl", r"Unresolved bl target 0x[0-9A-Fa-f]{8} from 0x[0-9A-Fa-f]{8}$"),
 ))
@@ -1502,6 +1507,168 @@ def log_refusal_lines(folder, state, steps, compare, facts):
         lines.append(f"c21 log refusal: the counts are partial ({', '.join(partial)}): they "
                      "neither confirm C2.1 nor exclude another diagnosis")
     return lines
+
+
+def builder_fact(family):
+    """The fact name of a family of builder messages (D-024): builder_unresolved_b..."""
+    return "builder_" + re.sub(r"[^a-z]+", "_", family).strip("_")
+
+
+def builder_summary_lines(c21, compare):
+    """D-024: the messages of the code builder, apart from the measure of the validation.
+    Counted every one, by family and with its pinned level; each blocks C2.1. Complete only
+    when the run wrote every module (builder_measured); otherwise a lower bound, never a
+    zero shown as a measure."""
+    builder = c21.get("builder") or {}
+    total = sum(builder.values())
+    families = ", ".join(f"{family} ({level}) {builder.get(family, 0)}"
+                         for family, level, _ in compare.BUILDER_FORMATS)
+    label = "messages of the code builder (D-024, each one blocks C2.1)"
+    if c21.get("builder_measured"):
+        return [f"  {label}: expected 0, found {total}: {'match' if total == 0 else 'DIFFERS'}",
+                f"    by family: {families}"]
+    if total:
+        return [f"  {label}: expected 0, found at least {total}: DIFFERS",
+                f"    by family, at least: {families}"]
+    return [f"  {label}: not measured"]
+
+
+# --- D-024: C2.1 measured now on a kept run, read only --------------------------------------
+#
+# measure_now_lines measures C2.1 under D-024 on the outputs a run left, without rewriting
+# its report and without running anything. It is an observation made now, never the
+# record of the run: the report keeps what the run decided. It measures only when the
+# outputs read now are, as far as can be checked, those the run decided on:
+# - the log and stderr are read in full, and neither was modified after the report;
+# - the diagnosis of stderr made now, module by module, gives the facts the report kept
+#   (codegen-reason and the modules measured by c21);
+# - the parser of the run (parse_log without D-024) gives now the very decision the
+#   report kept: the same refusal, word for word, or the same counts.
+# Otherwise C2.1 stays not measured now, and the reasons are listed. No fingerprint of the
+# log or of stderr was kept by the run: even then, this is the log read now.
+
+REASON_FACTS = ("codegen_reason", "codegen_stage", "failure_line", "stderr_sequence")
+
+
+def measure_now_lines(folder, state, steps, compare, facts):
+    """C2.1 under D-024, measured now on the run folder (see above). `facts` is
+    codegen_diagnosis made now with the expected names and the exit status of the run."""
+    lines = ["C2.1 under D-024, measured now: read only; the report is not rewritten; an "
+             "observation made now, not the record of the run"]
+    reasons = []
+    c21_item = steps.get("c21") if isinstance(steps.get("c21"), dict) else {}
+    findings = [f for f in c21_item.get("findings") or [] if isinstance(f, dict)]
+    record = c21_item.get("facts") if isinstance(c21_item.get("facts"), dict) else {}
+    refused = [f.get("detail") for f in findings if f.get("code") == "codegen-log-refused"]
+    if not c21_item:
+        reasons.append("the report has no c21 step")
+        lines.append(row("record of the run", "no c21 step"))
+    elif refused:
+        lines.append(row("record of the run", f"log refused, category "
+                                              f"{refusal_reason(str(refused[0]))}"))
+    else:
+        lines.append(row("record of the run", f"measured {record.get('c21_measured')}, met "
+                                              f"{record.get('c21_met')}"))
+    status = state.get("codegen_status")
+    if not isinstance(status, int) or isinstance(status, bool):
+        reasons.append("the exit status of the run is not known")
+    # The outputs read now: whole, and not modified after the report.
+    report_meta, data = {}, None
+    folder.read("report.json", 1, report_meta)
+    for name in ("codegen.log", "codegen.stderr"):
+        meta = {}
+        read, content, large = folder.read(name, MAX_SCAN, meta)
+        if read != "ok" or large:
+            reasons.append(f"{name} is not readable in full now")
+        elif not report_meta.get("identity") or not meta.get("identity"):
+            reasons.append(f"the times of {name} and of the report are not known")
+        elif meta["identity"][3] > report_meta["identity"][3]:
+            reasons.append(f"{name} was modified after the report")
+        if name == "codegen.log" and read == "ok" and not large:
+            data = content
+    lines.append(row("fingerprints", "none was kept at the run"))
+    # stderr, diagnosed now as c21 did.
+    reason_item = steps.get("codegen-reason") if isinstance(steps.get("codegen-reason"),
+                                                            dict) else {}
+    kept = reason_item.get("facts") if isinstance(reason_item.get("facts"), dict) else {}
+    now = {"codegen_reason": facts.get("reason"), "codegen_stage": facts.get("failure_stage"),
+           "failure_line": facts.get("failure_line"),
+           "stderr_sequence": facts.get("stderr_sequence")}
+    validated = facts.get("modules_validated")
+    if not kept or any(kept.get(k) != now[k] for k in REASON_FACTS):
+        reasons.append("the diagnosis of stderr now differs from the report")
+    if record.get("modules_measured") != (validated if isinstance(validated, int) else 0):
+        reasons.append("the modules validated now differ from the report")
+    binaries = state.get("binaries")
+    expected = len(binaries) if isinstance(binaries, list) and binaries else None
+    measured = (bool(expected) and validated == expected and
+                facts.get("stderr_sequence") == "consistent")
+    shown = validated if isinstance(validated, int) else "not known"
+    lines.append(row("validation now", f"modules {shown} of {expected or '?'}, stderr "
+                                       f"sequence {facts.get('stderr_sequence')}"))
+    summary = (facts.get("_validation_summary")
+               if facts.get("failure_line") == "one, complete" else None)
+    completed = status == 0
+    # The decision of the run, made again by its parser (without D-024).
+    if data is not None and c21_item:
+        try:
+            old = compare.parse_log("codegen.log", completed=completed, stderr_summary=summary,
+                                    data=data)
+            old_refusal = None
+        except compare.Refused as exc:
+            old, old_refusal = None, str(exc)
+        if refused:
+            same = len(refused) == 1 and old_refusal == refused[0]
+        elif old_refusal is not None:
+            same = False
+        else:
+            kinds = [k for found in old[0].values() for k in found]
+            same = (record.get("unresolved_calls", 0),
+                    record.get("millicode_errors", 0),
+                    record.get("config_errors", 0),
+                    bool(record.get("validation_failed", False))) == (
+                sum(1 for k, _, _ in old[1] if k == "unresolved_call"),
+                sum(1 for k, _, _ in old[1] if k == "millicode"),
+                kinds.count("config_error"), bool(old[2]))
+        if not same:
+            reasons.append("the parser of the run does not give now the decision of the "
+                           "report")
+    builder, counts = {}, None
+    if data is not None:
+        try:
+            diagnostics, errors, failed = compare.parse_log(
+                "codegen.log", completed=completed, stderr_summary=summary, data=data,
+                builder=builder)
+            kinds = [k for found in diagnostics.values() for k in found]
+            counts = {"unresolved calls": sum(1 for k, _, _ in errors if k == "unresolved_call"),
+                      "millicode errors": sum(1 for k, _, _ in errors if k == "millicode"),
+                      "configuration errors": kinds.count("config_error"),
+                      "failure summary": "yes" if failed else "no"}
+        except compare.Refused as exc:
+            reasons.append(f"the log is refused under D-024 ({refusal_reason(str(exc))})")
+    if counts is not None:
+        lines.append(row("validation errors now", ", ".join(f"{k} {v}"
+                                                            for k, v in counts.items())))
+        total = sum(builder.values())
+        lines.append(row("builder messages now", f"{total}: " + ", ".join(
+            f"{family} ({level}) {builder.get(family, 0)}"
+            for family, level, _ in compare.BUILDER_FORMATS)))
+    if not measured:
+        reasons.append("the validation of every module is not proved now")
+    if not completed:
+        reasons.append("the run did not return 0")
+    if reasons:
+        shown = (f"; messages of the code builder seen now, at least {sum(builder.values())}"
+                 if counts is not None and sum(builder.values()) else "")
+        return lines + ["C2.1 under D-024: not measured now: " + "; ".join(reasons) + shown]
+    total = sum(builder.values())
+    found = (counts["unresolved calls"] or counts["millicode errors"] or
+             counts["configuration errors"] or counts["failure summary"] == "yes" or total)
+    verdict = ("met" if not found else
+               f"not met ({total} messages of the code builder, each one blocking)" if total
+               else "not met (errors of the validation)")
+    return lines + [f"C2.1 under D-024: measured now on the kept run: {verdict}; the report "
+                    "keeps its own decision; PB-2 is not crossed by this"]
 
 
 def diagnosis_lines(facts, exit_code):
@@ -2124,7 +2291,10 @@ def make_profile(engine, compare, project):
                                                            "not known")},
         "c21": {"modules_measured": _int, "c21_measured": _bool,
                 "unresolved_calls": _int, "millicode_errors": _int, "config_errors": _int,
-                "entry_diagnostics": _int, "validation_failed": _bool, "c21_met": _bool},
+                "entry_diagnostics": _int, "validation_failed": _bool,
+                "builder_measured": _bool, "builder_messages": _int,
+                **{builder_fact(f): _int for f in compare.BUILDER_FAMILIES},
+                "c21_met": _bool},
     })
 
     class B2Profile(engine.Profile):
@@ -2768,9 +2938,11 @@ def make_profile(engine, compare, project):
                         raise compare.Refused(f"codegen.log: {read_status}")
                     if large:
                         raise compare.Refused("codegen.log: larger than the scan")
+                    # D-024: the six messages of the code builder are counted, by family.
+                    builder = {}
                     diagnostics, errors, failed = compare.parse_log(
                         "codegen.log", completed=status == 0,
-                        stderr_summary=outcome.get("summary"), data=data)
+                        stderr_summary=outcome.get("summary"), data=data, builder=builder)
                 except compare.Refused as exc:
                     results["c21"] = None
                     steps.add("c21", "finding",
@@ -2782,19 +2954,28 @@ def make_profile(engine, compare, project):
                 millicode = sum(1 for kind, _, _ in errors if kind == "millicode")
                 kinds = [kind for found in diagnostics.values() for kind in found]
                 config_errors = kinds.count("config_error")
-                found = bool(failed or unresolved or millicode or config_errors)
+                # D-024: the messages of the code builder are a count of their own, apart
+                # from the measure of the validation; each one blocks C2.1. They are
+                # complete only for a run that wrote every module: a measured validation
+                # and an exit status 0 (the log is then whole, parse_log checked it).
+                messages = sum(builder.values())
+                builder_measured = measured and status == 0
+                found = bool(failed or unresolved or millicode or config_errors or messages)
                 met = measured and status == 0 and not found
                 results["c21"] = {"status": status, "unresolved": unresolved,
                                   "millicode": millicode, "config_errors": config_errors,
                                   "diagnostics": len(kinds) - config_errors, "met": met,
                                   "measured": measured, "modules": measured_modules,
-                                  "expected": expected}
+                                  "expected": expected, "builder": dict(builder),
+                                  "builder_measured": builder_measured}
                 facts = {"modules_measured": measured_modules, "c21_measured": measured}
                 if measured_modules or found:
                     facts.update(unresolved_calls=unresolved, millicode_errors=millicode,
                                  config_errors=config_errors,
                                  entry_diagnostics=len(kinds) - config_errors,
                                  validation_failed=failed)
+                facts.update(builder_measured=builder_measured, builder_messages=messages,
+                             **{builder_fact(f): n for f, n in builder.items()})
                 facts["c21_met"] = met
                 if met:
                     findings = []
@@ -2830,8 +3011,19 @@ def make_profile(engine, compare, project):
             lines += self.correlation_lines(ctx, folder, state, facts)
             # Issue #32, comment 7261851098: the findings of postflight and the refusal of
             # the log, read only.
-            return (lines + postflight_lines(ctx, folder, state, steps)
-                    + log_refusal_lines(folder, state, steps, compare, facts))
+            lines += (postflight_lines(ctx, folder, state, steps)
+                      + log_refusal_lines(folder, state, steps, compare, facts))
+            # D-024 (comment 7278605328): C2.1 measured now, with the expected names and the
+            # exit status, as c21 measured it.
+            listed = binaries if isinstance(binaries, list) else []
+            modules = [b.get("module") for b in listed if isinstance(b, dict)]
+            names = ([os.path.basename(m) for m in modules]
+                     if modules and all(isinstance(m, str) and m for m in modules)
+                     and len(modules) == len(listed) else None)
+            now = codegen_diagnosis(folder, expected, compare.CODEGEN_SUMMARY,
+                                    expected_names=names,
+                                    exit_code=state.get("codegen_status"))
+            return lines + measure_now_lines(folder, state, steps, compare, now)
 
         def correlation_lines(self, ctx, folder, state, facts):
             if facts["reason"] not in LOCATED_REASONS:
@@ -2907,6 +3099,7 @@ def make_profile(engine, compare, project):
                                  " (not errors; levels by address_compare)")
                 else:
                     lines.append("  diagnostics on configured entries: not measured")
+                lines += builder_summary_lines(c21, compare)
                 lines.append(f"  C2.1 met: {'yes' if c21['met'] else 'no'}")
             out = results.get("outputs")
             if out:

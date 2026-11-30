@@ -352,6 +352,9 @@ L'outil sépare trois choses :
     - Une valeur non nulle ne serait jamais un succès : ce sont des appels non résolus
       dans le code généré.
     - Ce serait un changement de règle : nouvelle décision, PR distincte, revue.
+- **Arbitrage** (2026-11-30, D-024) : le diagnostic réel a reproduit le refus sur une ligne
+  du constructeur. Le porteur a choisi la seconde voie, l'option B : les six formats sont
+  reconnus strictement, comptés à part et bloquants (`docs/J2_B2_C21_BUILDER.md`).
 
 ## 5. Procédure pour le porteur
 

@@ -519,5 +519,127 @@ class ReviewTests(Folder):
         self.assertEqual(os.stat(out).st_mode & 0o777, 0o600)
 
 
+def sink_line(level, text, category="codegen", thread="t00315"):
+    # A line of the log file sink of ReXGlue v0.11.0 (log_sink.cpp:48-70).
+    return f"2026-11-29 19:42:08.123 {level} {category:<10} {thread} {text}"
+
+
+# The six messages of the code builder (D-024), with their pinned level; synthetic
+# addresses.
+BUILDER = (("unresolved b", "W", "Unresolved b target 0x8C010040 from 0x8C010000"),
+           ("unresolved bl", "E", "Unresolved bl target 0x8C010080 from 0x8C010004"),
+           ("unresolved function", "E", "Unresolved function 0x8C0100C0 from 0x8C010008"),
+           ("unresolved function, no call target", "E",
+            "Unresolved function 0x8C0100C0 from 0x8C01000C (no CallTarget in FunctionNode)"),
+           ("unresolved conditional branch, no call target", "E",
+            "Unresolved conditional branch to 0x8C010040 from 0x8C010010 (no CallTarget)"),
+           ("unresolved conditional branch", "E",
+            "Unresolved conditional branch to 0x8C010080 from 0x8C010014"))
+SUMMARY = "Codegen summary: 12 written, 0 unchanged, 0 deleted, 0 module(s) up to date"
+
+
+class BuilderTests(Folder):
+    """D-024 (issue #32, comment 7278605328): the six messages of the code builder are
+    recognised only in their pinned form, counted by family, every occurrence, and never
+    make a log acceptable on their own; everything else is unchanged."""
+
+    def parse(self, lines, completed=True, summary=None, end="\n", **kwargs):
+        text = "\n".join(lines + ([sink_line("I", SUMMARY)] if completed else [])) + end
+        builder = {}
+        result = ac.parse_log("codegen.log", completed=completed, stderr_summary=summary,
+                              data=text.encode(), builder=builder, **kwargs)
+        return result, builder
+
+    def refused(self, lines, words, **kwargs):
+        with self.assertRaises(ac.Refused) as caught:
+            self.parse(lines, **kwargs)
+        self.assertIn(words, str(caught.exception))
+
+    def test_each_format_is_counted_with_its_family(self):
+        for family, level, text in BUILDER:
+            with self.subTest(family=family):
+                result, builder = self.parse([sink_line(level, text)])
+                self.assertEqual(result, ({}, [], False))
+                self.assertEqual(builder, {f: int(f == family) for f in ac.BUILDER_FAMILIES})
+        # No message: every family is there, at zero, as a count and not an absence.
+        self.assertEqual(self.parse([])[1], dict.fromkeys(ac.BUILDER_FAMILIES, 0))
+
+    def test_every_occurrence_counts_and_warnings_count_too(self):
+        lines = [sink_line(level, text) for _, level, text in BUILDER] * 2
+        lines += [sink_line("W", BUILDER[0][2])] * 3
+        _, builder = self.parse(lines)
+        self.assertEqual(builder["unresolved b"], 5)
+        self.assertEqual(sum(builder.values()), 15)
+
+    def test_without_d024_they_stay_refused(self):
+        # The parser of the run, and the A8-bis comparator, are unchanged.
+        for _, level, text in BUILDER:
+            data = (sink_line(level, text) + "\n" + sink_line("I", SUMMARY) + "\n").encode()
+            with self.assertRaises(ac.Refused) as caught:
+                ac.parse_log("codegen.log", completed=True, data=data)
+            self.assertIn("diagnostic in an unknown format", str(caught.exception))
+
+    def test_another_form_is_refused(self):
+        text = BUILDER[1][2]
+        for line, words in (
+                (sink_line("W", text), "unexpected form"),               # level of bl is E
+                (sink_line("E", BUILDER[0][2]), "unexpected form"),      # level of b is W
+                (sink_line("I", text), "unexpected form"),
+                (sink_line("E", text, category="system"), "unexpected form"),
+                (sink_line("E", text).replace("codegen    ", "codegen "), "unexpected form"),
+                (sink_line("E", text, thread="t1"), "unknown format"),
+                ("[2026-11-29 19:42:08.123] [codegen] [error] " + text, "unknown format"),
+                (text, "unknown format")):
+            with self.subTest(line=line):
+                self.refused([line], words)
+
+    def test_formats_near_the_six_are_refused(self):
+        for text in ("Unresolved bl target 0x8C01008 from 0x8C010004",
+                     "Unresolved bl target 0x8c010080 from 0x8C010004",
+                     "Unresolved bl target 0x8C010080 from 0x8C010004 (no CallTarget)",
+                     "Unresolved blr target 0x8C010080 from 0x8C010004",
+                     "Unresolved function 0x8C0100C0 from 0x8C010008 (no CallTarget)",
+                     "Unresolved conditional branch to 0x8C010080 from 0x8C010014 now",
+                     "Unresolved branch to 0x8C010080 from 0x8C010014"):
+            with self.subTest(text=text):
+                self.refused([sink_line("E", text)], "unknown format")
+
+    def test_a_failed_validation_with_them_is_inconsistent(self):
+        failed = "Validation failed: 1 unresolved calls, 0 millicode errors"
+        error = "  bl 0x8C010080 from 0x8C010004 has a target in no function"
+        builder = sink_line("E", BUILDER[1][2])
+        for lines, kwargs in (([builder, sink_line("E", failed), sink_line("E", error)],
+                               {"completed": False}),
+                              ([builder, sink_line("E", error)],
+                               {"completed": False, "summary": (1, 0)}),
+                              ([builder, sink_line("E", error)], {"completed": False})):
+            with self.subTest(lines=len(lines), kwargs=kwargs):
+                self.refused(lines, "with a failed validation", **kwargs)
+        # Without them, the same failure is read as before.
+        result, counts = self.parse([sink_line("E", failed), sink_line("E", error)],
+                                    completed=False)
+        self.assertEqual((len(result[1]), result[2], sum(counts.values())), (1, True, 0))
+
+    def test_an_incomplete_log_is_still_refused(self):
+        builder = sink_line("E", BUILDER[1][2])
+        self.refused([builder], "the last line is cut", end="")
+        with self.assertRaises(ac.Refused) as caught:
+            ac.parse_log("codegen.log", completed=True, data=(builder + "\n").encode(),
+                         builder={})
+        self.assertIn("no 'Codegen summary' line", str(caught.exception))
+        with self.assertRaises(ac.Refused) as caught:
+            ac.parse_log("codegen.log", completed=True, data=b"\xff\n", builder={})
+        self.assertIn("not UTF-8", str(caught.exception))
+
+    def test_they_coexist_with_diagnostics_and_a_failed_write(self):
+        diagnostic = sink_line("W", "functions 0x8C010040 is not a function entry point")
+        result, builder = self.parse([diagnostic, sink_line("E", BUILDER[2][2])])
+        self.assertEqual((result[0], builder["unresolved function"]),
+                         ({0x8C010040: ["not_entry_point"]}, 1))
+        # A write that failed after some of them: exit 1, no failure of the validation.
+        result, builder = self.parse([sink_line("E", BUILDER[2][2])], completed=False)
+        self.assertEqual((result, sum(builder.values())), (({}, [], False), 1))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

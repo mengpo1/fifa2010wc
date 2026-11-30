@@ -32,6 +32,7 @@
 | D-021 | Arbitrages de la procédure B2 : C-a, F-a, T-a, L-a, et G-3 pour le conflit entre C-a et F-a | **Acceptée** (2026-11-27) ; B2 toujours soumis à un mandat distinct |
 | D-022 | Dérogation M-1 à C-a : retrait de la seule entrée de configuration refusée par le premier essai de B2 (`millicode-config`) | **Acceptée** (2026-11-29) ; application par le porteur après revue et fusion ; aucune génération autorisée |
 | D-023 | C2.1 de B2 : S-2 renforcé, mesuré seulement sur la preuve complète de la validation de chaque module | **Acceptée** (2026-11-29) ; aucune génération autorisée |
+| D-024 | C2.1 de B2 : les six messages du constructeur de code de ReXGlue v0.11.0 reconnus et comptés à part, chacun bloquant (option B) | **Acceptée** (2026-11-30) ; mise en œuvre soumise à revue ; aucune génération autorisée |
 
 ---
 
@@ -739,3 +740,38 @@
     par cette décision ;
   - la PR #39 est intégrée à `main` après la fusion autorisée de la PR #38, avec les
     contrôles combinés rejoués ; aucune fusion sans l'accord explicite du porteur.
+
+## D-024 — C2.1 de B2 : les messages du constructeur de code, comptés et bloquants
+
+- **Statut** : **Acceptée** (2026-11-30). Arbitrage explicite du porteur (option B), relayé
+  au ticket #32, [commentaire 7278605328](https://github.com/mengpo1/fifa2010wc/issues/32#issuecomment-7278605328),
+  après le diagnostic réel du deuxième essai
+  ([commentaire 7278576962](https://github.com/mengpo1/fifa2010wc/issues/32#issuecomment-7278576962)).
+  Numéro suivant D-023, sans collision. Mise en œuvre : `docs/J2_B2_C21_BUILDER.md`.
+- **Le constat** :
+  - le deuxième essai réel (`b2-run-20261129T194052Z`) sort avec 0 ;
+  - son journal est refusé pour C2.1 : une ligne d'un format inconnu ;
+  - le diagnostic reproduit ce refus sur le journal actuel, à la même ligne. Celle-ci est
+    un message du constructeur de code de ReXGlue v0.11.0 sur une cible non résolue, et le
+    journal en porte 1 801.
+- **La décision** :
+  - les **six messages** du constructeur, épinglés dans les sources (`builder/control_flow.cpp:64`
+    et `:94`, `builder/context.cpp:340`, `:346`, `:385` et `:393`), sont **reconnus
+    strictement** : ligne du journal, catégorie `codegen`, niveau épinglé, texte entier ;
+  - ils sont **comptés à part**, par famille, chaque occurrence comptée, avec leur niveau :
+    ce sont des diagnostics de construction, distincts des diagnostics de validation ;
+  - **chacun est bloquant**, avertissements compris (`unresolved b`, niveau W) : une seule
+    occurrence suffit pour que C2.1 ne soit pas atteint ;
+  - D-023 est préservé : C2.1 n'est mesuré que sur la preuve complète et cohérente de la
+    validation de chaque module, dans un journal complet et lisible ; les contrôles
+    globaux et les rapprochements restent ;
+  - un format inconnu reste refusé, y compris un format proche des six ; aucun zéro
+    implicite ; aucun critère antérieur n'est affaibli.
+- **Ce qui ne change pas** :
+  - SDK v0.11.0 ; D-007, D-018 à D-023 ; G-3, F-a, T-a et L-a ;
+  - le comparateur A8-bis et la reproduction du refus historique gardent l'ancienne
+    lecture ;
+  - les rapports des essais déjà faits ne sont pas réécrits ; une mesure rétrospective en
+    lecture seule est distincte de leur décision ;
+  - R-01 reste ouvert ; PB-2 n'est pas franchi ; aucune génération réelle n'est autorisée
+    par cette décision ; aucune fusion sans l'accord explicite du porteur.

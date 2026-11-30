@@ -102,6 +102,49 @@ class Refused(Exception):
     """Unknown or partial input format, or a path outside the private folder."""
 
 
+# D-024 (docs/J2_B2_C21_BUILDER.md): the six messages of the code builder of ReXGlue
+# v0.11.0 about a target it cannot resolve. It writes them while it writes the code, after
+# a validation that passed, to the log only (main.cpp:72), and codegen still returns 0. At
+# an ERROR line it writes a REXCPU_FATAL call; at the WARN line on b, a call to the target.
+# Each is recognised only whole: the line of the log file sink (log_sink.cpp:48-70, pattern
+# "<date> <time>.<ms> <level> <category padded to 10> t<thread> <text>"), the codegen
+# category, the level pinned for that message, and its text with two addresses written
+# 0x{:08X}. Anything near it stays a line in no known format, and is refused.
+BUILDER_FORMATS = (
+    # (family, pinned level, message), in the order of the sources:
+    # builder/control_flow.cpp:64 and :94, builder/context.cpp:340, :346, :385 and :393.
+    ("unresolved b", "W", r"Unresolved b target 0x[0-9A-F]{8} from 0x[0-9A-F]{8}"),
+    ("unresolved bl", "E", r"Unresolved bl target 0x[0-9A-F]{8} from 0x[0-9A-F]{8}"),
+    ("unresolved function", "E", r"Unresolved function 0x[0-9A-F]{8} from 0x[0-9A-F]{8}"),
+    ("unresolved function, no call target", "E",
+     r"Unresolved function 0x[0-9A-F]{8} from 0x[0-9A-F]{8} \(no CallTarget in "
+     r"FunctionNode\)"),
+    ("unresolved conditional branch, no call target", "E",
+     r"Unresolved conditional branch to 0x[0-9A-F]{8} from 0x[0-9A-F]{8} \(no CallTarget\)"),
+    ("unresolved conditional branch", "E",
+     r"Unresolved conditional branch to 0x[0-9A-F]{8} from 0x[0-9A-F]{8}"),
+)
+BUILDER_FAMILIES = tuple(family for family, _, _ in BUILDER_FORMATS)
+BUILDER_MESSAGES = tuple((family, level, re.compile(message))
+                         for family, level, message in BUILDER_FORMATS)
+LOG_FILE_LINE = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} ([A-Z]) (\S+) +t\d{5,} (.*)")
+BUILDER_PREFIX = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} [EW] codegen {4}t\d{5,} ")
+
+
+def builder_line(line):
+    """The family of a line that is exactly one of the six builder messages, with its
+    pinned level, or None. A line whose text is one of them in any other form (another
+    level, category or prefix) is refused: it is not the pinned format."""
+    match = LOG_FILE_LINE.fullmatch(line)
+    text = match.group(3) if match else None
+    for family, level, message in BUILDER_MESSAGES:
+        if text is not None and message.fullmatch(text):
+            if match.group(1) == level and BUILDER_PREFIX.match(line):
+                return family
+            raise Refused("a message of the code builder in an unexpected form")
+    return None
+
+
 def read_text(path):
     try:
         with open(path, encoding="utf-8") as handle:
@@ -144,7 +187,7 @@ def codegen_summary(text, path="log"):
     return tuple(int(group) for group in found[0].groups()) if found else None
 
 
-def parse_log(path, completed=False, stderr_summary=None, data=None):
+def parse_log(path, completed=False, stderr_summary=None, data=None, builder=None):
     """Diagnostics by address, errors and whether the run failed. An empty log, or a line
     about an entry in no known format, is refused.
 
@@ -162,7 +205,14 @@ def parse_log(path, completed=False, stderr_summary=None, data=None):
 
     `data`, the bytes of the log already read by the caller (B2 reads them once, bounded,
     through RunFolder), is parsed instead of reading `path`, then only a label; it must be
-    UTF-8, as read_text requires."""
+    UTF-8, as read_text requires.
+
+    `builder` (D-024): a dict, which receives the number of each of the six messages of the
+    code builder (BUILDER_FORMATS), by family, every occurrence counted. Without it, those
+    lines stay in no known format and the log is refused, as before D-024. With it, they
+    are counted, never ignored: any of them blocks C2.1. They come after a validation that
+    passed, so a log or a stderr that also gives a failed validation is refused, as
+    inconsistent; every other check is unchanged."""
     if data is None:
         text = read_text(path)
     else:
@@ -179,8 +229,18 @@ def parse_log(path, completed=False, stderr_summary=None, data=None):
             raise Refused(f"{path}: no 'Codegen summary' line after an exit status 0: "
                           "truncated log, or a level above info")
     diagnostics, errors, failed = {}, [], None
+    if builder is not None:
+        builder.update(dict.fromkeys(BUILDER_FAMILIES, 0))
     for number, line in enumerate(text.split("\n"), 1):
         line = line.rstrip()
+        if builder is not None:
+            try:
+                family = builder_line(line)
+            except Refused as error:
+                raise Refused(f"{path}:{number}: {error}") from None
+            if family:
+                builder[family] += 1
+                continue
         summary = FAILED_RUN.search(line)
         if summary:
             counts = (int(summary.group(1)), int(summary.group(2)))
@@ -208,6 +268,10 @@ def parse_log(path, completed=False, stderr_summary=None, data=None):
                 break
         if not found and SUSPECT.search(line):
             raise Refused(f"{path}:{number}: diagnostic in an unknown format")
+    if builder is not None and any(builder.values()) and (
+            failed is not None or stderr_summary is not None or errors):
+        raise Refused(f"{path}: messages of the code builder with a failed validation: "
+                      "inconsistent log")
     if stderr_summary is not None:
         stderr_summary = tuple(stderr_summary)
         if failed is not None and failed != stderr_summary:

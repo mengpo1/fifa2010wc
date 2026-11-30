@@ -2574,8 +2574,8 @@ class LogRefusalTest(PostflightFixture):
                          (12, 5, 4, 2, 1, 8, 1, 1))
         self.assertEqual(builder, {"unresolved function, no call target": 1,
                                    "unresolved function": 1,
-                                   "unresolved branch, no call target": 1,
-                                   "unresolved branch": 1, "unresolved b": 1,
+                                   "unresolved conditional branch, no call target": 1,
+                                   "unresolved conditional branch": 1, "unresolved b": 1,
                                    "unresolved bl": 2, "other": 1})
 
     def test_the_same_refusal_is_reproduced_without_disclosure(self):
@@ -2600,9 +2600,9 @@ class LogRefusalTest(PostflightFixture):
             row("known lines (complete)", "unresolved calls 0, millicode 0, failure "
                 "summaries 0, Codegen summary 1, refused keys 0, known diagnostics 0") + "\n",
             row("no known format (complete)", "6: builder unresolved function, no call "
-                "target 1, builder unresolved function 1, builder unresolved branch, no call "
-                "target 1, builder unresolved branch 1, builder unresolved b 1, builder "
-                "unresolved bl 1, other 0") + "\n",
+                "target 1, builder unresolved function 1, builder unresolved conditional "
+                "branch, no call target 1, builder unresolved conditional branch 1, builder "
+                "unresolved b 1, builder unresolved bl 1, other 0") + "\n",
             "c21 log refusal: reproduced on the log read now: the refusal of the report, at "
             "the same line, a line of the code builder about an unresolved target "
             "(unresolved bl); the log holds 6 such lines; the log was not fingerprinted at "
@@ -2690,6 +2690,230 @@ class LogRefusalTest(PostflightFixture):
             row("log now", "absent"),
             "c21 log refusal: not reproduced, the log is not readable now; no cause is "
             "concluded; C2.1 stays not measured (D-023)\n"))
+
+
+def sink_line(level, text, category="codegen"):
+    # A line of the log file sink of ReXGlue v0.11.0 (log_sink.cpp:48-70).
+    return f"2026-11-29 19:42:08.123 {level} {category:<10} t00315 {text}"
+
+
+# The six messages of the code builder (D-024), with their pinned levels; made-up addresses.
+BUILDER_SIX = (("W", "Unresolved b target 0x82000044 from 0x82000014"),
+               ("E", "Unresolved bl target 0x82000040 from 0x82000010"),
+               ("E", "Unresolved function 0x82000048 from 0x82000018"),
+               ("E", "Unresolved function 0x8200004C from 0x8200001C (no CallTarget in "
+                     "FunctionNode)"),
+               ("E", "Unresolved conditional branch to 0x82000054 from 0x82000024 "
+                     "(no CallTarget)"),
+               ("E", "Unresolved conditional branch to 0x82000050 from 0x82000020"))
+BY_FAMILY = ("unresolved b (W) {}, unresolved bl (E) {}, unresolved function (E) {}, "
+             "unresolved function, no call target (E) {}, unresolved conditional branch, no "
+             "call target (E) {}, unresolved conditional branch (E) {}")
+D024_LABEL = "  messages of the code builder (D-024, each one blocks C2.1): "
+
+
+class BuilderRunTest(B2Fixture):
+    """D-024 (issue #32, comment 7278605328) in a run: the messages of the code builder are
+    counted apart from the measure of the validation, by family and level; each one blocks
+    C2.1; a validation that is not proved keeps C2.1 not measured, and the counts seen are
+    a lower bound, never a zero."""
+
+    reset_outputs = RunTest.reset_outputs
+
+    def test_messages_of_the_builder_block_c21_after_a_measured_validation(self):
+        self.plan["log_lines"] = ([sink_line(level, text) for level, text in BUILDER_SIX]
+                                  + [sink_line("W", BUILDER_SIX[0][1])])
+        self.assertEqual(self.tool("run"), 1, self.output)
+        report = self.report()
+        self.assertEqual(sorted(set(self.codes(report))), ["c21-not-met"])
+        for line in ("  codegen exit status: expected 0, found 0: match",
+                     "  C2.1 measured (the validation of every module known from a complete "
+                     "stderr): yes, 2 of 2 modules",
+                     "  unresolved calls: expected 0, found 0: match",
+                     "  millicode errors: expected 0, found 0: match",
+                     "  configuration errors: expected 0, found 0: match",
+                     D024_LABEL + "expected 0, found 7: DIFFERS",
+                     "    by family: " + BY_FAMILY.format(2, 1, 1, 1, 1, 1),
+                     "  C2.1 met: no",
+                     "  generation complete (every listed output, every kind, the entry "
+                     "files, the log summary): yes",
+                     "  B2 result for PB-2 (C2.1 met and generation complete): no"):
+            self.assertIn(line, self.output)
+        facts = self.step(report, "c21")["facts"]
+        self.assertEqual((facts["builder_measured"], facts["builder_messages"],
+                          facts["builder_unresolved_b"],
+                          facts["builder_unresolved_conditional_branch_no_call_target"],
+                          facts["c21_measured"], facts["c21_met"]),
+                         (True, 7, 2, 1, True, False))
+        self.assert_shareable(self.output)
+        self.assert_shareable(self.summary())
+        self.assertNotIn("0x82", self.summary())
+
+    def test_without_them_the_count_is_a_measured_zero(self):
+        self.assertEqual(self.tool("run"), 0, self.output)
+        self.assertIn(D024_LABEL + "expected 0, found 0: match", self.output)
+        self.assertIn("    by family: " + BY_FAMILY.format(0, 0, 0, 0, 0, 0), self.output)
+        self.assertIn("  C2.1 met: yes", self.output)
+
+    def test_a_validation_not_proved_keeps_them_a_lower_bound(self):
+        for lines, shown in (([sink_line("E", BUILDER_SIX[1][1])],
+                              D024_LABEL + "expected 0, found at least 1: DIFFERS"),
+                             ([], D024_LABEL + "not measured")):
+            with self.subTest(shown=shown):
+                saved = dict(self.plan)
+                # Names foreign to the manifest: stderr is inconsistent, nothing is measured.
+                self.plan.update(log_lines=lines,
+                                 stderr_names=["other.xex", "fifadllzf.xex"])
+                self.tool("run")
+                self.assertIn("  C2.1 measured (the validation of every module known from a "
+                              "complete stderr): no", self.output)
+                self.assertIn(shown, self.output)
+                self.assertNotIn(D024_LABEL + "expected 0, found 0", self.output)
+                self.assertIn("  C2.1 met: no", self.output)
+                self.report()
+                self.plan = saved
+                self.reset_outputs()
+
+    def test_with_a_failed_validation_the_log_is_refused(self):
+        self.plan.update(unresolved=1, fail_module=1,
+                         log_lines=[sink_line("E", BUILDER_SIX[1][1])])
+        self.assertEqual(self.tool("run"), 1)
+        report = self.report()
+        refused = [f["detail"] for f in self.step(report, "c21")["findings"]]
+        self.assertEqual(len(refused), 1)
+        self.assertIn("messages of the code builder with a failed validation", refused[0])
+        self.assertIn("  C2.1: the log was refused, not measured", self.output)
+
+
+class MeasureNowTest(DiagnoseFixture):
+    """D-024 (comment 7278605328): C2.1 measured now on a kept run, read only, apart from
+    its report; measured only when the outputs read now give the decision the report
+    kept."""
+
+    NAMES = ("default.xex", "fifadllzf.xex")
+
+    def kept_run(self, log_lines=(), name="b2-run-20261129T194052Z", record=None,
+                 reason=None, times=None, stderr=None, status=0, c21=True):
+        run_dir = os.path.join(self.logs, name)
+        os.mkdir(run_dir, 0o700)
+        log = "".join(line + "\n" for line in
+                      [sink_line("I", "Recompiling wc2010", "rexglue")] + list(log_lines)
+                      + [sink_line("I", "Codegen summary: 718 written, 0 unchanged, 0 "
+                                        "deleted, 0 module(s) up to date", "rexglue")])
+        stderr = "\n".join(sequence_stderr(self.NAMES) if stderr is None else stderr) + "\n"
+        for file, content in (("codegen.log", log), ("codegen.stderr", stderr),
+                              ("codegen.stdout", "")):
+            with open(os.path.join(run_dir, file), "w") as f:
+                f.write(content)
+        b1.write_state(run_dir, {"tool_version": b2.VERSION, "command": "run",
+                                 "phase": "complete", "codegen_status": status,
+                                 "binaries": [{"module": f"game/{n}"} for n in self.NAMES]})
+        # The record the run made: the diagnosis of stderr and the decision of its parser.
+        with b1.RunFolder(run_dir) as folder:
+            facts = b2.codegen_diagnosis(folder, 2, b2_compare.CODEGEN_SUMMARY,
+                                         expected_names=list(self.NAMES), exit_code=status)
+        kept = {"codegen_reason": facts["reason"], "codegen_stage": facts["failure_stage"],
+                "failure_line": facts["failure_line"],
+                "stderr_sequence": facts["stderr_sequence"]}
+        kept.update(reason or {})
+        steps = [{"step": "codegen", "exit_code": status},
+                 {"step": "codegen-reason", "status": "ok", "facts": kept, "findings": []}]
+        if c21:
+            try:
+                b2_compare.parse_log("codegen.log", completed=status == 0,
+                                     data=log.encode())
+                findings = []
+            except b2_compare.Refused as exc:
+                findings = [{"code": "codegen-log-refused", "detail": str(exc)}]
+            c21_facts = {"modules_measured": facts["modules_validated"] or 0,
+                         "c21_measured": False, "c21_met": False}
+            c21_facts.update(record or {})
+            steps.append({"step": "c21", "status": "finding", "facts": c21_facts,
+                          "findings": findings})
+        with open(os.path.join(run_dir, "report.json"), "w") as f:
+            json.dump({"steps": steps}, f)
+        now = time.time()
+        times = dict({"report": 100, "outputs": -100}, **(times or {}))
+        for file, key in (("codegen.log", "outputs"), ("codegen.stderr", "outputs"),
+                          ("report.json", "report")):
+            os.utime(os.path.join(run_dir, file), (now, now + times[key]))
+        return name
+
+    def measured_now(self, out):
+        found = re.search(r"^C2\.1 under D-024: (.*)$", out, re.M)
+        self.assertIsNotNone(found, out)
+        return found.group(1)
+
+    def test_the_kept_run_is_measured_now_apart_from_its_report(self):
+        name = self.kept_run([sink_line(level, text) for level, text in BUILDER_SIX])
+        out = self.diagnose(name)
+        self.assert_lines(out, (
+            "C2.1 under D-024, measured now: read only; the report is not rewritten; an "
+            "observation made now, not the record of the run\n",
+            b2.row("record of the run", "log refused, category format: a line about an "
+                                        "entry in no known format") + "\n",
+            b2.row("fingerprints", "none was kept at the run") + "\n",
+            b2.row("validation now", "modules 2 of 2, stderr sequence consistent") + "\n",
+            b2.row("validation errors now", "unresolved calls 0, millicode errors 0, "
+                                            "configuration errors 0, failure summary no")
+            + "\n",
+            b2.row("builder messages now", "6: " + BY_FAMILY.format(1, 1, 1, 1, 1, 1))
+            + "\n"))
+        self.assertEqual(self.measured_now(out),
+                         "measured now on the kept run: not met (6 messages of the code "
+                         "builder, each one blocking); the report keeps its own decision; "
+                         "PB-2 is not crossed by this")
+        # The report is the record: it is not rewritten.
+        with open(os.path.join(self.logs, name, "report.json")) as f:
+            self.assertNotIn("builder", f.read())
+
+    def test_a_record_that_is_not_reproduced_is_not_measured(self):
+        six = [sink_line(level, text) for level, text in BUILDER_SIX]
+        cases = (
+            ({"times": {"report": -200}}, "codegen.log was modified after the report"),
+            ({"reason": {"stderr_sequence": "inconsistent"}},
+             "the diagnosis of stderr now differs from the report"),
+            ({"record": {"modules_measured": 1}},
+             "the modules validated now differ from the report"),
+            ({"stderr": sequence_stderr(self.NAMES)[:-2]},
+             "the validation of every module is not proved now"),
+            ({"c21": False}, "the report has no c21 step"),
+            ({"status": 1}, "the run did not return 0"))
+        for index, (changes, reason) in enumerate(cases):
+            with self.subTest(reason=reason):
+                name = self.kept_run(six, name=f"b2-run-20261129T19409{index}Z", **changes)
+                verdict = self.measured_now(self.diagnose(name))
+                self.assertTrue(verdict.startswith("not measured now: "), verdict)
+                self.assertIn(reason, verdict)
+                self.assertIn("messages of the code builder seen now, at least 6", verdict)
+
+    def test_another_refusal_in_the_record_is_not_reproduced(self):
+        name = self.kept_run([sink_line(level, text) for level, text in BUILDER_SIX])
+        path = os.path.join(self.logs, name, "report.json")
+        with open(path) as f:
+            report = json.load(f)
+        report["steps"][-1]["findings"][0]["detail"] = ("codegen.log:3: diagnostic in an "
+                                                        "unknown format")
+        stat_before = os.stat(path)
+        with open(path, "w") as f:
+            json.dump(report, f)
+        os.utime(path, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
+        self.assertIn("the parser of the run does not give now the decision of the report",
+                      self.measured_now(self.diagnose(name)))
+
+    def test_a_log_refused_under_d024_stays_not_measured(self):
+        # A message of the builder at another level: refused before and after D-024.
+        name = self.kept_run([sink_line("W", BUILDER_SIX[1][1])])
+        verdict = self.measured_now(self.diagnose(name))
+        self.assertIn("the log is refused under D-024 (format: a message of the code builder "
+                      "in an unexpected form)", verdict)
+        self.assertTrue(verdict.startswith("not measured now: "), verdict)
+
+    def test_a_clean_kept_run_is_met_now(self):
+        name = self.kept_run([], record={"c21_measured": True, "c21_met": True})
+        out = self.diagnose(name)
+        self.assertIn(b2.row("record of the run", "measured True, met True"), out)
+        self.assertTrue(self.measured_now(out).startswith("measured now on the kept run: met;"))
 
 
 class RealSandboxTest(B2Fixture):
