@@ -12,6 +12,15 @@ in an overlay of the private test configuration:
                                seed { name = "sub_<address>" } for each target not configured
                                yet to config/autofix/<module>.toml; name that file last in the
                                module's includes of the private manifest
+  seed --build-log <log>       the same, from the diagnostics of a host build (D-025, lot 2)
+                               under logs/, in place of a run's log: a `use of undeclared label
+                               'loc_<address>'` of clang names a target codegen branched to
+                               without emitting its block, and logs no builder message for it
+  bound --build-log <log>      for each `undeclared label` of a host build, add an exclusive
+                               end = <that address> to the configured function it falls in (the
+                               greatest start below it) in config/autofix/<module>.toml, so
+                               codegen stops that function there and resolves the branch as a
+                               call. ReXGlue refuses end with size (src/codegen/config.cpp)
   status                       the entries of each overlay, and whether the manifest names it
   drop                         remove the overlay includes from the manifest; the files stay
 
@@ -20,10 +29,14 @@ and B2's prepare accept the overlay only in that form (private_project.autofix_c
 manifest is changed under the common lock of M-1. The output holds counts and fixed words: no
 address, name or path of the private folder.
 
-Usage: b2_autofix.py --private <WC2010_PRIVATE_DIR> seed --run <run> [--dry-run]
+Usage: b2_autofix.py --private <WC2010_PRIVATE_DIR> seed (--run <run> |
+       --build-log <folder>/<file>) [--dry-run]
+       b2_autofix.py --private <WC2010_PRIVATE_DIR> bound --build-log <folder>/<file>
+       [--dry-run]
 """
 
 import argparse
+import bisect
 import importlib.util
 import os
 import re
@@ -44,6 +57,11 @@ compare = _load("address_compare")
 project = _load("private_project")
 
 ADDRESS = re.compile(r"0x([0-9A-F]{8})")
+LABEL_FAMILY = "undeclared label"
+LABEL_LINE = re.compile(
+    r"^[^\s:]+\.cpp:\d+:\d+: error: use of undeclared label 'loc_([0-9A-F]{8})'$")
+LABEL_NEAR = re.compile(r"undeclared label")
+BUILD_LOG = re.compile(r"[\w.-]+/[\w.-]+\.log")
 PCH_DEFINE = re.compile(r"^#define REX_(CODE_BASE|CODE_SIZE) (0x[0-9A-Fa-f]+)ull$", re.M)
 INCLUDES_LINE = re.compile(r"^(\s*)includes\s*=\s*(\[.*\])\s*$")
 MAX_LOG = 256 << 20
@@ -72,6 +90,20 @@ def builder_targets(data):
             continue
         text = compare.LOG_FILE_LINE.match(line).group(3)
         found[family].append(int(ADDRESS.search(text).group(1), 16))
+    return found, skipped
+
+
+def label_targets(data):
+    """({LABEL_FAMILY: [target, ...]}, skipped) of the `use of undeclared label` diagnostics of
+    a host build log, each line read strictly (LABEL_LINE). A line in another form, or near them
+    in no pinned form, is counted in `skipped`, not read, as for the builder messages."""
+    found, skipped = {LABEL_FAMILY: []}, 0
+    for line in data.decode("utf-8", "replace").splitlines():
+        match = LABEL_LINE.match(line)
+        if match:
+            found[LABEL_FAMILY].append(int(match.group(1), 16))
+        else:
+            skipped += bool(LABEL_NEAR.search(line))
     return found, skipped
 
 
@@ -115,14 +147,17 @@ def code_range(private, binary):
     return base, base + int(values["CODE_SIZE"], 16)
 
 
-def configured(private, binary):
-    """The addresses of the [functions] entries of the configuration files a binary consumes,
-    its includes followed transitively (relative to the including file)."""
+def configured_entries(private, binary, skip=None):
+    """{address: entry} of the [functions] entries of the configuration files a binary consumes,
+    its includes followed transitively (relative to the including file), `skip` left out. The
+    last file that names an address wins, as ReXGlue assigns them in that order
+    (src/codegen/config.cpp, insert_or_assign)."""
     base = os.path.join(private, project.PROJECT_DIR)
-    seen, addresses = set(), set()
+    left_out = os.path.normpath(os.path.join(base, skip)) if skip else None
+    seen, entries = set(), {}
 
     def visit(path, depth):
-        if depth > MAX_DEPTH or path in seen:
+        if depth > MAX_DEPTH or path in seen or path == left_out:
             return
         seen.add(path)
         try:
@@ -130,16 +165,21 @@ def configured(private, binary):
                 table = tomllib.loads(f.read(project.MAX_FILE_READ).decode("utf-8"))
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
             raise Refused("a configuration file is not readable TOML") from None
-        for key in (table.get("functions") or {}):
+        for key, value in (table.get("functions") or {}).items():
             match = re.fullmatch(r"0[xX]([0-9A-Fa-f]{1,8})", key)
             if match:
-                addresses.add(int(match.group(1), 16))
+                entries[int(match.group(1), 16)] = value if isinstance(value, dict) else {}
         for include in table.get("includes", []) or []:
             visit(os.path.normpath(os.path.join(os.path.dirname(path), include)), depth + 1)
 
     for include in binary.get("includes", []) or []:
         visit(os.path.normpath(os.path.join(base, include)), 1)
-    return addresses
+    return entries
+
+
+def configured(private, binary):
+    """The addresses of those entries."""
+    return set(configured_entries(private, binary))
 
 
 def overlay_entries(private, xex):
@@ -221,39 +261,93 @@ def with_lock(private, action):
         os.close(root_fd)
 
 
-def seed(private, run, dry_run=False):
-    if not re.fullmatch(r"b2-run-\d{8}T\d{6}Z(?:-\d{1,2})?", run):
-        raise Refused("the run is not a B2 run folder name")
-    targets, skipped = builder_targets(read_private(private, "logs", run, "codegen.log",
-                                                    limit=MAX_LOG))
-    binaries, text = manifest_binaries(private)
-    ranges = [code_range(private, b) for _, _, b in binaries]
-    lines = [f"builder messages read: {sum(map(len, targets.values()))}",
-             f"lines near them in another form, not read: {skipped}"]
-    by_module = [set() for _ in binaries]
-    outside = 0
+def seed_targets(private, run, build_log):
+    """({family: [target, ...]}, skipped, what the first line of the output counts) of the one
+    source named, a run's codegen.log or a host build log under logs/."""
+    if (run is None) == (build_log is None):
+        raise Refused("name one source: --run or --build-log")
+    if run is not None:
+        if not re.fullmatch(r"b2-run-\d{8}T\d{6}Z(?:-\d{1,2})?", run):
+            raise Refused("the run is not a B2 run folder name")
+        data = read_private(private, "logs", run, "codegen.log", limit=MAX_LOG)
+        return builder_targets(data) + ("builder messages",)
+    if not BUILD_LOG.fullmatch(build_log) or ".." in build_log.split("/"):
+        raise Refused("the build log is not <folder>/<file>.log under logs/")
+    folder, name = build_log.split("/")
+    data = read_private(private, "logs", folder, name, limit=MAX_LOG)
+    return label_targets(data) + ("diagnostics",)
+
+
+def by_module(targets, ranges):
+    """([{target, ...} per binary], the lines that count the source) of the targets each
+    module's code range holds, one owner or none."""
+    found = [set() for _ in ranges]
+    lines, outside = [], 0
     for family, values in targets.items():
         lines.append(f"  {family}: {len(values)}")
         for value in values:
             owners = [i for i, (lo, hi) in enumerate(ranges) if lo <= value < hi]
             if len(owners) == 1:
-                by_module[owners[0]].add(value)
+                found[owners[0]].add(value)
             else:
                 outside += 1
-    lines.append(f"targets in no module's code, or in two: {outside}")
+    return found, lines + [f"targets in no module's code, or in two: {outside}"]
+
+
+def enclosing(starts, target):
+    """The configured function start a target falls in: the greatest one below it, or None."""
+    index = bisect.bisect_left(starts, target)
+    return starts[index - 1] if index else None
+
+
+def bound(private, build_log, dry_run=False):
+    """Add an exclusive end at each `undeclared label` target to the function it falls in. The
+    target is itself a configured start (codegen analysed the function past it, so its branch
+    became a goto to a block that is not one); cutting the function there turns that branch
+    into a call. The lowest target of a function wins; an entry already bounded is kept."""
+    targets, skipped, counted = seed_targets(private, None, build_log)
+    binaries, text = manifest_binaries(private)
+    ranges = [code_range(private, b) for _, _, b in binaries]
+    wanted, grouping = by_module(targets, ranges)
+    lines = [f"{counted} read: {sum(map(len, targets.values()))}",
+             f"lines near them in another form, not read: {skipped}"] + grouping
     plans = []
-    for (label, xex, binary), wanted in zip(binaries, by_module):
+    for (label, xex, binary), values in zip(binaries, wanted):
         path, entries = overlay_entries(private, xex)
-        known = configured(private, binary) | {int(k, 16) for k in entries}
-        new = sorted(wanted - known)
-        for value in new:
-            entries[f"0x{value:08X}"] = {"name": f"sub_{value:08X}"}
-        plans.append((path, entries, project.autofix_include(xex), bool(entries)))
-        lines.append(f"{label}: {len(wanted)} distinct targets, {len(wanted & known)} already "
-                     f"configured, {len(new)} seeds added, {len(entries)} overlay entries")
+        include = project.autofix_include(xex)
+        consumed = configured_entries(private, binary, skip=include)
+        starts = sorted(set(consumed) | {int(k, 16) for k in entries})
+        added, kept, missing, refused = 0, 0, 0, 0
+        for value in sorted(values):
+            start = enclosing(starts, value)
+            if start is None:
+                missing += 1
+                continue
+            key = f"0x{start:08X}"
+            if "end" in entries.get(key, {}) or "size" in entries.get(key, {}):
+                kept += 1
+                continue
+            # The overlay replaces the whole entry (insert_or_assign), and it may hold only a
+            # name of sub_<its address>: anything more in the configuration would be dropped.
+            said = consumed.get(start, {})
+            if set(said) - {"name"} or said.get("name", f"sub_{start:08X}") != f"sub_{start:08X}":
+                refused += 1
+                continue
+            entries[key] = {"name": f"sub_{start:08X}", "end": value}
+            added += 1
+        plans.append((path, entries, include, bool(entries)))
+        lines.append(f"{label}: {len(values)} distinct targets, {added} bounds added, "
+                     f"{kept} already bounded, {missing} with no function below them, "
+                     f"{refused} whose configuration says more than a default name, "
+                     f"{len(entries)} overlay entries")
     if dry_run:
         return lines + ["dry run: nothing written"]
+    with_lock(private, write_plans(private, text, plans))
+    return lines + ["overlays written; the manifest names each non-empty one last"]
 
+
+def write_plans(private, text, plans):
+    """The action, under the lock, that writes each overlay and the includes of the manifest."""
     def apply():
         for path, entries, _, keep in plans:
             if keep:
@@ -267,7 +361,29 @@ def seed(private, run, dry_run=False):
         if updated != text:
             write_atomic(manifest, updated)
 
-    with_lock(private, apply)
+    return apply
+
+
+def seed(private, run=None, build_log=None, dry_run=False):
+    targets, skipped, counted = seed_targets(private, run, build_log)
+    binaries, text = manifest_binaries(private)
+    ranges = [code_range(private, b) for _, _, b in binaries]
+    wanted_by_module, grouping = by_module(targets, ranges)
+    lines = [f"{counted} read: {sum(map(len, targets.values()))}",
+             f"lines near them in another form, not read: {skipped}"] + grouping
+    plans = []
+    for (label, xex, binary), wanted in zip(binaries, wanted_by_module):
+        path, entries = overlay_entries(private, xex)
+        known = configured(private, binary) | {int(k, 16) for k in entries}
+        new = sorted(wanted - known)
+        for value in new:
+            entries[f"0x{value:08X}"] = {"name": f"sub_{value:08X}"}
+        plans.append((path, entries, project.autofix_include(xex), bool(entries)))
+        lines.append(f"{label}: {len(wanted)} distinct targets, {len(wanted & known)} already "
+                     f"configured, {len(new)} seeds added, {len(entries)} overlay entries")
+    if dry_run:
+        return lines + ["dry run: nothing written"]
+    with_lock(private, write_plans(private, text, plans))
     return lines + ["overlays written; the manifest names each non-empty one last"]
 
 
@@ -301,9 +417,17 @@ def main(argv):
     parser.add_argument("--private", default=os.environ.get("WC2010_PRIVATE_DIR"),
                         help="the private folder (default: $WC2010_PRIVATE_DIR)")
     sub = parser.add_subparsers(dest="command", required=True)
-    one = sub.add_parser("seed", help="seed the targets of a run's builder messages")
-    one.add_argument("--run", required=True, help="the B2 run folder, under logs/")
+    one = sub.add_parser("seed", help="seed the targets of a run's builder messages, or of "
+                                      "the diagnostics of a host build")
+    source = one.add_mutually_exclusive_group(required=True)
+    source.add_argument("--run", help="the B2 run folder, under logs/")
+    source.add_argument("--build-log", help="a host build log, <folder>/<file>.log under logs/")
     one.add_argument("--dry-run", action="store_true")
+    two = sub.add_parser("bound", help="bound the function of each undeclared label of a "
+                                       "host build at that label")
+    two.add_argument("--build-log", required=True,
+                     help="a host build log, <folder>/<file>.log under logs/")
+    two.add_argument("--dry-run", action="store_true")
     sub.add_parser("status", help="the overlays and whether the manifest names them")
     sub.add_parser("drop", help="remove the overlay includes from the manifest")
     args = parser.parse_args(argv)
@@ -312,7 +436,9 @@ def main(argv):
         return 2
     try:
         if args.command == "seed":
-            lines = seed(args.private, args.run, args.dry_run)
+            lines = seed(args.private, args.run, args.build_log, args.dry_run)
+        elif args.command == "bound":
+            lines = bound(args.private, args.build_log, args.dry_run)
         elif args.command == "status":
             lines = status(args.private)
         else:

@@ -22,6 +22,7 @@ autofix = _load("b2_autofix")
 project = autofix.project
 
 RUN = "b2-run-20261201T000000Z"
+BUILD = "d025-lot2-20261201T010000Z"
 ENTRY_INCLUDES = ["config/codegen_options.toml", "config/default.toml"]
 MODULE_INCLUDES = ["config/codegen_options.toml", "config/fifadllzf.toml",
                    "config/fifadllzf_pointers.toml"]
@@ -29,6 +30,11 @@ MODULE_INCLUDES = ["config/codegen_options.toml", "config/fifadllzf.toml",
 
 def sink(level, text, category="codegen"):
     return f"2026-12-01 00:00:00.000 {level} {category:<10} t00315 {text}"
+
+
+def diagnostic(unit, address, line=10, column=5):
+    return (f"generated/fifadllzf/wc2010_recomp.{unit}.cpp:{line}:{column}: "
+            f"error: use of undeclared label 'loc_{address:08X}'")
 
 
 def includes(values):
@@ -56,7 +62,8 @@ class AutofixTest(unittest.TestCase):
                    'includes = ["fifadllzf_extra.toml"]\n[functions]\n')
         self.write("project/config/fifadllzf_extra.toml",
                    '[functions]\n0x82100400 = { size = 0x20 }\n')
-        self.write("project/config/fifadllzf_pointers.toml", "[functions]\n")
+        self.write("project/config/fifadllzf_pointers.toml",
+                   '[functions]\n0x82100900 = { name = "sub_82100900" }\n')
         self.pch("generated/default/wc2010_pch.h", 0x82000100, 0x1000)
         self.pch("generated/fifadllzf/fifadllzf_pch.h", 0x82100100, 0x1000)
         self.log([
@@ -91,6 +98,10 @@ class AutofixTest(unittest.TestCase):
 
     def log(self, lines):
         self.write(f"logs/{RUN}/codegen.log", "\n".join(lines) + "\n")
+
+    def build_log(self, lines):
+        self.write(f"logs/{BUILD}/build1.log", "\n".join(lines) + "\n")
+        return f"{BUILD}/build1.log"
 
     def manifest(self):
         return tomllib.loads(self.read("project/wc2010_manifest.toml"))
@@ -182,6 +193,102 @@ class AutofixTest(unittest.TestCase):
         good = ('[functions]\n0x82000300 = { name = "sub_82000300" }\n'
                 '0x82000400 = { size = 0x40 }\n0x82000500 = { parent = 0x82000300 }\n')
         self.assertEqual(project.autofix_check(good.encode()), ([], 3))
+
+    def test_seed_from_a_build_log_adds_one_start_per_undeclared_label(self):
+        log = self.build_log([
+            diagnostic(27, 0x82000400),
+            diagnostic(40, 0x82000200),  # configured
+            diagnostic(45, 0x82100700),
+            diagnostic(87, 0x82100700),  # the same target, another unit
+            diagnostic(119, 0x90000100),  # another level
+            "error: use of undeclared label 'loc_8210'",  # near
+            "[12/361] Building CXX object CMakeFiles/wc2010_fifadllzf.dir/wc2010_recomp.9.cpp.o",
+        ])
+        text = "\n".join(autofix.seed(self.private, build_log=log))
+        self.assertIn("diagnostics read: 5", text)
+        self.assertIn("lines near them in another form, not read: 1", text)
+        self.assertIn("undeclared label: 5", text)
+        self.assertIn("targets in no module's code, or in two: 1", text)
+        self.assertIn("[entrypoint]: 2 distinct targets, 1 already configured, 1 seeds added",
+                      text)
+        self.assertIn("[[modules]] #0: 1 distinct targets, 0 already configured, 1 seeds added",
+                      text)
+        entry = tomllib.loads(self.read("project/config/autofix/default.toml"))
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(entry, {"functions": {"0x82000400": {"name": "sub_82000400"}}})
+        self.assertEqual(module, {"functions": {"0x82100700": {"name": "sub_82100700"}}})
+        self.assertEqual(self.manifest()["modules"][0]["includes"],
+                         MODULE_INCLUDES + ["config/autofix/fifadllzf.toml"])
+        # No address reaches the output.
+        self.assertNotRegex(text, r"0x[0-9A-Fa-f]{8}|sub_|loc_")
+
+    def test_the_two_sources_add_up_in_the_same_overlay(self):
+        autofix.seed(self.private, RUN)
+        log = self.build_log([diagnostic(27, 0x82100700)])
+        text = "\n".join(autofix.seed(self.private, build_log=log))
+        self.assertIn("[[modules]] #0: 1 distinct targets, 0 already configured, 1 seeds "
+                      "added, 2 overlay entries", text)
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(sorted(module["functions"]), ["0x82100500", "0x82100700"])
+
+    def test_bound_cuts_the_function_an_undeclared_label_falls_in(self):
+        log = self.build_log([diagnostic(27, 0x82100A00)])
+        text = "\n".join(autofix.bound(self.private, log))
+        self.assertIn("diagnostics read: 1", text)
+        self.assertIn("[[modules]] #0: 1 distinct targets, 1 bounds added, 0 already bounded, "
+                      "0 with no function below them, 0 whose configuration says more than a "
+                      "default name, 1 overlay entries", text)
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(module, {"functions": {
+            "0x82100900": {"name": "sub_82100900", "end": 0x82100A00}}})
+        self.assertEqual(project.autofix_check(
+            self.read("project/config/autofix/fifadllzf.toml").encode())[0], [])
+        self.assertEqual(self.manifest()["modules"][0]["includes"],
+                         MODULE_INCLUDES + ["config/autofix/fifadllzf.toml"])
+        self.assertFalse(os.path.exists(os.path.join(self.private, "project", "config",
+                                                     "autofix", "default.toml")))
+        self.assertNotRegex(text, r"0x[0-9A-Fa-f]{8}|sub_|loc_")
+
+    def test_the_lowest_label_of_a_function_wins_and_a_second_bound_adds_nothing(self):
+        log = self.build_log([diagnostic(27, 0x82100B00), diagnostic(40, 0x82100A00)])
+        text = "\n".join(autofix.bound(self.private, log))
+        self.assertIn("2 distinct targets, 1 bounds added, 1 already bounded", text)
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(module["functions"]["0x82100900"]["end"], 0x82100A00)
+        again = "\n".join(autofix.bound(self.private, log))
+        self.assertIn("0 bounds added, 2 already bounded", again)
+
+    def test_bound_refuses_a_function_whose_configuration_says_more(self):
+        log = self.build_log([diagnostic(27, 0x82100500), diagnostic(40, 0x82100150)])
+        text = "\n".join(autofix.bound(self.private, log))
+        self.assertIn("2 distinct targets, 0 bounds added, 0 already bounded, 1 with no "
+                      "function below them, 1 whose configuration says more than a default "
+                      "name, 0 overlay entries", text)
+        self.assertFalse(os.path.exists(os.path.join(self.private, "project", "config",
+                                                     "autofix")))
+
+    def test_a_seed_and_a_bound_hold_in_the_same_overlay(self):
+        autofix.seed(self.private, RUN)
+        log = self.build_log([diagnostic(27, 0x82100A00)])
+        autofix.bound(self.private, log)
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(module, {"functions": {
+            "0x82100500": {"name": "sub_82100500"},
+            "0x82100900": {"name": "sub_82100900", "end": 0x82100A00}}})
+        self.assertEqual(project.autofix_check(
+            self.read("project/config/autofix/fifadllzf.toml").encode())[0], [])
+
+    def test_a_build_log_outside_one_folder_of_logs_is_refused(self):
+        for name in ("build1.log", "../build1.log", f"{BUILD}/../../build1.log",
+                     f"{BUILD}/build1.txt", f"{BUILD}/sub/build1.log"):
+            with self.assertRaises(autofix.Refused):
+                autofix.seed(self.private, build_log=name)
+
+    def test_naming_both_sources_or_none_is_refused(self):
+        with self.assertRaises(autofix.Refused):
+            autofix.seed(self.private)
+        with self.assertRaises(autofix.Refused):
+            autofix.seed(self.private, RUN, f"{BUILD}/build1.log")
 
     def test_an_output_folder_without_its_code_range_refuses(self):
         os.remove(os.path.join(self.private, "generated", "fifadllzf", "fifadllzf_pch.h"))
