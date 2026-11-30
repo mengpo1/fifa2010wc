@@ -414,6 +414,14 @@ décision explicite) :
   mesuré que si la validation de chaque module est prouvée sur un stderr complet, selon la
   séquence du SDK ; un compte non mesuré n'est jamais écrit comme un zéro. S-2 renforcé
   arbitré par le porteur (D-023). Aucune génération n'est relancée.
+- **Deuxième essai réel** (2026-11-29, après M-1) : `codegen` sort avec 0 ; les deux
+  modules sont générés en entier, 718 fichiers. Deux blocages restent :
+  - 662 constats `guard-written-outside` au postflight, d'origine inconnue ;
+  - C2.1 non mesuré, le journal étant refusé (`codegen-log-refused`).
+
+  Diagnostic rétrospectif en lecture seule, en catégories fixes, sans changement du garde
+  ni des règles : `J2_B2_RUN2_DIAGNOSIS.md`. Aucun essai n'est autorisé ; PB-2 n'est pas
+  franchi.
 
 ### 4.3 B3 — Validation des adresses
 

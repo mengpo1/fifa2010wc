@@ -293,3 +293,6 @@ génération :
   sur une ligne « Failed: » complète. La recherche qui suit, et la corrélation en lecture
   seule avec la configuration consommée que le diagnostic y ajoute, sont dans
   `J2_B2_MILLICODE.md`.
+- **Deuxième essai réel** (2026-11-29, après M-1) : `diagnose` classe aussi les constats
+  `guard-written-outside` du postflight et la raison de `codegen-log-refused`, en
+  catégories fixes (`J2_B2_RUN2_DIAGNOSIS.md`).
