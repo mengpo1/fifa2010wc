@@ -432,6 +432,13 @@ décision explicite) :
 
   Les 662 constats du postflight restent ouverts, et analysés séparément. Aucun essai
   n'est autorisé ; PB-2 n'est pas franchi.
+- **Analyse du deuxième essai** (2026-11-30, mandat 7278576962), séparée de D-024 :
+  - l'origine des cibles du constructeur, d'après les sources : la validation n'examine
+    que `b`/`bl` et accepte une cible au milieu d'une fonction ; le constructeur exige
+    une entrée ;
+  - le catalogue des autres lignes E/W, et leur relevé local par famille ;
+  - les options pour le postflight et un protocole prospectif, sans exécution
+    (`J2_B2_RUN2_ANALYSIS.md`). Rien n'est appliqué.
 
 ### 4.3 B3 — Validation des adresses
 

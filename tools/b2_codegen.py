@@ -1556,6 +1556,228 @@ def builder_summary_lines(c21, compare):
     return [f"  {label}: not measured"]
 
 
+# --- Issue #32, comment 7278576962: the E and W lines of a codegen log, by fixed family ----
+#
+# log_families_lines classifies, read only, every E and W line of the log of a run:
+# - lines of the codegen category, by the message of the sources of ReXGlue v0.11.0 that
+#   wrote them, grouped by the phase of codegen; the six messages of D-024 first, by the
+#   strict recognition of address_compare;
+# - lines of the other categories of the SDK, by category;
+# - the rest: no family, or not a line of the log file sink.
+# For the messages of the code builder that name a target and a site, it also counts the
+# distinct targets, sites and pairs, kept in memory only. Counts and fixed names only.
+
+EW_FAMILIES = (
+    # (phase, family, message): the text of the line after its prefix, from the sources.
+    ("configuration", "configuration message", r"config .+"),
+    # config.cpp:102,110,196,512,515
+    ("configuration", "manifest message", r"manifest .+"),  # manifest.cpp:86
+    ("configuration", "invalid function key", r"Invalid function address key: .+"),
+    ("configuration", "invalid function entry",
+     r"Invalid \[functions\] entry at 0x[0-9A-F]{8}: .+|Function 0x[0-9A-F]{8}: .+"),
+    ("configuration", "other configuration table",
+     r"(Invalid|Missing|Empty) .*\[\[(invalid_instructions|switch_tables|midasm_hook)\]\].*"
+     r"|\[mmio\.\S+\] .+|Missing required field: file_path"),
+    ("registration", "exception frame size",
+     r"SEH function 0x[0-9A-F]{8}: (PrologLength=0, cannot determine frame size|could not "
+     r"determine frame size from prolog)"),  # phase_register.cpp:104,793
+    ("registration", "import", r"Invalid import format \(missing @\): .+|Cannot resolve "
+                               r"ordinal \d+ from .+"),  # phase_register.cpp:628,657
+    ("registration", "virtual table scanner", r"VTableScanner: \.rdata section not found"),
+    ("analysis", "configured entry", r"functions 0x[0-9A-F]{8} (is not a function entry point|"
+                                     r"outranked by \S+|size 0x[0-9A-F]+ split by \S+ entry "
+                                     r"point 0x[0-9A-F]{8})"),  # phase_validate.cpp:57-78
+    ("analysis", "function outside the code",
+     r"Analyze: (function 0x[0-9A-F]{8} not in any code region|no blocks found for function "
+     r"0x[0-9A-F]{8})"),  # phase_discover.cpp:78,94
+    ("analysis", "function without blocks", r"Function 0x[0-9A-F]{8} has no blocks, generating "
+                                            r"stub"),  # function_graph.cpp:398
+    ("analysis", "block without data", r"Block 0x[0-9A-F]{8} in function 0x[0-9A-F]{8} has no "
+                                       r"mapped data, skipping"),  # function_graph.cpp:590
+    ("analysis", "instruction not decoded", r"Unable to decode instruction [0-9A-F]+ at "
+                                            r"[0-9A-F]+|Unrecognized instruction at "
+                                            r"0x[0-9A-F]+: \S+"),  # function_graph.cpp:646,671
+    ("analysis", "runs off its end", r"0x[0-9A-F]{8} runs off its end into 0x[0-9A-F]{8}, "
+                                     r"which is not a function"),  # function_graph.cpp:736
+    ("analysis", "manual jump table to an entry",
+     r"discoverBlocks: manual jump table at bctr 0x[0-9A-F]{8} has target 0x[0-9A-F]{8} that "
+     r"is registered as a known function entry; dropping it"),  # function_scanner.cpp:680
+    ("analysis", "register block not routed",
+     r"0x[0-9A-F]{8} reaches the register block at 0x[0-9A-F]{8} through an instruction "
+     r"codegen cannot route, it stays a plain access"),  # function_graph.cpp:530
+    ("validation", "validation report",
+     r"Analyze: found \d+ errors|=== ANALYSIS ERRORS ===|\S.* \(\d+\):|  0x[0-9A-F]{8}"
+     r"( from 0x[0-9A-F]{8})?: .+|Total: \d+ errors"),  # phase_validate.cpp:195, analyze.cpp
+    ("validation", "continued by --force", r"Analysis errors for '.+' \(continuing due to "
+                                           r"--force\): .+"),  # project_recompiler.cpp:546
+    ("construction", "jump table target unresolved",
+     r"Jump target 0x[0-9A-F]{8} (unresolved|classified as function but not in graph) at "
+     r"bctr 0x[0-9A-F]{8}"),  # builder/control_flow.cpp:159,170
+    ("construction", "instruction not implemented", r"Unimplemented: \S+ at 0x[0-9A-F]{8}"),
+    # instruction_dispatch.cpp:572
+    ("construction", "branch outside the function", r"\S+ at [0-9A-F]+ branches outside "
+                                                    r"function to [0-9A-F]+"),
+    # builder/control_flow.cpp:30
+    ("writer", "shim without function", r"\[shim\] .+ at 0x[0-9A-F]{8} has no function, "
+                                        r"skipped"),  # codegen_writer.cpp:294
+    ("writer", "function larger than a file", r"Function 0x[0-9A-F]{8} is \d+ bytes, exceeds "
+                                              r"max_file_size_bytes \(\d+\)"),
+    # codegen_writer.cpp:355
+    ("writer", "write or delete failed", r"Failed to write .+|Failed to delete stale output .+"),
+    # codegen_writer.cpp:457,483
+    ("writer", "stamp, partition or template",
+     r"Ignoring malformed (partition sidecar|codegen stamp): .+|Could not read .+ for "
+     r"fingerprinting|Override (directory does not exist|file does not match a known template "
+     r"ID): .+"),  # output_partition.cpp:42, output_stamp.cpp:25,78, template_registry.cpp
+)
+EW_PATTERNS = tuple((phase, family, re.compile(message))
+                    for phase, family, message in EW_FAMILIES)
+EW_PHASES = ("configuration", "registration", "analysis", "validation",
+             "construction (D-024)", "construction", "writer")
+# The levels of the logger, by their letter (log_sink.cpp:93-95).
+LOG_LEVELS = ("T", "V", "D", "I", "W", "E", "C")
+SDK_CATEGORIES = ("rexglue", "codegen", "core", "system", "kernel", "xam", "title", "cpu",
+                  "filesystem", "apu", "gpu", "hid", "ui", "console")
+PAIR_FAMILIES = ("jump table target unresolved",)
+TWO_ADDRESSES = re.compile(r"0x([0-9A-F]{8})\D+0x([0-9A-F]{8})")
+
+
+def log_families(data, compare):
+    """The lines of a log by fixed family (see above): (counts, partial, incomplete).
+    `partial` says why the bytes are not the whole log; `incomplete`, why some lines could
+    not be classified (PR #42, review 7281023637, R01): a line in no form of the sink, a
+    level that is not one of the logger, an empty log."""
+    counts = {"E": 0, "W": 0, "C": 0, "other levels": 0, "other format": 0,
+              "unknown level": 0, "families": {}, "categories": {},
+              "no family": {"E": 0, "W": 0}, "pairs": {}}
+    partial, incomplete = [], []
+    if not data.endswith(b"\n"):
+        partial.append("last line cut")
+    raw = data.split(b"\n")
+    if raw and raw[-1] == b"":
+        raw.pop()
+    if not raw or not data.strip():
+        incomplete.append("empty log")
+    for item in raw:
+        try:
+            line = item.decode("utf-8").rstrip()
+        except UnicodeDecodeError:
+            if "not UTF-8" not in partial:
+                partial.append("not UTF-8")
+            line = item.decode("utf-8", "replace").rstrip()
+        match = compare.LOG_FILE_LINE.fullmatch(line)
+        if not match:
+            counts["other format"] += 1
+            continue
+        level, category, text = match.groups()
+        if level not in LOG_LEVELS:
+            counts["unknown level"] += 1
+            continue
+        if level == "C":
+            counts["C"] += 1
+            continue
+        if level not in ("E", "W"):
+            counts["other levels"] += 1
+            continue
+        counts[level] += 1
+        if category != "codegen":
+            name = category if category in SDK_CATEGORIES else "another category"
+            per = counts["categories"].setdefault(name, {"E": 0, "W": 0})
+            per[level] += 1
+            continue
+        strict = False
+        try:
+            family = compare.builder_line(line)
+            phase, strict = ("construction (D-024)", True) if family else (None, False)
+        except compare.Refused:
+            family, phase = "a builder message in an unexpected form", "construction (D-024)"
+        if not family and compare.BUILDER_NEAR.search(line) and not compare.FAILED_RUN.search(
+                line):
+            # Refused by C2.1 under D-024 (PR #41, review 7281022608, R01).
+            family, phase = "a line near a builder message", "construction (D-024)"
+        if not family:
+            found = next(((p, f) for p, f, pattern in EW_PATTERNS if pattern.fullmatch(text)),
+                         None)
+            if not found:
+                counts["no family"][level] += 1
+                continue
+            phase, family = found
+            strict = family in PAIR_FAMILIES
+        per = counts["families"].setdefault((phase, family), {"E": 0, "W": 0})
+        per[level] += 1
+        if strict:
+            # Only the lines of a strict family give address values: the target first,
+            # then the site, as integers (R02). An unexpected form or a near line gives none.
+            pair = TWO_ADDRESSES.search(text)
+            if pair:
+                counts["pairs"].setdefault(family, set()).add(
+                    (int(pair.group(1), 16), int(pair.group(2), 16)))
+    if counts["other format"]:
+        incomplete.append("lines in no form of the log")
+    if counts["unknown level"]:
+        incomplete.append("lines of an unknown level")
+    return counts, partial, incomplete
+
+
+def log_families_lines(compare, read):
+    """The section of diagnose, on `read`: (status, bytes, larger than the scan) of the log,
+    the very read the measure under D-024 used (R03). Counts and fixed names only."""
+    lines = ["log E and W lines: read only; the bytes of the log read for the measure under "
+             "D-024; an observation made now, not the record of the run; by the families of "
+             "the sources of ReXGlue v0.11.0; no line, address, name or value is shown"]
+    status, data, large = read
+    if status != "ok" or data is None:
+        return lines + [row("log", status)]
+    counts, partial, incomplete = log_families(data, compare)
+    if large:
+        partial.insert(0, "larger than the scan")
+    codegen = sum(v["E"] + v["W"] for v in counts["families"].values()) + sum(
+        counts["no family"].values())
+    others = sum(v["E"] + v["W"] for v in counts["categories"].values())
+    state = ("complete" if not partial and not incomplete else
+             "INCOMPLETE: " + ", ".join(partial + incomplete))
+    lines.append(row("E and W lines", f"E {counts['E']}, W {counts['W']}; codegen {codegen}, "
+                                      f"other categories {others}; {state}"))
+    lines.append(row("other lines", f"critical {counts['C']}, other levels "
+                                    f"{counts['other levels']}, unknown level "
+                                    f"{counts['unknown level']}, in no form of the log "
+                                    f"{counts['other format']}"))
+    for phase in EW_PHASES:
+        found = [(f, v) for (p, f), v in counts["families"].items() if p == phase]
+        order = ([f for f, _, _ in compare.BUILDER_FORMATS] +
+                 ["a builder message in an unexpected form", "a line near a builder message"]
+                 if phase == "construction (D-024)" else
+                 [f for p, f, _ in EW_FAMILIES if p == phase])
+        found.sort(key=lambda fv: order.index(fv[0]))
+        lines.append(row(phase, ", ".join(f"{f} E {v['E']} W {v['W']}" for f, v in found)
+                         or "none"))
+    lines.append(row("codegen, no family", f"E {counts['no family']['E']}, "
+                                           f"W {counts['no family']['W']}"))
+    lines.append(row("other categories", ", ".join(
+        f"{c} E {v['E']} W {v['W']}" for c, v in sorted(counts["categories"].items()))
+        or "none"))
+    pairs = counts["pairs"]
+    if pairs:
+        # Address values, not sites or targets: the module of a value is not known (R02).
+        targets = {t for found in pairs.values() for t, _ in found}
+        sites = {s for found in pairs.values() for _, s in found}
+        lines.append(row("address values, strict", f"target values {len(targets)}, site "
+                                                   f"values {len(sites)}, pairs of values "
+                                                   f"{len(set().union(*pairs.values()))}; "
+                                                   "modules not known"))
+        lines.append(row("pairs of values by family", ", ".join(
+            f"{f} {len(p)}" for f, p in sorted(pairs.items()))))
+        both = pairs.get("unresolved b", set()) & pairs.get(
+            "unresolved function, no call target", set())
+        lines.append(row("pairs in b and no call target",
+                         f"{len(both)} of {len(pairs.get('unresolved b', ()))} pairs of b; "
+                         "common values, neither an order nor a cause"))
+    if partial or incomplete:
+        lines.append("log E and W lines: the classification is incomplete; it classifies "
+                     "nothing for certain")
+    return lines
+
+
 # --- The decision of the c21 step, one function for the step and for its replay -------------
 #
 # c21_decision gives the facts and the findings of the c21 step from what the step reads:
@@ -3263,7 +3485,11 @@ def make_profile(engine, compare, project):
             now = codegen_diagnosis(folder, expected, compare.CODEGEN_SUMMARY,
                                     expected_names=names,
                                     exit_code=state.get("codegen_status"), raw=raw, meta=meta)
-            return lines + measure_now_lines(folder, state, compare, engine, now, raw, meta)
+            lines += measure_now_lines(folder, state, compare, engine, now, raw, meta)
+            # Comment 7278576962: the E and W lines by family, and the distinct targets and
+            # sites of the builder, read only.
+            return lines + log_families_lines(compare, raw.get("codegen.log",
+                                                                ("absent", None, False)))
 
         def correlation_lines(self, ctx, folder, state, facts):
             if facts["reason"] not in LOCATED_REASONS:
