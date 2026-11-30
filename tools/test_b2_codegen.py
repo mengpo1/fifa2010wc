@@ -2916,6 +2916,84 @@ class MeasureNowTest(DiagnoseFixture):
         self.assertTrue(self.measured_now(out).startswith("measured now on the kept run: met;"))
 
 
+class LogFamiliesTest(DiagnoseFixture):
+    """Comment 7278576962: the E and W lines of a log by the families of the sources, and the
+    distinct targets, sites and pairs of the builder; read only, counts and fixed names."""
+
+    NAMES = MeasureNowTest.NAMES
+    kept_run = MeasureNowTest.kept_run
+
+    def families(self, name):
+        with b1.RunFolder(os.path.join(self.logs, name)) as folder:
+            lines = b2.log_families_lines(folder, b2_compare)
+        text = "\n".join(lines) + "\n"
+        self.assert_undisclosed(text)
+        return text
+
+    def test_each_line_has_its_family(self):
+        lines = [sink_line(level, text) for level, text in BUILDER_SIX]
+        # The b and the call the builder emits right after it, at the same site.
+        lines += [sink_line("W", BUILDER_SIX[0][1]),
+                  sink_line("E", "Unresolved function 0x82000044 from 0x82000014 (no "
+                                 "CallTarget in FunctionNode)"),
+                  sink_line("E", "Jump target 0x82000060 unresolved at bctr 0x82000030"),
+                  sink_line("E", "Jump target 0x82000064 classified as function but not in "
+                                 "graph at bctr 0x82000030"),
+                  sink_line("W", "Unimplemented: vrlimi128 at 0x82000034"),
+                  sink_line("W", "bc at 82000038 branches outside function to 82000070"),
+                  sink_line("W", "functions 0x82000010 is not a function entry point"),
+                  sink_line("W", "SEH function 0x82000080: could not determine frame size "
+                                 "from prolog"),
+                  sink_line("E", "0x82000090 reaches the register block at 0x7FC80000 "
+                                 "through an instruction codegen cannot route, it stays a "
+                                 "plain access"),
+                  sink_line("W", "config the key x is deprecated"),
+                  sink_line("W", "[shim] memcpy at 0x820000A0 has no function, skipped"),
+                  sink_line("W", "a message of a later version"),
+                  sink_line("E", "an error of a later version"),
+                  sink_line("W", "No GPU recipient is attached", "core"),
+                  sink_line("E", "a module refused", "kernel"),
+                  sink_line("W", "something", "plugin"),
+                  sink_line("I", "Codegen summary: 718 written, 0 unchanged, 0 deleted, 0 "
+                                 "module(s) up to date", "rexglue")]
+        name = self.kept_run(lines)
+        out = self.families(name)
+        self.assert_lines(out, (
+            b2.row("E and W lines", "E 11, W 11; codegen 19, other categories 3; complete"),
+            b2.row("configuration", "configuration message E 0 W 1"),
+            b2.row("registration", "exception frame size E 0 W 1"),
+            b2.row("analysis", "configured entry E 0 W 1, register block not routed E 1 W 0"),
+            b2.row("validation", "none"),
+            b2.row("construction (D-024)", "unresolved b E 0 W 2, unresolved bl E 1 W 0, "
+                   "unresolved function E 1 W 0, unresolved function, no call target E 2 W 0, "
+                   "unresolved conditional branch, no call target E 1 W 0, unresolved "
+                   "conditional branch E 1 W 0"),
+            b2.row("construction", "jump table target unresolved E 2 W 0, instruction not "
+                   "implemented E 0 W 1, branch outside the function E 0 W 1"),
+            b2.row("writer", "shim without function E 0 W 1"),
+            b2.row("codegen, no family", "E 1, W 1"),
+            b2.row("other categories", "another category E 0 W 1, core E 0 W 1, kernel E 1 "
+                                       "W 0"),
+            # Six builder pairs, two of a jump table at one site; the call the builder
+            # emits after the b shares its pair.
+            b2.row("distinct, builder", "targets 8, sites 7, pairs 8"),
+            b2.row("b, then no call target", "pairs in both 1, of 1 b")))
+        # The diagnosis of the run shows the same section.
+        self.assertIn(b2.row("E and W lines", "E 11, W 11;"), self.diagnose(name))
+
+    def test_a_partial_or_absent_log_is_told(self):
+        name = self.kept_run([sink_line("E", BUILDER_SIX[1][1])])
+        path = os.path.join(self.logs, name, "codegen.log")
+        with open(path, "ab") as f:
+            f.write(b"\xff cut")
+        out = self.families(name)
+        self.assertIn("PARTIAL: last line cut, not UTF-8", out)
+        self.assertIn("log E and W lines: the counts are partial; they classify nothing for "
+                      "certain", out)
+        os.unlink(path)
+        self.assertIn(b2.row("log", "absent"), self.families(name))
+
+
 class RealSandboxTest(B2Fixture):
     def setUp(self):
         super().setUp()

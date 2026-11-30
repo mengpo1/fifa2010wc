@@ -939,7 +939,8 @@ in
           test_a_record_that_is_not_reproduced_is_not_measured \
           test_another_refusal_in_the_record_is_not_reproduced \
           test_a_log_refused_under_d024_stays_not_measured \
-          test_a_clean_kept_run_is_met_now
+          test_a_clean_kept_run_is_met_now \
+          test_each_line_has_its_family test_a_partial_or_absent_log_is_told
         cat "$out/sandbox-mode.txt"
         B=${b2-codegen}/bin/fifa2010wc-b2-codegen
         "$B" --help > "$out/help.txt"
@@ -1168,6 +1169,9 @@ in
         # its validation: not measured, and its report is left as it was.
         grep -q "^C2.1 under D-024: not measured now: .*the run did not return 0" \
           "$out/4-diagnose.txt" || { echo "diagnose measured C2.1 now"; exit 1; }
+        # Comment 7278576962: the E and W lines of the real log, by family, counts only.
+        grep -q "^  E and W lines  .* complete$" "$out/4-diagnose.txt" \
+          || { echo "diagnose lacks the E and W lines"; exit 1; }
         if grep -qE -e "/" -e "0x" -e "[0-9A-Fa-f]{8}" -e "xex|wc2010|game:" "$out/4-diagnose.txt"; then
           echo "diagnose showed a path, an address, a name or a value"; exit 1
         fi
