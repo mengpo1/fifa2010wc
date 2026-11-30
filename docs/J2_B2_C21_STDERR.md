@@ -155,7 +155,9 @@ R01 ; `measure_sequence`) :
 
 **Le résumé** :
 - `C2.1 measured (the validation of every module known from a complete stderr): yes|no,
-  N of M modules` ;
+  N of M modules`. Depuis D-024, cette ligne s'intitule `validation measured (D-023, …)`,
+  et une ligne `C2.1 measured` distincte exige aussi le compte complet des messages du
+  constructeur (`J2_B2_C21_BUILDER.md` §4) ;
 - mesuré : `expected 0, found N: match|DIFFERS`, comme avant ;
 - en partie mesuré, avec des erreurs : `expected 0, found at least N in K of M modules:
   DIFFERS` ;

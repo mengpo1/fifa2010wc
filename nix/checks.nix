@@ -939,7 +939,12 @@ in
           test_a_record_that_is_not_reproduced_is_not_measured \
           test_another_refusal_in_the_record_is_not_reproduced \
           test_a_log_refused_under_d024_stays_not_measured \
-          test_a_clean_kept_run_is_met_now
+          test_a_clean_kept_run_is_met_now \
+          test_a_stopped_write_keeps_what_it_saw_as_a_minimum \
+          test_messages_read_before_a_refusal_stay_a_minimum \
+          test_a_record_under_d024_is_replayed_with_d024 \
+          test_an_invalid_or_contradictory_record_is_not_measured \
+          test_outputs_changed_between_the_reads_are_not_measured
         cat "$out/sandbox-mode.txt"
         B=${b2-codegen}/bin/fifa2010wc-b2-codegen
         "$B" --help > "$out/help.txt"
@@ -1105,9 +1110,10 @@ in
                     "codegen exit status: expected 0, found 1: DIFFERS" \
                     "codegen-reason       ok                codegen_reason entry-load, codegen_stage modules, failure_line one, complete, stderr_sequence consistent" \
                     "codegen reason (stderr): entry-load, stage modules, Failed line one, complete" \
-                    "c21                  finding           modules_measured 0, c21_measured False, builder_measured False, builder_messages 0, builder_unresolved_b 0, builder_unresolved_bl 0, builder_unresolved_function 0, builder_unresolved_function_no_call_target 0, builder_unresolved_conditional_branch_no_call_target 0, builder_unresolved_conditional_branch 0, c21_met False" \
+                    "c21                  finding           modules_measured 0, validation_measured False, builder_measured False, c21_measured False, c21_met False" \
                     "finding c21-not-measured (x1)" \
-                    "C2.1 measured (the validation of every module known from a complete stderr): no, 0 of 2 modules" \
+                    "validation measured (D-023, every module known from a complete stderr): no, 0 of 2 modules" \
+                    "C2.1 measured (the validation, D-023, and every message of the code builder, D-024): no" \
                     "unresolved calls: not measured" \
                     "millicode errors: not measured" \
                     "diagnostics on configured entries: not measured" \
@@ -1351,7 +1357,8 @@ in
              test_formats_near_the_six_are_refused \
              test_a_failed_validation_with_them_is_inconsistent \
              test_an_incomplete_log_is_still_refused \
-             test_they_coexist_with_diagnostics_and_a_failed_write; do
+             test_they_coexist_with_diagnostics_and_a_failed_write \
+             test_other_messages_of_the_sources_are_not_taken_for_them; do
       grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
     done
 
