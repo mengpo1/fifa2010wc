@@ -12,6 +12,10 @@ in an overlay of the private test configuration:
                                seed { name = "sub_<address>" } for each target not configured
                                yet to config/autofix/<module>.toml; name that file last in the
                                module's includes of the private manifest
+  seed --analysis <B2 run>     the same, from the analysis errors logs/<run>/codegen.log holds
+                               (`UnresolvedCall`, a target in no function): a run that fails
+                               that way writes nothing, and a start at each target gives it
+                               one. A millicode error is refused, never seeded (M-1, D-023)
   seed --build-log <log>       the same, from the diagnostics of a host build (D-025, lot 2)
                                under logs/, in place of a run's log: a `use of undeclared label
                                'loc_<address>'` of clang names a target codegen branched to
@@ -30,7 +34,7 @@ manifest is changed under the common lock of M-1. The output holds counts and fi
 address, name or path of the private folder.
 
 Usage: b2_autofix.py --private <WC2010_PRIVATE_DIR> seed (--run <run> |
-       --build-log <folder>/<file>) [--dry-run]
+       --analysis <run> | --build-log <folder>/<file>) [--dry-run]
        b2_autofix.py --private <WC2010_PRIVATE_DIR> bound --build-log <folder>/<file>
        [--dry-run]
 """
@@ -61,6 +65,8 @@ LABEL_FAMILY = "undeclared label"
 LABEL_LINE = re.compile(
     r"^[^\s:]+\.cpp:\d+:\d+: error: use of undeclared label 'loc_([0-9A-F]{8})'$")
 LABEL_NEAR = re.compile(r"undeclared label")
+ANALYSIS_LINE = re.compile(r"^ {2}0x([0-9A-F]{8}) from 0x([0-9A-F]{8}): (.+)$")
+ANALYSIS_NEAR = re.compile(r"in no function|no CallEdge|millicode run")
 BUILD_LOG = re.compile(r"[\w.-]+/[\w.-]+\.log")
 PCH_DEFINE = re.compile(r"^#define REX_(CODE_BASE|CODE_SIZE) (0x[0-9A-Fa-f]+)ull$", re.M)
 INCLUDES_LINE = re.compile(r"^(\s*)includes\s*=\s*(\[.*\])\s*$")
@@ -90,6 +96,33 @@ def builder_targets(data):
             continue
         text = compare.LOG_FILE_LINE.match(line).group(3)
         found[family].append(int(ADDRESS.search(text).group(1), 16))
+    return found, skipped
+
+
+def analysis_targets(data):
+    """({family: [target, ...]}, skipped) of the analysis errors of a codegen.log, each line
+    read strictly: the line of the log file sink at the error level of the codegen category,
+    the header of AnalysisErrorLog::PrintReport (`  0xTARGET from 0xSITE: `), one of the
+    patterns of address_compare (ERRORS) on the rest, and the same two addresses in both. A
+    millicode error is refused: its entries belong to M-1 (D-023), not to a start seed."""
+    found = {kind: [] for kind, _ in compare.ERRORS}
+    skipped = 0
+    for line in data.decode("utf-8", "replace").splitlines():
+        prefix = compare.LOG_FILE_LINE.match(line)
+        header = ANALYSIS_LINE.match(prefix.group(3)) if prefix else None
+        if not header or prefix.group(1) != "E" or prefix.group(2) != "codegen":
+            skipped += bool(ANALYSIS_NEAR.search(line))
+            continue
+        target, site, rest = int(header.group(1), 16), int(header.group(2), 16), header.group(3)
+        for kind, pattern in compare.ERRORS:
+            match = pattern.fullmatch(rest)
+            if match and (int(match.group(1), 16), int(match.group(2), 16)) == (target, site):
+                if kind == "millicode":
+                    raise Refused("an analysis error is a millicode error: M-1 territory")
+                found[kind].append(target)
+                break
+        else:
+            skipped += 1
     return found, skipped
 
 
@@ -261,16 +294,23 @@ def with_lock(private, action):
         os.close(root_fd)
 
 
-def seed_targets(private, run, build_log):
+def run_log(private, run):
+    """The bytes of logs/<run>/codegen.log, the run named as a B2 run folder."""
+    if not re.fullmatch(r"b2-run-\d{8}T\d{6}Z(?:-\d{1,2})?", run):
+        raise Refused("the run is not a B2 run folder name")
+    return read_private(private, "logs", run, "codegen.log", limit=MAX_LOG)
+
+
+def seed_targets(private, run, build_log, analysis=None):
     """({family: [target, ...]}, skipped, what the first line of the output counts) of the one
-    source named, a run's codegen.log or a host build log under logs/."""
-    if (run is None) == (build_log is None):
-        raise Refused("name one source: --run or --build-log")
+    source named: the builder messages or the analysis errors of a run's codegen.log, or the
+    diagnostics of a host build log under logs/."""
+    if sum(source is not None for source in (run, build_log, analysis)) != 1:
+        raise Refused("name one source: --run, --analysis or --build-log")
     if run is not None:
-        if not re.fullmatch(r"b2-run-\d{8}T\d{6}Z(?:-\d{1,2})?", run):
-            raise Refused("the run is not a B2 run folder name")
-        data = read_private(private, "logs", run, "codegen.log", limit=MAX_LOG)
-        return builder_targets(data) + ("builder messages",)
+        return builder_targets(run_log(private, run)) + ("builder messages",)
+    if analysis is not None:
+        return analysis_targets(run_log(private, analysis)) + ("analysis errors",)
     if not BUILD_LOG.fullmatch(build_log) or ".." in build_log.split("/"):
         raise Refused("the build log is not <folder>/<file>.log under logs/")
     folder, name = build_log.split("/")
@@ -300,7 +340,7 @@ def enclosing(starts, target):
     return starts[index - 1] if index else None
 
 
-def bound(private, build_log, dry_run=False):
+def bound(private, build_log, dry_run=False):  # noqa: C901 - one plan per binary
     """Add an exclusive end at each `undeclared label` target to the function it falls in. The
     target is itself a configured start (codegen analysed the function past it, so its branch
     became a goto to a block that is not one); cutting the function there turns that branch
@@ -364,8 +404,8 @@ def write_plans(private, text, plans):
     return apply
 
 
-def seed(private, run=None, build_log=None, dry_run=False):
-    targets, skipped, counted = seed_targets(private, run, build_log)
+def seed(private, run=None, build_log=None, dry_run=False, analysis=None):
+    targets, skipped, counted = seed_targets(private, run, build_log, analysis)
     binaries, text = manifest_binaries(private)
     ranges = [code_range(private, b) for _, _, b in binaries]
     wanted_by_module, grouping = by_module(targets, ranges)
@@ -421,6 +461,7 @@ def main(argv):
                                       "the diagnostics of a host build")
     source = one.add_mutually_exclusive_group(required=True)
     source.add_argument("--run", help="the B2 run folder, under logs/")
+    source.add_argument("--analysis", help="the B2 run folder whose analysis errors to seed")
     source.add_argument("--build-log", help="a host build log, <folder>/<file>.log under logs/")
     one.add_argument("--dry-run", action="store_true")
     two = sub.add_parser("bound", help="bound the function of each undeclared label of a "
@@ -436,7 +477,7 @@ def main(argv):
         return 2
     try:
         if args.command == "seed":
-            lines = seed(args.private, args.run, args.build_log, args.dry_run)
+            lines = seed(args.private, args.run, args.build_log, args.dry_run, args.analysis)
         elif args.command == "bound":
             lines = bound(args.private, args.build_log, args.dry_run)
         elif args.command == "status":

@@ -37,6 +37,12 @@ def diagnostic(unit, address, line=10, column=5):
             f"error: use of undeclared label 'loc_{address:08X}'")
 
 
+def analysis_error(target, site, body=None):
+    """A line of AnalysisErrorLog::PrintReport, as the log file sink writes it."""
+    body = body or f"b 0x{target:08X} from 0x{site:08X} has a target in no function"
+    return sink("E", f"  0x{target:08X} from 0x{site:08X}: {body}")
+
+
 def includes(values):
     return "includes = [" + ", ".join(f'"{v}"' for v in values) + "]"
 
@@ -231,6 +237,37 @@ class AutofixTest(unittest.TestCase):
         module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
         self.assertEqual(sorted(module["functions"]), ["0x82100500", "0x82100700"])
 
+    def test_seed_from_the_analysis_errors_of_a_run(self):
+        self.log([
+            analysis_error(0x82000500, 0x82000510),
+            analysis_error(0x82100A00, 0x82100A10),
+            analysis_error(0x82100A00, 0x82100A20),  # the same target, another site
+            sink("E", "  0x82100B00 from 0x82100B10: b has a target in no function"),  # near
+            sink("I", "  0x82100C00 from 0x82100C10: b 0x82100C00 from 0x82100C10 has a "
+                      "target in no function"),  # near, not at the error level
+        ])
+        text = "\n".join(autofix.seed(self.private, analysis=RUN))
+        self.assertIn("analysis errors read: 3", text)
+        self.assertIn("lines near them in another form, not read: 2", text)
+        self.assertIn("unresolved_call: 3", text)
+        self.assertIn("millicode: 0", text)
+        self.assertIn("[entrypoint]: 1 distinct targets, 0 already configured, 1 seeds added",
+                      text)
+        self.assertIn("[[modules]] #0: 1 distinct targets, 0 already configured, 1 seeds added",
+                      text)
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(module, {"functions": {"0x82100A00": {"name": "sub_82100A00"}}})
+        self.assertNotRegex(text, r"0x[0-9A-Fa-f]{8}|sub_|loc_")
+
+    def test_a_millicode_analysis_error_is_refused(self):
+        self.log([analysis_error(0x82100A00, 0x82100A10,
+                                 "b 0x82100A00 from 0x82100A10 is inside a millicode run, "
+                                 "off its entries")])
+        with self.assertRaises(autofix.Refused):
+            autofix.seed(self.private, analysis=RUN)
+        self.assertFalse(os.path.exists(os.path.join(self.private, "project", "config",
+                                                     "autofix")))
+
     def test_bound_cuts_the_function_an_undeclared_label_falls_in(self):
         log = self.build_log([diagnostic(27, 0x82100A00)])
         text = "\n".join(autofix.bound(self.private, log))
@@ -289,6 +326,8 @@ class AutofixTest(unittest.TestCase):
             autofix.seed(self.private)
         with self.assertRaises(autofix.Refused):
             autofix.seed(self.private, RUN, f"{BUILD}/build1.log")
+        with self.assertRaises(autofix.Refused):
+            autofix.seed(self.private, RUN, analysis=RUN)
 
     def test_an_output_folder_without_its_code_range_refuses(self):
         os.remove(os.path.join(self.private, "generated", "fifadllzf", "fifadllzf_pch.h"))
