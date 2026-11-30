@@ -133,7 +133,16 @@ Une incohérence de la validation n'est jamais masquée :
 
 ### 4.3 Pas de zéro non mesuré, et des minimums gardés (R03)
 
-- **Compte complet** : les six familles sont données, zéros compris
+> Seconde revue : [PR #41, commentaire 7281927408](https://github.com/mengpo1/fifa2010wc/pull/41#issuecomment-7281927408),
+> point 2.
+
+- **Les comptes de la validation** suivent la même règle :
+  - validation prouvée : le groupe entier (`unresolved_calls`, `millicode_errors`,
+    `config_errors`, `entry_diagnostics`, `validation_failed`), zéros compris ;
+  - sinon, seules les valeurs vues, comme minimums (`unresolved_calls_at_least`,
+    `millicode_errors_at_least`, `config_errors_at_least`, et `validation_failed` s'il est
+    vrai). Jamais un zéro.
+- **Compte complet du constructeur** : les six familles sont données, zéros compris
   (`builder_messages`, `builder_unresolved_b`…).
 - **Compte incomplet** : aucun zéro par famille, ni dans le résumé, ni dans les faits.
   - Seules les familles vues sont données, comme minimums : `builder_messages_at_least`,
@@ -178,24 +187,41 @@ Elle ne mesure que si les sorties lues aujourd'hui redonnent la décision de l'e
   - après la mesure, aucun des trois ne doit avoir changé d'identité. Sinon :
     `… changed while it was read` ;
 - **les dates** : le journal et stderr n'ont pas été modifiés après le rapport ;
-- **un historique typé et cohérent** :
+- **un historique typé et conforme au profil de sa version** (seconde revue, point 1) :
   - chaque fait de `c21` a son type ; les faits obligatoires sont là ; les constats sont
     connus. Sinon : `invalid` ;
-  - les faits ne se contredisent pas : atteint sans être mesuré ; refus avec des
-    comptes ; comptes du constructeur incohérents ; zéros d'un compte non mesuré. Sinon :
-    `contradictory` ;
-  - un historique d'avant D-024 se distingue d'un historique sous D-024 ;
-- **la décision de l'essai, redonnée par son propre parseur** (sans ou avec D-024, selon
-  l'historique) : le même refus, mot pour mot, ou les mêmes comptes.
-  - **Un compte absent n'est jamais lu comme un zéro.** `c21` n'omet les comptes que
-    lorsqu'aucun module n'est mesuré et que rien n'est trouvé, et c'est vérifié comme tel.
+  - le profil est vérifié. Sinon : `contradictory`. Il exige :
+    - un seul constat, sauf si C2.1 est atteint ;
+    - atteint seulement s'il est mesuré, sans aucun compte positif ;
+    - un refus sans mesure ni compte ;
+    - le groupe des comptes de la validation entier, ou absent quand le profil le veut ;
+    - pas de zéro d'un compte non mesuré ;
+    - les comptes du constructeur entiers et cohérents, ou des minimums ;
+    - `c21_measured` égal à « validation et constructeur mesurés » ;
+    - `c21-not-met` et `c21-not-measured` à leur place ;
+  - un historique d'avant D-024 (l'étape `c21` de la PR #39) se distingue d'un historique
+    sous D-024 ;
+- **la décision de l'essai refaite par ses propres règles** :
+  - `c21_decision` est la fonction même de l'étape `c21` de cet outil. Elle garde aussi
+    les règles d'avant D-024, pour rejouer ces historiques ;
+  - elle refait la décision à partir du code de sortie, de la validation lue sur stderr
+    et du parseur de la version de l'historique ;
+  - la décision refaite est comparée **fait par fait et constat par constat**, booléens,
+    `entry_diagnostics` et détail du constat compris. Sinon : `the decision of the report
+    is not given again by its own rules` ;
+  - **un compte absent n'est jamais lu comme un zéro** : la décision refaite dit s'il doit
+    être absent ;
+- **le code de sortie réel** : celui de l'étape `codegen` du rapport est celui de l'état de
+  l'essai ;
 - **le diagnostic de stderr**, refait, redonne les faits gardés : `codegen-reason`, et les
   modules mesurés par `c21` ;
 - **le code de sortie** est connu et vaut 0, et la validation de chaque module est
   prouvée.
 
-Sinon, C2.1 reste **non mesuré aujourd'hui**, avec ses raisons en mots fixes, et les
-messages vus sont un minimum.
+Sinon, C2.1 reste **non mesuré aujourd'hui**, avec ses raisons en mots fixes.
+- **Les messages vus sont un minimum.**
+- **Les erreurs de validation vues** sont données comme minimums (`validation errors seen
+  now: at least …`), ou `none seen; not measured`. Jamais un zéro (point 2).
 - **Aucun fait de l'historique n'est recopié dans la sortie** : seulement des mots fixes
   (`measured`, `not met`, `before D-024`, `invalid`, `contradictory`…) et des nombres.
 - **Aucune empreinte** du journal ni de stderr n'a été gardée par l'essai. Même mesurée,
@@ -265,7 +291,7 @@ B="$(nix build --no-link --print-out-paths .#b2-codegen)/bin/fifa2010wc-b2-codeg
   - un journal incomplet : dernière ligne coupée, sans `Codegen summary`, non UTF-8 ;
   - leur coexistence avec des diagnostics d'entrées, et après un échec d'écriture.
 - **`tools/test_b2_codegen.py`** (exigés par `b2-codegen-selftest`) :
-  - **`BuilderRunTest`** (6 essais) :
+  - **`BuilderRunTest`** (7 essais) :
     - un `run` dont la validation est mesurée et le journal porte les six messages :
       C2.1 mesuré, non atteint, comptes par famille, rien de privé dans le résumé ;
     - sans message, un zéro mesuré et C2.1 atteint ;
@@ -274,11 +300,13 @@ B="$(nix build --no-link --print-out-paths .#b2-codegen)/bin/fifa2010wc-b2-codeg
       messages vus comme minimums, aucun zéro par famille dans les faits ;
     - **des messages lus avant un refus (R03)** : gardés comme minimums, le journal
       refusé ;
+    - **une validation incomplète (seconde revue, point 2)** : des minimums dans les faits,
+      aucun zéro ;
     - un échec de validation avec eux : journal refusé.
 
     `RunTest.test_a_failure_after_the_validation_is_measured` est mis à jour : une écriture
     qui échoue mesure la validation, pas C2.1 (`c21-not-measured`).
-  - **`MeasureNowTest`** (8 essais) :
+  - **`MeasureNowTest`** (10 essais) :
     - la mesure d'aujourd'hui, distincte du rapport, qui n'est pas réécrit ;
     - non mesurée si le journal a changé après le rapport, si le diagnostic de stderr ou
       les modules diffèrent, si stderr est coupé, s'il n'y a pas d'étape `c21`, si le code
@@ -290,6 +318,14 @@ B="$(nix build --no-link --print-out-paths .#b2-codegen)/bin/fifa2010wc-b2-codeg
       l'historique ;
     - **une substitution entre les lectures (R02)** : le journal, stderr ou le rapport
       remplacés ;
+    - **la décision complète rejouée (seconde revue, point 1)** :
+      - atteint avec un compte positif, sous D-024 et avant ;
+      - groupes partiels de faits ;
+      - zéro de validation sans sa mesure ;
+      - verdict « non mesuré » contredit par la preuve ;
+      - code de sortie divergent ;
+    - **pas de zéro de validation sans sa mesure (point 2)** : aucune erreur vue, ou des
+      minimums ;
     - un journal refusé même avec D-024 ;
     - un run propre, atteint aujourd'hui.
 - **Sur le vrai `codegen`**, qui échoue avant la validation, `b2-codegen-selftest` vérifie :

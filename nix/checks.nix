@@ -944,7 +944,10 @@ in
           test_messages_read_before_a_refusal_stay_a_minimum \
           test_a_record_under_d024_is_replayed_with_d024 \
           test_an_invalid_or_contradictory_record_is_not_measured \
-          test_outputs_changed_between_the_reads_are_not_measured
+          test_outputs_changed_between_the_reads_are_not_measured \
+          test_the_whole_decision_of_the_record_is_replayed \
+          test_no_zero_of_the_validation_without_its_measure \
+          test_an_incomplete_validation_records_minimums_only
         cat "$out/sandbox-mode.txt"
         B=${b2-codegen}/bin/fifa2010wc-b2-codegen
         "$B" --help > "$out/help.txt"
