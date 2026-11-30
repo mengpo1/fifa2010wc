@@ -129,6 +129,14 @@ BUILDER_MESSAGES = tuple((family, level, re.compile(message))
                          for family, level, message in BUILDER_FORMATS)
 LOG_FILE_LINE = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} ([A-Z]) (\S+) +t\d{5,} (.*)")
 BUILDER_PREFIX = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} [EW] codegen {4}t\d{5,} ")
+# A line near one of the six (PR #41, review 7281022608, R01): their words in any case or
+# spacing, whatever the addresses or the prefix. With D-024 such a line is refused unless
+# it is exactly one of the six; SUSPECT alone needs " from 0x" and eight digits. It cannot
+# match the other messages of the sources: "UnresolvedCall (N):" (analyze.cpp:116),
+# "N unresolved calls" (phase_validate.cpp:198), "Jump target ... unresolved at bctr"
+# (builder/control_flow.cpp:170).
+BUILDER_NEAR = re.compile(r"(?i)\bunresolved\W+(?:b\w*|function|conditional|target|call)\b"
+                          r"|no\W*call\W*target|functionnode")
 
 
 def builder_line(line):
@@ -241,6 +249,9 @@ def parse_log(path, completed=False, stderr_summary=None, data=None, builder=Non
             if family:
                 builder[family] += 1
                 continue
+            if BUILDER_NEAR.search(line) and not FAILED_RUN.search(line):
+                raise Refused(f"{path}:{number}: a line near a message of the code builder, "
+                              "in no pinned form")
         summary = FAILED_RUN.search(line)
         if summary:
             counts = (int(summary.group(1)), int(summary.group(2)))

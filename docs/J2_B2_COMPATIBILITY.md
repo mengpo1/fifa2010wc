@@ -273,10 +273,12 @@ l'inventaire est une preuve, après coup, de ce qu'il a permis. Il ne détecte p
 - **Les six messages du constructeur de code** (D-024, `J2_B2_C21_BUILDER.md`), écrits
   après une validation réussie :
   - ils sont reconnus strictement (forme de ligne, catégorie, niveau épinglé, texte
-    entier) ;
+    entier) ; une ligne proche est refusée ;
   - ils sont comptés à part de la validation, par famille ;
   - chacun bloque C2.1 ; leur présence avec un échec de validation rend le journal
-    incohérent, donc refusé.
+    incohérent, donc refusé ;
+  - **C2.1 n'est mesuré que si la validation l'est et que leur compte est complet** :
+    code 0, tous les modules écrits. Une écriture arrêtée mesure la validation, pas C2.1.
 - Le résumé « Validation failed » que ReXGlue écrit sur stderr seulement tient lieu de
   celui que le journal n'a pas ; les erreurs du journal doivent concorder avec lui (S-3).
 - La raison de l'échec est lue sur stderr, par identifiant fixe (S-1, étape

@@ -156,7 +156,8 @@ Les 29 E et 93 W ne sont rangées dans aucune famille par le diagnostic actuel.
 La section `log E and W lines` de `diagnose` (`log_families_lines`) :
 - **classe chaque ligne E et W** du journal :
   - pour la catégorie `codegen`, par la famille des sources (§3), groupée par phase. Les
-    six de D-024 passent par la reconnaissance stricte du comparateur ;
+    six de D-024 passent par la reconnaissance stricte du comparateur ; une ligne proche
+    d'eux, que C2.1 refuse (revue 7281022608 de la PR #41, R01), a sa propre famille ;
   - pour les autres catégories du SDK, par catégorie ; toute autre catégorie reste sans
     nom ;
   - le reste : `codegen, no family`, compté par niveau ;

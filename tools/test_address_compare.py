@@ -587,22 +587,50 @@ class BuilderTests(Folder):
                 (sink_line("I", text), "unexpected form"),
                 (sink_line("E", text, category="system"), "unexpected form"),
                 (sink_line("E", text).replace("codegen    ", "codegen "), "unexpected form"),
-                (sink_line("E", text, thread="t1"), "unknown format"),
-                ("[2026-11-29 19:42:08.123] [codegen] [error] " + text, "unknown format"),
-                (text, "unknown format")):
+                (sink_line("E", text, thread="t1"), "near a message of the code builder"),
+                ("[2026-11-29 19:42:08.123] [codegen] [error] " + text,
+                 "near a message of the code builder"),
+                (text, "near a message of the code builder")):
             with self.subTest(line=line):
                 self.refused([line], words)
 
     def test_formats_near_the_six_are_refused(self):
-        for text in ("Unresolved bl target 0x8C01008 from 0x8C010004",
-                     "Unresolved bl target 0x8c010080 from 0x8C010004",
-                     "Unresolved bl target 0x8C010080 from 0x8C010004 (no CallTarget)",
-                     "Unresolved blr target 0x8C010080 from 0x8C010004",
-                     "Unresolved function 0x8C0100C0 from 0x8C010008 (no CallTarget)",
-                     "Unresolved conditional branch to 0x8C010080 from 0x8C010014 now",
-                     "Unresolved branch to 0x8C010080 from 0x8C010014"):
-            with self.subTest(text=text):
-                self.refused([sink_line("E", text)], "unknown format")
+        # PR #41, review 7281022608, R01: in a whole log after an exit status 0, a line near
+        # the six is refused, even without " from 0x" and eight digits, which SUSPECT needs.
+        near = ("Unresolved bl target 0x8C01008 from 0x8C010004",
+                "Unresolved bl target 0x8c010080 from 0x8C010004",
+                "Unresolved bl target 0x8C010080 from 0x8C010004 (no CallTarget)",
+                "Unresolved blr target 0x8C010080 from 0x8C010004",
+                "Unresolved function 0x8C0100C0 from 0x8C010008 (no CallTarget)",
+                "Unresolved conditional branch to 0x8C010080 from 0x8C014 now",
+                "Unresolved bl target 0x8C010080",
+                "Unresolved b target 0x8C01004G from 0x8C010000",
+                "unresolved  FUNCTION 0x8C0100C0 from 0x8C010008",
+                "Unresolved function 0x8C0100C0 from 0x8C010008 (no CallTarget in FunctionNo",
+                "the builder found no call target at 0x8C010008",
+                "Unresolved branch to 0x8C010080 from 0x8C010014")
+        for text in near:
+            for line in (sink_line("E", text), sink_line("W", text, category="system"),
+                         "[2026-11-29 19:42:08.123] [codegen] [error] " + text, text):
+                with self.subTest(line=line):
+                    self.refused([line], "near a message of the code builder")
+        # Before D-024, the same lines are read as they always were.
+        data = (sink_line("E", near[6]) + "\n" + sink_line("I", SUMMARY) + "\n").encode()
+        self.assertEqual(ac.parse_log("codegen.log", completed=True, data=data),
+                         ({}, [], False))
+
+    def test_other_messages_of_the_sources_are_not_taken_for_them(self):
+        # The messages of the sources that hold "unresolved" are not near the six.
+        failed = "Validation failed: 1 unresolved calls, 0 millicode errors"
+        error = "  bl 0x8C010080 from 0x8C010004 has a target in no function"
+        result, builder = self.parse([sink_line("E", failed), sink_line("E", "UnresolvedCall (1):"),
+                                      sink_line("E", error)], completed=False)
+        self.assertEqual((len(result[1]), result[2], sum(builder.values())), (1, True, 0))
+        result, builder = self.parse([
+            sink_line("E", "Jump target 0x8C010080 unresolved at bctr 0x8C010004"),
+            sink_line("E", "Jump target 0x8C010084 classified as function but not in graph at "
+                           "bctr 0x8C010004")])
+        self.assertEqual((result, sum(builder.values())), (({}, [], False), 0))
 
     def test_a_failed_validation_with_them_is_inconsistent(self):
         failed = "Validation failed: 1 unresolved calls, 0 millicode errors"
