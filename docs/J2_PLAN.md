@@ -422,6 +422,16 @@ décision explicite) :
   Diagnostic rétrospectif en lecture seule, en catégories fixes, sans changement du garde
   ni des règles : `J2_B2_RUN2_DIAGNOSIS.md`. Aucun essai n'est autorisé ; PB-2 n'est pas
   franchi.
+- **C2.1 et le constructeur de code** (2026-11-30, D-024, option B) :
+  - le diagnostic réel a reproduit le refus du journal sur une ligne du constructeur de
+    code ; le journal en porte 1 801 ;
+  - les six messages du constructeur sont désormais reconnus strictement, comptés à part
+    et bloquants ;
+  - `diagnose` mesure C2.1 aujourd'hui, en lecture seule, sur le run gardé, à part de son
+    rapport (`J2_B2_C21_BUILDER.md`).
+
+  Les 662 constats du postflight restent ouverts, et analysés séparément. Aucun essai
+  n'est autorisé ; PB-2 n'est pas franchi.
 
 ### 4.3 B3 — Validation des adresses
 

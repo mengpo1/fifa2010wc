@@ -28,8 +28,8 @@ extraits à B1, avec la configuration du projet A comme **simple entrée de test
   du code du jeu : il reste privé (D-007).
 
 **Critères** :
-- **C2.1** : 0 `UnresolvedCall`, 0 erreur de validation, lus dans un journal complet
-  (§6.1, §6.2) ;
+- **C2.1** : 0 `UnresolvedCall`, 0 erreur de validation, 0 message du constructeur de
+  code (D-024), lus dans un journal complet (§6.1, §6.2) ;
 - **complétude de la génération**, distincte de C2.1 : chaque module a ses sorties, toutes
   présentes, et rien d'autre (§6.3) ;
 - **contrôles ciblés** : `setjmp` et `longjmp`, sites des correctifs du jeu, par la
@@ -269,7 +269,16 @@ l'inventaire est une preuve, après coup, de ce qu'il a permis. Il ne détecte p
   mesuré. Le journal analysé est celui qu'a lu le diagnostic, octet pour octet.
 - **C2.1 est atteint** s'il est mesuré, si `codegen` sort avec 0, si le journal est
   complet (§6.2), sans « Validation failed », sans erreur d'analyse ni erreur de
-  configuration.
+  configuration, et sans aucun des six messages du constructeur de code (D-024).
+- **Les six messages du constructeur de code** (D-024, `J2_B2_C21_BUILDER.md`), écrits
+  après une validation réussie :
+  - ils sont reconnus strictement (forme de ligne, catégorie, niveau épinglé, texte
+    entier) ; une ligne proche est refusée ;
+  - ils sont comptés à part de la validation, par famille ;
+  - chacun bloque C2.1 ; leur présence avec un échec de validation rend le journal
+    incohérent, donc refusé ;
+  - **C2.1 n'est mesuré que si la validation l'est et que leur compte est complet** :
+    code 0, tous les modules écrits. Une écriture arrêtée mesure la validation, pas C2.1.
 - Le résumé « Validation failed » que ReXGlue écrit sur stderr seulement tient lieu de
   celui que le journal n'a pas ; les erreurs du journal doivent concorder avec lui (S-3).
 - La raison de l'échec est lue sur stderr, par identifiant fixe (S-1, étape

@@ -930,7 +930,24 @@ in
           test_a_refusal_is_not_reproduced_without_the_same_record \
           test_a_global_refusal_comes_before_the_lines \
           test_a_log_larger_than_the_scan_is_partial \
-          test_an_unreadable_log_reproduces_nothing
+          test_an_unreadable_log_reproduces_nothing \
+          test_messages_of_the_builder_block_c21_after_a_measured_validation \
+          test_without_them_the_count_is_a_measured_zero \
+          test_a_validation_not_proved_keeps_them_a_lower_bound \
+          test_with_a_failed_validation_the_log_is_refused \
+          test_the_kept_run_is_measured_now_apart_from_its_report \
+          test_a_record_that_is_not_reproduced_is_not_measured \
+          test_another_refusal_in_the_record_is_not_reproduced \
+          test_a_log_refused_under_d024_stays_not_measured \
+          test_a_clean_kept_run_is_met_now \
+          test_a_stopped_write_keeps_what_it_saw_as_a_minimum \
+          test_messages_read_before_a_refusal_stay_a_minimum \
+          test_a_record_under_d024_is_replayed_with_d024 \
+          test_an_invalid_or_contradictory_record_is_not_measured \
+          test_outputs_changed_between_the_reads_are_not_measured \
+          test_the_whole_decision_of_the_record_is_replayed \
+          test_no_zero_of_the_validation_without_its_measure \
+          test_an_incomplete_validation_records_minimums_only
         cat "$out/sandbox-mode.txt"
         B=${b2-codegen}/bin/fifa2010wc-b2-codegen
         "$B" --help > "$out/help.txt"
@@ -1096,12 +1113,14 @@ in
                     "codegen exit status: expected 0, found 1: DIFFERS" \
                     "codegen-reason       ok                codegen_reason entry-load, codegen_stage modules, failure_line one, complete, stderr_sequence consistent" \
                     "codegen reason (stderr): entry-load, stage modules, Failed line one, complete" \
-                    "c21                  finding           modules_measured 0, c21_measured False, c21_met False" \
+                    "c21                  finding           modules_measured 0, validation_measured False, builder_measured False, c21_measured False, c21_met False" \
                     "finding c21-not-measured (x1)" \
-                    "C2.1 measured (the validation of every module known from a complete stderr): no, 0 of 2 modules" \
+                    "validation measured (D-023, every module known from a complete stderr): no, 0 of 2 modules" \
+                    "C2.1 measured (the validation, D-023, and every message of the code builder, D-024): no" \
                     "unresolved calls: not measured" \
                     "millicode errors: not measured" \
                     "diagnostics on configured entries: not measured" \
+                    "messages of the code builder (D-024, each one blocks C2.1): not measured" \
                     "C2.1 met: no" \
                     "generation complete (every listed output, every kind, the entry files, the log summary): no" \
                     "B2 result for PB-2 (C2.1 met and generation complete): no" \
@@ -1154,6 +1173,10 @@ in
                     "c21 log refusal: none in the report"; do
           grep -qxF "$line" "$out/4-diagnose.txt" || { echo "diagnose lacks: $line"; exit 1; }
         done
+        # D-024: measured now on the run folder of the real codegen, which returned 1 before
+        # its validation: not measured, and its report is left as it was.
+        grep -q "^C2.1 under D-024: not measured now: .*the run did not return 0" \
+          "$out/4-diagnose.txt" || { echo "diagnose measured C2.1 now"; exit 1; }
         if grep -qE -e "/" -e "0x" -e "[0-9A-Fa-f]{8}" -e "xex|wc2010|game:" "$out/4-diagnose.txt"; then
           echo "diagnose showed a path, an address, a name or a value"; exit 1
         fi
@@ -1330,7 +1353,15 @@ in
              test_paths_are_checked_before_any_file_is_read test_stop_lines_print_no_address \
              test_badly_typed_claims_are_refused_and_cannot_lift_a_stop \
              test_report_parent_swapped_for_a_link_is_refused \
-             test_the_summary_of_stderr_stands_for_the_one_the_log_lacks; do
+             test_the_summary_of_stderr_stands_for_the_one_the_log_lacks \
+             test_each_format_is_counted_with_its_family \
+             test_every_occurrence_counts_and_warnings_count_too \
+             test_without_d024_they_stay_refused test_another_form_is_refused \
+             test_formats_near_the_six_are_refused \
+             test_a_failed_validation_with_them_is_inconsistent \
+             test_an_incomplete_log_is_still_refused \
+             test_they_coexist_with_diagnostics_and_a_failed_write \
+             test_other_messages_of_the_sources_are_not_taken_for_them; do
       grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
     done
 
