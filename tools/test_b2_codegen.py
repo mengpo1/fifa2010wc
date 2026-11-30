@@ -3093,7 +3093,8 @@ class LogFamiliesTest(DiagnoseFixture):
 
     def families(self, name):
         with b1.RunFolder(os.path.join(self.logs, name)) as folder:
-            lines = b2.log_families_lines(folder, b2_compare)
+            read = folder.read("codegen.log", b2.MAX_SCAN)
+        lines = b2.log_families_lines(b2_compare, read)
         text = "\n".join(lines) + "\n"
         self.assert_undisclosed(text)
         return text
@@ -3130,6 +3131,8 @@ class LogFamiliesTest(DiagnoseFixture):
         out = self.families(name)
         self.assert_lines(out, (
             b2.row("E and W lines", "E 12, W 11; codegen 20, other categories 3; complete"),
+            b2.row("other lines", "critical 0, other levels 3, unknown level 0, in no form "
+                                  "of the log 0"),
             b2.row("configuration", "configuration message E 0 W 1"),
             b2.row("registration", "exception frame size E 0 W 1"),
             b2.row("analysis", "configured entry E 0 W 1, register block not routed E 1 W 0"),
@@ -3145,11 +3148,55 @@ class LogFamiliesTest(DiagnoseFixture):
             b2.row("other categories", "another category E 0 W 1, core E 0 W 1, kernel E 1 "
                                        "W 0"),
             # Six builder pairs, two of a jump table at one site; the call the builder
-            # emits after the b shares its pair.
-            b2.row("distinct, builder", "targets 8, sites 7, pairs 8"),
-            b2.row("b, then no call target", "pairs in both 1, of 1 b")))
+            # emits after the b shares its values. Values, not sites: no module is known.
+            b2.row("address values, strict", "target values 8, site values 7, pairs of "
+                                             "values 8; modules not known"),
+            b2.row("pairs in b and no call target", "1 of 1 pairs of b; common values, "
+                                                    "neither an order nor a cause")))
         # The diagnosis of the run shows the same section.
         self.assertIn(b2.row("E and W lines", "E 12, W 11;"), self.diagnose(name))
+
+    def test_lines_in_no_form_or_of_an_unknown_level_are_told(self):
+        # PR #42, review 7281023637, R01: a line in no form of the log, a level that is not
+        # one of the logger, an empty log: counted, and the classification is incomplete.
+        cases = (
+            ([sink_line("E", BUILDER_SIX[1][1]), "a continuation of a message"],
+             "in no form of the log 1", "lines in no form of the log"),
+            ([sink_line("X", "a level of no logger")], "unknown level 1",
+             "lines of an unknown level"),
+            ([sink_line("C", "a critical message")], "critical 1", None))
+        for index, (lines, shown, reason) in enumerate(cases):
+            with self.subTest(shown=shown):
+                out = self.families(self.kept_run(lines,
+                                                  name=f"b2-run-20261129T19411{index}Z"))
+                self.assertIn(shown, out)
+                if reason:
+                    self.assertIn(f"INCOMPLETE: {reason}", out)
+                    self.assertIn("the classification is incomplete", out)
+                else:
+                    self.assertIn("; complete\n", out)
+        name = self.kept_run([], name="b2-run-20261129T194119Z")
+        with open(os.path.join(self.logs, name, "codegen.log"), "w"):
+            pass
+        self.assertIn("INCOMPLETE: last line cut, empty log", self.families(name))
+
+    def test_address_values_come_from_strict_families_only(self):
+        # PR #42, review 7281023637, R02: an unexpected form or a line near the six gives no
+        # value; the same values in two families are one pair of values.
+        lines = [sink_line("W", BUILDER_SIX[0][1]),
+                 # b at the level of bl: an unexpected form, other values.
+                 sink_line("E", "Unresolved b target 0x82000090 from 0x82000080"),
+                 sink_line("E", "Unresolved bl target 0x8200009 from 0x82000081"),
+                 sink_line("E", "Unresolved function 0x82000044 from 0x82000014 (no "
+                                "CallTarget in FunctionNode)")]
+        out = self.families(self.kept_run(lines))
+        self.assert_lines(out, (
+            b2.row("construction (D-024)", "unresolved b E 0 W 1, unresolved function, no "
+                   "call target E 1 W 0, a builder message in an unexpected form E 1 W 0, a "
+                   "line near a builder message E 1 W 0"),
+            b2.row("address values, strict", "target values 1, site values 1, pairs of "
+                                             "values 1; modules not known"),
+            b2.row("pairs in b and no call target", "1 of 1 pairs of b;")))
 
     def test_a_partial_or_absent_log_is_told(self):
         name = self.kept_run([sink_line("E", BUILDER_SIX[1][1])])
@@ -3157,9 +3204,9 @@ class LogFamiliesTest(DiagnoseFixture):
         with open(path, "ab") as f:
             f.write(b"\xff cut")
         out = self.families(name)
-        self.assertIn("PARTIAL: last line cut, not UTF-8", out)
-        self.assertIn("log E and W lines: the counts are partial; they classify nothing for "
-                      "certain", out)
+        self.assertIn("INCOMPLETE: last line cut, not UTF-8", out)
+        self.assertIn("log E and W lines: the classification is incomplete; it classifies "
+                      "nothing for certain", out)
         os.unlink(path)
         self.assertIn(b2.row("log", "absent"), self.families(name))
 

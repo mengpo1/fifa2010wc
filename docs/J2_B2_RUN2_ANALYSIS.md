@@ -76,7 +76,7 @@ pour une fonction dont la taille vient de la configuration ou de `.pdata`.
 | `unresolved conditional branch` (1 549) | `bc` vers une cible `kUnknown` (`context.cpp:392-397`) ; jamais validé | un branchement conditionnel vers une autre fonction, hors d'une entrée, ou vers un trou de l'appelante |
 | `unresolved conditional branch, no call target` (1) | `bc` vers une entrée de fonction sans cible d'appel au site (`:383-388`) | une arête d'appel conditionnelle non enregistrée |
 | `unresolved b` (124) | `b` hors des bornes de l'appelante, vers `kUnknown` ; puis le constructeur émet l'appel (`control_flow.cpp:60-67`) | un saut terminal vers le milieu d'une autre fonction : la validation l'accepte (§2.1), pas le constructeur |
-| `unresolved function, no call target` (124) | l'appel émis après chaque `unresolved b`, sans cible d'appel au site (`context.cpp:346`) | les 124 suivent les 124 `b` : même nombre, à vérifier paire par paire (§4) |
+| `unresolved function, no call target` (124) | l'appel émis après chaque `unresolved b`, sans cible d'appel au site (`context.cpp:346`) | même nombre que les 124 `b` ; le relevé (§4) compte leurs paires de valeurs communes, ce qui ne prouve ni un ordre ni une cause |
 | `unresolved bl` (3) | `bl` vers `kUnknown` (`control_flow.cpp:93-97`) | un appel vers le milieu d'une fonction, ou vers un trou de l'appelante |
 | `unresolved function` (0) | — | — |
 
@@ -153,20 +153,38 @@ Les 29 E et 93 W ne sont rangées dans aucune famille par le diagnostic actuel.
 
 ### 4.1 Ce qui est ajouté
 
+> Revue préliminaire : [PR #42, commentaire 7281023637](https://github.com/mengpo1/fifa2010wc/pull/42#issuecomment-7281023637)
+> (R01 : lignes mal formées ; R02 : valeurs d'adresses ; R03 : mêmes octets).
+
 La section `log E and W lines` de `diagnose` (`log_families_lines`) :
+- **lit les octets mêmes de la mesure sous D-024** (R03) : la lecture bornée du diagnostic
+  de stderr. C'est une observation faite aujourd'hui, pas l'historique de l'essai, qui n'a
+  gardé aucune empreinte.
 - **classe chaque ligne E et W** du journal :
-  - pour la catégorie `codegen`, par la famille des sources (§3), groupée par phase. Les
-    six de D-024 passent par la reconnaissance stricte du comparateur ; une ligne proche
-    d'eux, que C2.1 refuse (revue 7281022608 de la PR #41, R01), a sa propre famille ;
+  - pour la catégorie `codegen`, par la famille des sources (§3), groupée par phase ;
+  - les six de D-024 passent par la reconnaissance stricte du comparateur ;
+  - une forme inattendue de l'un d'eux, et une ligne proche d'eux que C2.1 refuse (revue
+    7281022608 de la PR #41, R01), ont chacune leur famille ;
   - pour les autres catégories du SDK, par catégorie ; toute autre catégorie reste sans
     nom ;
-  - le reste : `codegen, no family`, compté par niveau ;
-- **compte pour le constructeur** (six familles, et table de sauts) les **cibles**,
-  **sites** et **paires** distincts. Les adresses restent en mémoire, jamais affichées ;
-- **vérifie la relation du §2.3** : combien de paires `unresolved b` se retrouvent dans
-  `unresolved function, no call target` ;
-- **signale un journal partiel** (coupé, non UTF-8, trop grand) : les comptes ne classent
-  alors rien avec certitude.
+  - le reste : `codegen, no family`, compté par niveau.
+- **compte toutes les autres lignes** (R01) :
+  - critiques, autres niveaux du journal, niveaux inconnus ;
+  - lignes d'aucune forme du journal (suite d'un message sur plusieurs lignes, ligne mal
+    formée).
+
+  Une ligne d'aucune forme, un niveau inconnu, un journal vide, coupé, non UTF-8 ou trop
+  grand rendent le classement **incomplet**. Il ne classe alors rien avec certitude.
+- **compte des valeurs d'adresses, pas des sites ni des cibles** (R02) :
+  - pour les familles strictes seulement (les six, et la table de sauts), en nombres
+    entiers ;
+  - les valeurs de cible, les valeurs de site et les paires de valeurs distinctes ;
+  - le module d'une valeur n'est pas connu (§4.2) : deux modules peuvent partager une
+    valeur, et une même valeur n'est pas forcément un même site ;
+  - une forme inattendue ou une ligne proche ne donne aucune valeur ;
+- **compte les paires de valeurs communes** à `unresolved b` et à `unresolved function, no
+  call target`. Ce sont des valeurs communes : elles ne prouvent **ni un ordre ni une
+  cause**.
 
 Seuls des noms fixes et des nombres sont affichés : ni ligne, ni adresse, ni nom, ni valeur.
 
@@ -269,24 +287,28 @@ B="$(nix build --no-link --print-out-paths .#b2-codegen)/bin/fifa2010wc-b2-codeg
   disque reste une hypothèse [H] tant que le relevé local n'est pas transmis.
 - **Le catalogue E/W est celui de ReXGlue v0.11.0** : un message d'une autre version reste
   `no family`, jamais rangé ailleurs.
-- **Le relevé compte des messages et des paires** dans le journal gardé, sans empreinte
-  historique : il décrit le journal lu aujourd'hui.
+- **Le relevé compte des messages et des valeurs d'adresses** dans le journal gardé, sans
+  empreinte historique : il décrit le journal lu aujourd'hui. Ce ne sont ni des sites ni
+  des cibles, et des valeurs communes ne prouvent ni un ordre ni une cause.
 - **Le rattachement aux modules n'est pas fait** : il n'est pas vérifiable par le journal
   seul (§4.2).
 - **Aucune option du postflight n'attribue un fichier à un processus.**
 
 ## 9. Essais sans données du jeu [V]
 
-`tools/test_b2_codegen.py`, `LogFamiliesTest` (2 essais, exigés par
+`tools/test_b2_codegen.py`, `LogFamiliesTest` (4 essais, exigés par
 `b2-codegen-selftest`) :
-- **chaque ligne reçoit sa famille** : les six de D-024, la table de sauts, l'instruction
-  non implémentée, le branchement hors de la fonction, une entrée configurée, SEH,
-  registres, configuration, `[shim]`, deux messages d'une version future, trois autres
-  catégories (dont une inconnue) ;
-- **les cibles, sites et paires distincts**, et la paire d'un `b` retrouvée dans l'appel
-  qui le suit ;
-- **sans divulgation**, et de bout en bout par `diagnose` ;
-- **un journal coupé et non UTF-8** est dit partiel ; **un journal absent** est dit absent.
+- **chaque ligne reçoit sa famille** : les six de D-024, une ligne proche d'eux, la table de
+  sauts, l'instruction non implémentée, le branchement hors de la fonction, une entrée
+  configurée, SEH, registres, configuration, `[shim]`, deux messages d'une version future,
+  trois autres catégories (dont une inconnue) ; de bout en bout par `diagnose`, sans
+  divulgation ;
+- **les lignes d'aucune forme, d'un niveau inconnu, critiques, et le journal vide** :
+  comptées, et le classement dit incomplet quand il l'est ;
+- **les valeurs d'adresses** des seules familles strictes : une forme inattendue et une
+  ligne proche n'en donnent pas ; les mêmes valeurs dans deux familles font une paire ;
+- **un journal coupé et non UTF-8** est dit incomplet ; **un journal absent** est dit
+  absent.
 
-Sur le vrai `codegen`, `b2-codegen-selftest` vérifie que la section est là et ne montre
-rien de privé.
+Sur le vrai `codegen`, `b2-codegen-selftest` vérifie que la section est là, complète, et ne
+montre rien de privé.

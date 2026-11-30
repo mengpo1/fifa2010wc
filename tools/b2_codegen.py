@@ -1634,6 +1634,8 @@ EW_PATTERNS = tuple((phase, family, re.compile(message))
                     for phase, family, message in EW_FAMILIES)
 EW_PHASES = ("configuration", "registration", "analysis", "validation",
              "construction (D-024)", "construction", "writer")
+# The levels of the logger, by their letter (log_sink.cpp:93-95).
+LOG_LEVELS = ("T", "V", "D", "I", "W", "E", "C")
 SDK_CATEGORIES = ("rexglue", "codegen", "core", "system", "kernel", "xam", "title", "cpu",
                   "filesystem", "apu", "gpu", "hid", "ui", "console")
 PAIR_FAMILIES = ("jump table target unresolved",)
@@ -1641,15 +1643,21 @@ TWO_ADDRESSES = re.compile(r"0x([0-9A-F]{8})\D+0x([0-9A-F]{8})")
 
 
 def log_families(data, compare):
-    """The E and W lines of a log by fixed family (see above): (counts, partial)."""
-    counts = {"E": 0, "W": 0, "other format": 0, "families": {}, "categories": {},
+    """The lines of a log by fixed family (see above): (counts, partial, incomplete).
+    `partial` says why the bytes are not the whole log; `incomplete`, why some lines could
+    not be classified (PR #42, review 7281023637, R01): a line in no form of the sink, a
+    level that is not one of the logger, an empty log."""
+    counts = {"E": 0, "W": 0, "C": 0, "other levels": 0, "other format": 0,
+              "unknown level": 0, "families": {}, "categories": {},
               "no family": {"E": 0, "W": 0}, "pairs": {}}
-    partial = []
+    partial, incomplete = [], []
     if not data.endswith(b"\n"):
         partial.append("last line cut")
     raw = data.split(b"\n")
     if raw and raw[-1] == b"":
         raw.pop()
+    if not raw or not data.strip():
+        incomplete.append("empty log")
     for item in raw:
         try:
             line = item.decode("utf-8").rstrip()
@@ -1659,9 +1667,17 @@ def log_families(data, compare):
             line = item.decode("utf-8", "replace").rstrip()
         match = compare.LOG_FILE_LINE.fullmatch(line)
         if not match:
+            counts["other format"] += 1
             continue
         level, category, text = match.groups()
+        if level not in LOG_LEVELS:
+            counts["unknown level"] += 1
+            continue
+        if level == "C":
+            counts["C"] += 1
+            continue
         if level not in ("E", "W"):
+            counts["other levels"] += 1
             continue
         counts[level] += 1
         if category != "codegen":
@@ -1669,9 +1685,10 @@ def log_families(data, compare):
             per = counts["categories"].setdefault(name, {"E": 0, "W": 0})
             per[level] += 1
             continue
+        strict = False
         try:
             family = compare.builder_line(line)
-            phase = "construction (D-024)" if family else None
+            phase, strict = ("construction (D-024)", True) if family else (None, False)
         except compare.Refused:
             family, phase = "a builder message in an unexpected form", "construction (D-024)"
         if not family and compare.BUILDER_NEAR.search(line) and not compare.FAILED_RUN.search(
@@ -1685,32 +1702,46 @@ def log_families(data, compare):
                 counts["no family"][level] += 1
                 continue
             phase, family = found
+            strict = family in PAIR_FAMILIES
         per = counts["families"].setdefault((phase, family), {"E": 0, "W": 0})
         per[level] += 1
-        if phase == "construction (D-024)" or family in PAIR_FAMILIES:
+        if strict:
+            # Only the lines of a strict family give address values: the target first,
+            # then the site, as integers (R02). An unexpected form or a near line gives none.
             pair = TWO_ADDRESSES.search(text)
             if pair:
-                # The builder writes the target first, then the site.
-                counts["pairs"].setdefault(family, set()).add((pair.group(1), pair.group(2)))
-    return counts, partial
+                counts["pairs"].setdefault(family, set()).add(
+                    (int(pair.group(1), 16), int(pair.group(2), 16)))
+    if counts["other format"]:
+        incomplete.append("lines in no form of the log")
+    if counts["unknown level"]:
+        incomplete.append("lines of an unknown level")
+    return counts, partial, incomplete
 
 
-def log_families_lines(folder, compare):
-    """The section of diagnose: counts and fixed names only."""
-    lines = ["log E and W lines: read only; by the families of the sources of ReXGlue v0.11.0; "
-             "no line, address, name or value is shown"]
-    status, data, large = folder.read("codegen.log", MAX_SCAN)
-    if status != "ok":
+def log_families_lines(compare, read):
+    """The section of diagnose, on `read`: (status, bytes, larger than the scan) of the log,
+    the very read the measure under D-024 used (R03). Counts and fixed names only."""
+    lines = ["log E and W lines: read only; the bytes of the log read for the measure under "
+             "D-024; an observation made now, not the record of the run; by the families of "
+             "the sources of ReXGlue v0.11.0; no line, address, name or value is shown"]
+    status, data, large = read
+    if status != "ok" or data is None:
         return lines + [row("log", status)]
-    counts, partial = log_families(data, compare)
+    counts, partial, incomplete = log_families(data, compare)
     if large:
         partial.insert(0, "larger than the scan")
     codegen = sum(v["E"] + v["W"] for v in counts["families"].values()) + sum(
         counts["no family"].values())
     others = sum(v["E"] + v["W"] for v in counts["categories"].values())
+    state = ("complete" if not partial and not incomplete else
+             "INCOMPLETE: " + ", ".join(partial + incomplete))
     lines.append(row("E and W lines", f"E {counts['E']}, W {counts['W']}; codegen {codegen}, "
-                                      f"other categories {others}; "
-                     + ("complete" if not partial else "PARTIAL: " + ", ".join(partial))))
+                                      f"other categories {others}; {state}"))
+    lines.append(row("other lines", f"critical {counts['C']}, other levels "
+                                    f"{counts['other levels']}, unknown level "
+                                    f"{counts['unknown level']}, in no form of the log "
+                                    f"{counts['other format']}"))
     for phase in EW_PHASES:
         found = [(f, v) for (p, f), v in counts["families"].items() if p == phase]
         order = ([f for f, _, _ in compare.BUILDER_FORMATS] +
@@ -1727,21 +1758,23 @@ def log_families_lines(folder, compare):
         or "none"))
     pairs = counts["pairs"]
     if pairs:
+        # Address values, not sites or targets: the module of a value is not known (R02).
         targets = {t for found in pairs.values() for t, _ in found}
         sites = {s for found in pairs.values() for _, s in found}
-        lines.append(row("distinct, builder", f"targets {len(targets)}, sites {len(sites)}, "
-                                              f"pairs {len(set().union(*pairs.values()))}"))
-        lines.append(row("distinct pairs by family", ", ".join(
+        lines.append(row("address values, strict", f"target values {len(targets)}, site "
+                                                   f"values {len(sites)}, pairs of values "
+                                                   f"{len(set().union(*pairs.values()))}; "
+                                                   "modules not known"))
+        lines.append(row("pairs of values by family", ", ".join(
             f"{f} {len(p)}" for f, p in sorted(pairs.items()))))
         both = pairs.get("unresolved b", set()) & pairs.get(
             "unresolved function, no call target", set())
-        # builder/control_flow.cpp:64-65: after an unresolved b, the builder emits the
-        # call (context.cpp:346 when the site has no call target).
-        lines.append(row("b, then no call target", f"pairs in both {len(both)}, of "
-                                                   f"{len(pairs.get('unresolved b', ()))} b"))
-    if partial:
-        lines.append("log E and W lines: the counts are partial; they classify nothing for "
-                     "certain")
+        lines.append(row("pairs in b and no call target",
+                         f"{len(both)} of {len(pairs.get('unresolved b', ()))} pairs of b; "
+                         "common values, neither an order nor a cause"))
+    if partial or incomplete:
+        lines.append("log E and W lines: the classification is incomplete; it classifies "
+                     "nothing for certain")
     return lines
 
 
@@ -3381,7 +3414,8 @@ def make_profile(engine, compare, project):
             lines += measure_now_lines(folder, state, compare, engine, now, raw, meta)
             # Comment 7278576962: the E and W lines by family, and the distinct targets and
             # sites of the builder, read only.
-            return lines + log_families_lines(folder, compare)
+            return lines + log_families_lines(compare, raw.get("codegen.log",
+                                                                ("absent", None, False)))
 
         def correlation_lines(self, ctx, folder, state, facts):
             if facts["reason"] not in LOCATED_REASONS:
