@@ -383,6 +383,98 @@ in
       '';
     };
 
+  # D-025, lot 1: the game host (app/wc2010_host.cmake) built on a synthetic private folder,
+  # with no game data. tests/host-chain/make_generated.py renders the codegen templates of the
+  # pinned ReXGlue source for an entrypoint and one DLL module, one made-up function each.
+  # 1. Configure and build from host/, as on the owner's machine; the build never runs codegen
+  #    (no `rexglue codegen` in build.ninja, and no manifest in the folder).
+  # 2. Without generated code, the configure step stops and names B2.
+  # 3. The executable and the module library: $ORIGIN on the RUNPATH, every dependency in the
+  #    store or next to the executable, the module library next to it.
+  # 4. The executable starts: the SDK modules load and the command line is parsed.
+  host-synthetic-chain =
+    let
+      wrappedLld = "${pkgs.llvmPackages_20.bintools}/bin/ld.lld";
+    in
+    pkgs.llvmPackages_20.stdenv.mkDerivation {
+      name = "host-synthetic-chain";
+      src = self;
+      nativeBuildInputs = [
+        pkgs.cmake
+        pkgs.ninja
+        pkgs.patchelf
+        (pkgs.python3.withPackages (ps: [ ps.jinja2 ]))
+      ];
+      buildInputs = [ rexglue-sdk ];
+      hardeningDisable = [
+        "fortify"
+        "fortify3"
+      ];
+      REXGLUE_LLD = wrappedLld;
+      dontUseCmakeConfigure = true;
+      buildPhase = ''
+        runHook preBuild
+        set -euo pipefail
+        W="$NIX_BUILD_TOP/host"
+        R="$W/report"
+        mkdir -p "$R" "$W/home"
+        export HOME="$W/home"
+        configure() { # <host folder> <build folder>
+          cmake -S "$1" -B "$2" -G Ninja -DFIFA2010WC_SOURCE_DIR="$PWD" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS=-march=x86-64-v2 -DREXGLUE_LLD="$REXGLUE_LLD"
+        }
+
+        echo "== 1. Synthetic private folder, configure and build" > "$R/chain.txt"
+        python3 tests/host-chain/make_generated.py ${rexglue-src} "$PWD" "$W/private"
+        P="$W/private/host"
+        B="$P/build"
+        configure "$P" "$B" > "$R/configure.log" 2>&1 || { cat "$R/configure.log" >&2; exit 1; }
+        if grep -nE 'bin/rexglue[^ ]* codegen' "$B/build.ninja"; then
+          echo "the host build runs codegen" >&2; exit 1
+        fi
+        cmake --build "$B" > "$R/build.log" 2>&1 || { tail -n 40 "$R/build.log" >&2; exit 1; }
+        echo "built with no codegen step: wc2010 and libwc2010_fifadllzf.so" >> "$R/chain.txt"
+
+        echo "== 2. No generated code: the configure step stops" >> "$R/chain.txt"
+        mkdir -p "$W/empty/host"
+        cp "$P/CMakeLists.txt" "$W/empty/host/"
+        if configure "$W/empty/host" "$W/empty/build" > "$R/configure-empty.log" 2>&1; then
+          echo "configure succeeded without generated code" >&2; exit 1
+        fi
+        tr -s ' \n' '  ' < "$R/configure-empty.log" | grep -qF "run the B2 code generation first"
+        echo "refused: run the B2 code generation first" >> "$R/chain.txt"
+
+        echo "== 3. RUNPATH and dependencies" >> "$R/chain.txt"
+        [ -f "$B/libwc2010_fifadllzf.so" ] || { echo "the module library is not next to wc2010" >&2; exit 1; }
+        interp=$(patchelf --print-interpreter "$B/wc2010")
+        case "$interp" in /nix/store/*) ;; *) echo "interpreter outside the store" >&2; exit 1 ;; esac
+        for f in "$B/wc2010" "$B/libwc2010_fifadllzf.so"; do
+          case ":$(patchelf --print-rpath "$f"):" in *:'$ORIGIN':*) ;; *)
+            echo "no \$ORIGIN on the RUNPATH of $f" >&2; exit 1 ;; esac
+          deps=$("$interp" --list "$f" 2>&1) || { printf '%s\n' "$deps" >&2; exit 1; }
+          if printf '%s\n' "$deps" | grep 'not found' \
+             || printf '%s\n' "$deps" | grep -E '=> /' | grep -vE "=> (/nix/store/|$B/)"; then
+            echo "a dependency of $f resolves outside the store and its folder" >&2; exit 1
+          fi
+          echo "$(basename "$f"): \$ORIGIN, every dependency in the store or next to it" >> "$R/chain.txt"
+        done
+
+        echo "== 4. Start" >> "$R/chain.txt"
+        (cd "$B" && env -u LD_LIBRARY_PATH ./wc2010 --fifa2010wc-probe > "$R/start.log" 2>&1) || true
+        grep -q "module 'rexkernel' loaded" "$R/start.log"
+        grep -q "unknown option '--fifa2010wc-probe'" "$R/start.log"
+        echo "wc2010 starts: the SDK modules load and the command line is parsed" >> "$R/chain.txt"
+        runHook postBuild
+      '';
+      installPhase = ''
+        mkdir -p "$out"
+        # Reports and logs only: no generated source, object or program.
+        for f in "$NIX_BUILD_TOP"/host/report/*; do cat "$f" > "$out/$(basename "$f")"; done
+        cat "$out/chain.txt"
+      '';
+    };
+
   # D-015 (O3): the SDK patch series leaves XEX loading and decryption as upstream wrote
   # them. Lists every file the patches touch, and fails if one is an XEX or cryptography
   # file (src/filesystem/xex.cpp, src/kernel/xex_module.cpp, thirdparty/excrypt, ...).

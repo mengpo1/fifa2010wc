@@ -33,6 +33,7 @@
 | D-022 | Dérogation M-1 à C-a : retrait de la seule entrée de configuration refusée par le premier essai de B2 (`millicode-config`) | **Acceptée** (2026-11-29) ; application par le porteur après revue et fusion ; aucune génération autorisée |
 | D-023 | C2.1 de B2 : S-2 renforcé, mesuré seulement sur la preuve complète de la validation de chaque module | **Acceptée** (2026-11-29) ; aucune génération autorisée |
 | D-024 | C2.1 de B2 : les six messages du constructeur de code de ReXGlue v0.11.0 reconnus et comptés à part, chacun bloquant (option B) | **Acceptée** (2026-11-30) ; mise en œuvre soumise à revue ; aucune génération autorisée |
+| D-025 | Démarche expérimentale accélérée : exécution par Remote Control, diagnostics en métadonnées, contrôles de B2 en diagnostics | **Acceptée** (2026-11-30) ; fusion toujours soumise à l'accord du porteur |
 
 ---
 
@@ -775,3 +776,30 @@
     lecture seule est distincte de leur décision ;
   - R-01 reste ouvert ; PB-2 n'est pas franchi ; aucune génération réelle n'est autorisée
     par cette décision ; aucune fusion sans l'accord explicite du porteur.
+
+## D-025 — Démarche expérimentale accélérée
+
+- **Statut** : **Acceptée** (2026-11-30). Mandat du porteur « Accélération expérimentale du
+  portage » (premier match jouable visé sous trois semaines, sans garantie), puis trois
+  arbitrages du porteur dans la session de travail, le même jour.
+- **Exécution** : les essais sur les données du jeu (compilation, lancement) sont exécutés
+  par l'assistant sur la machine du porteur, par Remote Control, sur le dossier du dépôt
+  que le porteur partage. Les opérations sensibles restent isolées : la génération de code
+  ne tourne que dans le bac à sable de B2, jamais pendant la compilation de l'hôte.
+- **Ce qui peut sortir de la machine du porteur vers l'assistant** : les métadonnées de
+  diagnostic, c'est-à-dire les messages du compilateur et du SDK, les noms et adresses des
+  fonctions, et les noms des fichiers générés. **Jamais** le corps du code généré, des
+  ressources du jeu, une clé, ni le contenu des XEX ou de l'ISO. Rien de cela ne va dans
+  le dépôt, en CI ou dans le magasin Nix (D-007 inchangé).
+- **Contrôles de B2** :
+  - C2.1 (D-023, D-024) et les constats du garde restent mesurés et signalés, mais ne
+    bloquent plus la compilation ni les nouvelles générations ;
+  - les 718 fichiers du deuxième essai peuvent être compilés tels quels ;
+  - la copie de test de la configuration peut être enrichie (débuts de fonctions, à la
+    manière de l'outil `autofix_codegen.py` du projet A), au-delà de G-3 et M-1 (C-a) :
+    copie privée, original intact, chaque ajout compté et réversible ;
+  - une nouvelle génération passe toujours par B2, dans son bac à sable.
+- **Ce qui ne change pas** : D-007, D-008 (O3) et R-01 ; aucune donnée propriétaire publiée ;
+  aucune fusion sans l'accord explicite du porteur ; une validation humaine pour toute
+  modification du périmètre juridique, tout affaiblissement des protections, toute opération
+  destructive ou toute décision fonctionnelle majeure.
