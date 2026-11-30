@@ -758,8 +758,9 @@ LOCATIONS = ("private folder by path or identity", "external", "unknown")
 WHEN = ("before the marker", "after the marker, before the codegen", "during the codegen",
         "after the codegen, before postflight", "changed again since postflight",
         "in the window, codegen times not known", "not known")
-INDEX_PROBLEMS = ("unreadable", "replaced during the walk", "changed during the walk",
-                  "another file system", "too deep", "limit reached")
+INDEX_PROBLEMS = ("unreadable", "path through a link", "replaced during the walk",
+                  "changed during the walk", "another file system", "another mount",
+                  "mounts not verifiable", "too deep", "limit reached")
 
 
 def row(label, text):
@@ -818,107 +819,213 @@ def path_metadata(path):
         os.close(fd)
 
 
+def mount_id(fd):
+    """The mount id of an open descriptor, read in /proc/self/fdinfo (Linux), or None when
+    it cannot be read. Two folders of one file system on two mounts (a bind mount) share
+    their device, not their mount id."""
+    try:
+        with open(f"/proc/self/fdinfo/{int(fd)}", "rb") as f:
+            for line in f.read(4096).split(b"\n"):
+                if line.startswith(b"mnt_id:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def identity(st):
+    return (st.st_dev, st.st_ino)
+
+
+def open_from_root(path):
+    """(fd, chain) or (None, problem): the folder `path` opened from / one component at a
+    time, by descriptors: each component is looked at with lstat from its parent, must be a
+    folder and not a link, is opened from its parent with O_NOFOLLOW and O_DIRECTORY (the
+    folders on the way as paths, O_PATH; the last one for reading) and must be the entry
+    seen. `chain` is the identities of / and of every component, to be checked again."""
+    parts = path.split("/")
+    if not path.startswith("/") or len(parts) < 2 or any(p in ("", ".", "..")
+                                                          for p in parts[1:]):
+        return None, "unreadable"
+    try:
+        fd = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return None, "unreadable"
+    try:
+        chain = [identity(os.fstat(fd))]
+        for index, part in enumerate(parts[1:], 2):
+            last = index == len(parts)
+            try:
+                seen = os.stat(part, dir_fd=fd, follow_symlinks=False)
+            except OSError:
+                return None, "unreadable"
+            if stat.S_ISLNK(seen.st_mode):
+                return None, "path through a link"
+            if not stat.S_ISDIR(seen.st_mode):
+                return None, "unreadable"
+            flags = ((os.O_RDONLY | os.O_NONBLOCK) if last else os.O_PATH) | \
+                os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except OSError as exc:
+                return None, ("path through a link" if exc.errno in (errno.ELOOP,
+                                                                     errno.ENOTDIR)
+                              else "unreadable")
+            os.close(fd)
+            fd = child
+            st = os.fstat(fd)
+            if identity(st) != identity(seen):
+                return None, "replaced during the walk"
+            chain.append(identity(st))
+        opened, fd = fd, None
+        return opened, chain
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def private_index(private, limit=MAX_PRIVATE_ENTRIES, depth=MAX_PRIVATE_DEPTH):
     """(folders, entries, counts, problems): the identities (device, inode) of the folders
-    and of the other entries of the private folder, the numbers of each, and what made the
-    walk incomplete, by INDEX_PROBLEMS category (empty: complete).
+    and of the other entries of the private folder, the numbers of entries examined, of
+    folders and of other entries, and what made the walk incomplete, by INDEX_PROBLEMS
+    category (empty: complete).
 
-    The walk uses descriptors only: each folder is opened from its parent, never through a
-    link (O_NOFOLLOW, O_DIRECTORY), checked to be the entry its parent listed (same
-    identity), listed, then checked unchanged (same identity, same modification and change
-    times) and still at its place. Only metadata is read: no file is opened, no name is kept.
-    A folder on another file system is not walked: a mount in the private folder makes the
-    walk incomplete. Folders and other entries both count towards `limit`; `depth` bounds
-    the nesting. The walk is not atomic: a change between two of its reads is seen only when
-    it changes the identity or the times of a folder; anything else is outside what it can
-    tell."""
+    The private folder is opened from /, component by component, by descriptors
+    (open_from_root), and its chain of identities is checked again after the walk: a
+    folder on the way replaced, or a link put on the way, makes the index incomplete. Its
+    mount (mount_id) is the only one walked: a folder on another file system or on another
+    mount, a bind mount of the same file system included, is opened as a path only, never
+    listed. Each folder is opened from its parent, never through a link (O_NOFOLLOW,
+    O_DIRECTORY), checked to be the entry its parent listed (identity and mount), listed one
+    entry at a time (scandir), then checked unchanged (same identity, same modification and
+    change times) and still at its place. Every entry examined counts towards `limit`,
+    refused ones included; `depth` bounds the nesting. Only metadata is read: no file is
+    opened, no name is kept. The walk is not atomic: a change between two of its reads is
+    seen only when it changes the identity, the mount or the times of a folder; anything
+    else is outside what it can tell."""
     folders, entries = set(), set()
-    counts = {"folders": 0, "other entries": 0}
+    counts = {"examined": 0, "folders": 0, "other entries": 0}
     problems = {}
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    reading = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    probing = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
     def problem(kind):
         problems[kind] = problems.get(kind, 0) + 1
 
-    def same(a, b):
-        return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+    def times(st):
+        return (st.st_mtime_ns, st.st_ctime_ns)
 
-    def walk(fd, st, level):
+    def walk(fd, st, level, mount):
         """Walks the open folder `fd`; False when the limit is reached."""
-        folders.add((st.st_dev, st.st_ino))
+        folders.add(identity(st))
         counts["folders"] += 1
         try:
-            names = os.listdir(fd)
+            listing = os.scandir(fd)
         except OSError:
             problem("unreadable")
             return True
-        for name in names:
-            if counts["folders"] + counts["other entries"] >= limit:
-                problem("limit reached")
-                return False
-            try:
-                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError:
-                problem("changed during the walk")
-                continue
-            except OSError:
-                problem("unreadable")
-                continue
-            if not stat.S_ISDIR(entry.st_mode):
-                entries.add((entry.st_dev, entry.st_ino))
-                counts["other entries"] += 1
-                continue
-            if entry.st_dev != st.st_dev:
-                folders.add((entry.st_dev, entry.st_ino))
-                counts["folders"] += 1
-                problem("another file system")
-                continue
-            if level >= depth:
-                problem("too deep")
-                continue
-            try:
-                child = os.open(name, flags, dir_fd=fd)
-            except OSError as exc:
-                problem("replaced during the walk" if exc.errno in (errno.ELOOP,
-                                                                     errno.ENOTDIR)
-                        else "unreadable")
-                continue
-            try:
-                opened = os.fstat(child)
-                if not same(opened, entry):
+        with listing:
+            for item in listing:
+                if counts["examined"] >= limit:
+                    problem("limit reached")
+                    return False
+                counts["examined"] += 1
+                name = item.name
+                try:
+                    entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    problem("changed during the walk")
+                    continue
+                except OSError:
+                    problem("unreadable")
+                    continue
+                if not stat.S_ISDIR(entry.st_mode):
+                    entries.add(identity(entry))
+                    counts["other entries"] += 1
+                    continue
+                if entry.st_dev != st.st_dev:
+                    folders.add(identity(entry))
+                    counts["folders"] += 1
+                    problem("another file system")
+                    continue
+                if level >= depth:
+                    problem("too deep")
+                    continue
+                # Its mount, read on a path descriptor: a folder of another mount is never
+                # opened for reading.
+                try:
+                    probe = os.open(name, probing, dir_fd=fd)
+                except OSError as exc:
+                    problem("replaced during the walk" if exc.errno in (errno.ELOOP,
+                                                                         errno.ENOTDIR)
+                            else "unreadable")
+                    continue
+                try:
+                    same = identity(os.fstat(probe)) == identity(entry)
+                    child_mount = mount_id(probe)
+                finally:
+                    os.close(probe)
+                if not same:
                     problem("replaced during the walk")
                     continue
-                if not walk(child, opened, level + 1):
-                    return False
-                after = os.fstat(child)
-                if (after.st_mtime_ns, after.st_ctime_ns) != (opened.st_mtime_ns,
-                                                              opened.st_ctime_ns):
+                if child_mount is None:
+                    problem("mounts not verifiable")
+                    continue
+                if child_mount != mount:
+                    folders.add(identity(entry))
+                    counts["folders"] += 1
+                    problem("another mount")
+                    continue
+                try:
+                    child = os.open(name, reading, dir_fd=fd)
+                except OSError as exc:
+                    problem("replaced during the walk" if exc.errno in (errno.ELOOP,
+                                                                         errno.ENOTDIR)
+                            else "unreadable")
+                    continue
+                try:
+                    opened = os.fstat(child)
+                    if identity(opened) != identity(entry) or mount_id(child) != mount:
+                        problem("replaced during the walk")
+                        continue
+                    if not walk(child, opened, level + 1, mount):
+                        return False
+                    if times(os.fstat(child)) != times(opened):
+                        problem("changed during the walk")
+                finally:
+                    os.close(child)
+                try:
+                    if identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != \
+                            identity(entry):
+                        problem("replaced during the walk")
+                except OSError:
                     problem("changed during the walk")
-            finally:
-                os.close(child)
-            try:
-                again = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if not same(again, entry):
-                    problem("replaced during the walk")
-            except OSError:
-                problem("changed during the walk")
         return True
 
-    try:
-        before = os.lstat(private)
-        fd = os.open(private, flags)
-    except OSError:
-        return folders, entries, counts, {"unreadable": 1}
+    fd, chain = open_from_root(private)
+    if fd is None:
+        return folders, entries, counts, {chain: 1}
     try:
         st = os.fstat(fd)
-        if not stat.S_ISDIR(before.st_mode) or not same(st, before):
-            return folders, entries, counts, {"replaced during the walk": 1}
-        walk(fd, st, 0)
-        after = os.fstat(fd)
-        if (after.st_mtime_ns, after.st_ctime_ns) != (st.st_mtime_ns, st.st_ctime_ns):
+        mount = mount_id(fd)
+        if mount is None:
+            return folders, entries, counts, {"mounts not verifiable": 1}
+        counts["examined"] = 1
+        walk(fd, st, 0, mount)
+        if times(os.fstat(fd)) != times(st):
             problem("changed during the walk")
     finally:
         os.close(fd)
+    # The private folder must still be where it was, reached by the same folders.
+    again, chain_again = open_from_root(private)
+    if again is None or chain_again != chain:
+        problem("replaced during the walk")
+    if again is not None:
+        try:
+            if mount_id(again) != mount:
+                problem("replaced during the walk")
+        finally:
+            os.close(again)
     return folders, entries, counts, problems
 
 
@@ -1135,7 +1242,8 @@ def postflight_lines(ctx, folder, state, steps, run_step=RUN_STEP):
     shared = sum(1 for n in identities.values() if n > 1)
     lines.append(row("identities now", f"distinct {len(identities)}, shared by several "
                                        f"paths {shared}"))
-    lines.append(row("private index", f"folders {index_counts['folders']}, other entries "
+    lines.append(row("private index", f"examined {index_counts['examined']}, folders "
+                                      f"{index_counts['folders']}, other entries "
                                       f"{index_counts['other entries']}; "
                      + ("complete" if not problems else "INCOMPLETE: " + ", ".join(
                          f"{k} {problems[k]}" for k in INDEX_PROBLEMS if k in problems))))
@@ -1144,13 +1252,19 @@ def postflight_lines(ctx, folder, state, steps, run_step=RUN_STEP):
         reasons.append("the private folder was not read in full")
     if unresolved:
         reasons.append(f"{unresolved} paths not known now")
+    inside = locations.get("private folder by path or identity", 0)
+    if inside:
+        reasons.append(f"{inside} paths in the private folder by path or identity now")
     if suspect:
         # Signalled whatever else is missing: a shared identity, now.
         lines.append(f"postflight: ATTENTION, {suspect} findings share an identity or a folder "
                      "with the private folder now: keep the run folder, the private folder "
                      "and these files as they are; delete, move or open nothing; start no run; "
                      "share these counts")
-    if suspect or reasons:
+    # A global conclusion needs every path external now, whatever the reasons above say.
+    if suspect or reasons or locations.get("external", 0) != len(paths):
+        if not reasons and not suspect:
+            reasons.append("not every path is external now")
         lines.append("postflight: no global conclusion: "
                      + "; ".join(reasons + (["a shared identity"] if suspect else [])))
     else:

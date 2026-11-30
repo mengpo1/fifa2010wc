@@ -1,9 +1,10 @@
 # Étape B2 — diagnostic du deuxième essai réel : `guard-written-outside` et `codegen-log-refused`
 
 > Mandat de l'orchestrateur : [ticket #32, commentaire 7261851098](https://github.com/mengpo1/fifa2010wc/issues/32#issuecomment-7261851098).
-> Revue : [PR #40, commentaire 7263059484](https://github.com/mengpo1/fifa2010wc/pull/40#issuecomment-7263059484)
+> Revues : [PR #40, commentaire 7263059484](https://github.com/mengpo1/fifa2010wc/pull/40#issuecomment-7263059484)
 > (R01 à R03 : conclusions du postflight, parcours du dossier privé, rapprochement du
-> journal).
+> journal) et [commentaire 7277184349](https://github.com/mengpo1/fifa2010wc/pull/40#issuecomment-7277184349)
+> (le dossier privé ouvert depuis `/`, les montages, la borne réelle, la condition finale).
 > **Diagnostic rétrospectif local, en lecture seule**, sur le dossier de l'essai
 > `b2-run-20261129T194052Z` (`main` à `2c8bfb2`), que le porteur garde.
 > - L'outil est la commande `diagnose` de `.#b2-codegen`, étendue de deux sections.
@@ -96,9 +97,12 @@ Rien de ce qui suit ne présume de la cause : l'outil classe, il n'attribue pas.
 
 - **Le découpage est celui du rapport.** La sortie est découpée en lignes comme
   `guard_step` l'a fait pour le rapport (`splitlines`).
-- **Un nom qui contient un saut de ligne** donne donc une ligne de forme inconnue, et un
-  chemin tronqué, qui n'existe pas aujourd'hui. Les deux empêchent toute conclusion
-  globale.
+- **Un nom qui contient un saut de ligne** donne donc, en général, une ligne de forme
+  inconnue, qui empêche toute conclusion globale.
+  - Ce n'est pas garanti : un nom qui imite une ligne du garde après le saut ne se
+    distingue pas d'une vraie ligne.
+  - Rien ne garantit non plus que le chemin tronqué n'existe pas.
+  - C'est une limite (§3.8).
 
 ### 3.3 L'état actuel : ce que l'outil lit, et comment
 
@@ -110,27 +114,44 @@ Rien de ce qui suit ne présume de la cause : l'outil classe, il n'attribue pas.
   - de `b2.marker` ;
   - des sorties de `codegen` ;
   - de la sortie du garde.
-- **Le dossier privé, par descripteurs** (`private_index`, R02) :
-  - chaque dossier est ouvert depuis son parent, sans jamais suivre de lien
-    (`O_NOFOLLOW`, `O_DIRECTORY`) ;
-  - il est vérifié avant la lecture : même identité que l'entrée listée par le parent ;
-  - il est listé, puis vérifié après : même identité, mêmes dates de modification et de
-    changement, toujours à sa place ;
-  - seules les identités (périphérique, inode) sont gardées. Aucun nom n'est gardé, aucun
-    fichier n'est ouvert ;
-  - les dossiers et les autres entrées comptent ensemble, bornés à 2 millions ; la
-    profondeur est bornée à 128 ;
-  - un dossier sur un autre système de fichiers (un montage dans le dossier privé) n'est
-    pas parcouru.
+- **Le dossier privé, par descripteurs** (`private_index`) :
+  - **il est atteint depuis `/`**, composant par composant (`open_from_root`) :
+    - chaque composant est regardé depuis son parent ;
+    - il doit être un dossier, et non un lien ;
+    - il est ouvert depuis son parent en `O_NOFOLLOW | O_DIRECTORY` ;
+    - il doit être l'entrée regardée.
+
+    La chaîne des identités est gardée. Le chemin canonique calculé au départ ne suffit
+    pas : un dossier du chemin remplacé ensuite par un lien serait suivi.
+  - **après le parcours**, il est atteint de nouveau depuis `/`. La même chaîne
+    d'identités et le même montage prouvent qu'il est toujours à sa place ;
+  - **son montage est le seul parcouru.** L'identifiant de montage (`mnt_id`, lu dans
+    `/proc/self/fdinfo`) de chaque dossier est lu sur un descripteur de chemin (`O_PATH`).
+    - Un dossier d'un autre montage n'est jamais ouvert en lecture ni listé, montage lié
+      du même système de fichiers compris, que `st_dev` seul ne distingue pas.
+    - Un dossier d'un autre système de fichiers ne l'est pas davantage.
+    - Si l'identifiant ne se lit pas, rien n'est parcouru ;
+  - **chaque dossier est contrôlé** :
+    - il est ouvert depuis son parent, sans jamais suivre de lien ;
+    - avant d'être listé, il doit avoir la même identité et le même montage que l'entrée
+      listée ;
+    - il est listé une entrée à la fois (`scandir`) ;
+    - après, il doit avoir la même identité, les mêmes dates de modification et de
+      changement, et être toujours à sa place ;
+  - **chaque entrée examinée compte pour la limite**, refusée ou non : 2 millions au plus.
+    La profondeur est bornée à 128 ;
+  - **seules les identités** (périphérique, inode) sont gardées. Aucun nom n'est gardé,
+    aucun fichier n'est ouvert.
 - **Tout écart rend l'index incomplet**, nommé dans une catégorie fixe :
   - illisible ;
+  - chemin à travers un lien ;
   - remplacé ou modifié pendant le parcours ;
-  - autre système de fichiers ;
+  - autre système de fichiers, autre montage, montages invérifiables ;
   - trop profond ;
   - limite atteinte.
 - **La limite de concurrence est explicite.** Le parcours n'est pas atomique. Un
-  changement entre deux lectures n'est vu que s'il change l'identité ou les dates d'un
-  dossier.
+  changement entre deux lectures n'est vu que s'il change l'identité, le montage ou les
+  dates d'un dossier.
 
 ### 3.4 Ce qu'il affiche sur l'état actuel
 
@@ -143,7 +164,7 @@ Rien de ce qui suit ne présume de la cause : l'outil classe, il n'attribue pas.
 | `owner now` | l'utilisateur, `root`, un autre |
 | `last change seen now` | avant le marqueur ; entre le marqueur et `codegen` ; pendant `codegen` ; après `codegen`, avant le postflight ; changé à nouveau depuis le postflight ; dans la fenêtre, dates de `codegen` inconnues ; inconnu |
 | `identities now` | identités distinctes, identités partagées par plusieurs chemins |
-| `private index` | dossiers et autres entrées comptés ; `complete`, ou `INCOMPLETE` et ses catégories |
+| `private index` | entrées examinées, dossiers et autres entrées ; `complete`, ou `INCOMPLETE` et ses catégories |
 | `relation now` | même identité qu'une entrée privée ; sous un alias du dossier privé |
 
 Aucun chemin, nom, valeur, adresse ni empreinte n'est affiché (CP-5).
@@ -193,7 +214,9 @@ mandat, mais elles décrivent l'état actuel seulement.
   - les constats et leurs détails sont ceux du rapport, sans répétition ;
   - le rapport n'a ni `guard-incomplete` ni `guard-error` ;
   - l'index du dossier privé est complet ;
-  - chaque chemin est `external` aujourd'hui ;
+  - **chaque chemin est `external` aujourd'hui**. Cette condition est vérifiée
+    explicitement : un chemin sous le dossier privé par son seul chemin, même sans
+    identité partagée, empêche la conclusion ;
   - aucune identité n'est partagée.
 
   Elle se limite alors à l'état actuel : `postflight: now, the N paths of a consistent
@@ -213,10 +236,15 @@ mandat, mais elles décrivent l'état actuel seulement.
 - **Une copie d'un fichier privé (autre inode) n'est pas reconnue.** Noms et contenus ne
   sont pas comparés, à dessein. [H] Le bac à sable rend une telle copie impossible pour
   `codegen`.
-- **Un nom qui imiterait, après un saut de ligne, une ligne du garde** ne se distingue pas
-  d'une vraie ligne. Le chemin tronqué qu'il laisse reste `unknown`.
+- **Une ambiguïté de format n'est pas toujours détectable.**
+  - Un nom qui imiterait, après un saut de ligne, une ligne du garde ne se distingue pas
+    d'une vraie ligne. Rien ne garantit que le tronçon qu'il laisse soit `unknown`.
+  - La correspondance avec le rapport n'y peut rien : `guard_step` a découpé la même
+    sortie de la même façon.
+  - C'est une limite, pas une garantie.
 - **Le parcours du dossier privé n'est pas atomique** (§3.3). Un montage dans le dossier
-  privé le rend incomplet.
+  privé le rend incomplet. Il demande `/proc/self/fdinfo` (Linux) ; sans lui, rien n'est
+  parcouru.
 
 ## 4. `codegen-log-refused` : la raison exacte
 
@@ -353,7 +381,7 @@ génération, avec le même utilisateur et le même `HOME` que pour l'essai :
 ## 6. Essais sans données du jeu [V]
 
 Dans `tools/test_b2_codegen.py`, en `nobody`, exigés par `b2-codegen-selftest` :
-- **`PostflightTest`** (10 essais, R01) :
+- **`PostflightTest`** (11 essais, R01) :
   - les lieux, la nature, le propriétaire et le créneau, de bout en bout par `diagnose`.
     Avec des chemins disparus, atteints par un lien ou non absolus : pas de conclusion
     globale ;
@@ -366,6 +394,8 @@ Dans `tools/test_b2_codegen.py`, en `nobody`, exigés par `b2-codegen-selftest` 
     - un chemin répété ;
     - un total faux ;
   - un nom avec un saut de ligne : ligne de forme inconnue, chemin disparu ;
+  - un chemin sous le dossier privé par son seul chemin, sans identité partagée : pas de
+    conclusion ;
   - `guard-incomplete`, un index incomplet, une sortie absente, un dossier illisible : pas
     de conclusion ;
   - les identités partagées et les liens physiques ;
@@ -373,11 +403,17 @@ Dans `tools/test_b2_codegen.py`, en `nobody`, exigés par `b2-codegen-selftest` 
     même ;
   - un alias du dossier privé : `ATTENTION` ;
   - un essai sans constat.
-- **`PrivateIndexTest`** (4 essais, R02) :
-  - le parcours compte dossiers et entrées et ne suit aucun lien ;
+- **`PrivateIndexTest`** (7 essais, R02) :
+  - le parcours compte les entrées examinées, les dossiers et les autres entrées, et ne
+    suit aucun lien ;
   - la limite compte les dossiers, la profondeur est bornée, et un dossier privé absent
     ou atteint par un lien n'est pas lu ;
   - un dossier remplacé, et un dossier modifié pendant le parcours, sont vus ;
+  - un dossier du chemin remplacé par un lien, et le dossier privé remplacé à sa place
+    pendant le parcours, sont vus ;
+  - un montage du même système de fichiers (identifiant de montage simulé) n'est ni
+    listé ni compté ; sans identifiant lisible, rien n'est parcouru ;
+  - les entrées refusées comptent pour la limite ;
   - un dossier sur un autre système de fichiers n'est pas parcouru.
 - **`LogRefusalTest`** (7 essais, R03) :
   - chaque refus réel de `parse_log` et de `c21` reçoit sa catégorie ;

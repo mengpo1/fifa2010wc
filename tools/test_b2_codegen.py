@@ -2182,7 +2182,7 @@ class PostflightTest(PostflightFixture):
             row("relation now", "same identity as a private entry 0, under an alias of the "
                                 "private folder 0") + "\n",
             "postflight: no global conclusion: 3 paths not known now\n"))
-        self.assertIn(row("private index", "folders "), out)
+        self.assertIn(row("private index", "examined "), out)
         self.assertNotIn("ATTENTION", out)
 
     def test_a_consistent_record_of_known_paths_is_concluded_on_now_only(self):
@@ -2255,11 +2255,11 @@ class PostflightTest(PostflightFixture):
         self.no_conclusion(self.classify(self.write_run([path], incomplete=True)),
                            "the postflight check was incomplete")
         name = self.write_run([path], name="b2-run-20261129T194053Z")
-        out = self.classify(name, index=lambda private: (set(), set(), {"folders": 1,
-                                                                        "other entries": 0},
-                                                         {"limit reached": 1}))
-        self.assertIn(row("private index", "folders 1, other entries 0; INCOMPLETE: limit "
-                                           "reached 1"), out)
+        out = self.classify(name, index=lambda private: (
+            set(), set(), {"examined": 3, "folders": 1, "other entries": 0},
+            {"limit reached": 1}))
+        self.assertIn(row("private index", "examined 3, folders 1, other entries 0; "
+                                           "INCOMPLETE: limit reached 1"), out)
         self.no_conclusion(out, "the private folder was not read in full")
         name = self.write_run([path], times={"absent": ("postflight.txt",)},
                               name="b2-run-20261129T194054Z")
@@ -2327,6 +2327,18 @@ class PostflightTest(PostflightFixture):
             "postflight: ATTENTION, 1 findings share"))
         self.no_conclusion(out, "a shared identity")
 
+    def test_every_path_must_be_external_for_a_conclusion(self):
+        # A path under the private folder by its path, with no identity shared: an index
+        # that saw nothing of the private folder lets no relation appear, yet no conclusion
+        # is drawn (PR #40, review 7277184349, point 3).
+        path = os.path.realpath(self.make(self.private, "x"))
+        out = self.classify(self.write_run([path]), index=lambda private: (
+            set(), set(), {"examined": 1, "folders": 1, "other entries": 0}, {}))
+        self.assertIn(row("location now", "private folder by path or identity 1, external 0, "
+                                          "unknown 0"), out)
+        self.assertNotIn("ATTENTION", out)
+        self.no_conclusion(out, "1 paths in the private folder by path or identity now")
+
     def test_a_run_without_written_outside_finding_is_told_so(self):
         name = self.run_folder("", "", exit_code=0, name=RUN2)
         out = self.diagnose(name)
@@ -2353,8 +2365,8 @@ class PrivateIndexTest(PostflightFixture):
         top, outside = self.index_tree()
         folders, entries, counts, problems = b2.private_index(top)
         self.assertEqual(problems, {})
-        # top, a, a/b, a/b/c, a/d, e; three files and one link.
-        self.assertEqual(counts, {"folders": 6, "other entries": 4})
+        # top, a, a/b, a/b/c, a/d, e; three files and one link; every entry examined.
+        self.assertEqual(counts, {"examined": 10, "folders": 6, "other entries": 4})
         self.assertNotIn((outside.st_dev, outside.st_ino), entries)
         st = os.lstat(os.path.join(top, "a", "b"))
         self.assertIn((st.st_dev, st.st_ino), folders)
@@ -2368,30 +2380,108 @@ class PrivateIndexTest(PostflightFixture):
                          {"unreadable": 1})
         os.symlink(top, os.path.join(self.w, "link"))
         self.assertEqual(b2.private_index(os.path.join(self.w, "link"))[3],
-                         {"unreadable": 1})
+                         {"path through a link": 1})
 
     def test_changes_and_replacements_during_the_walk_are_seen(self):
         top = os.path.join(self.w, "index")
         self.make(top, "a", "f")
-        real, calls = os.listdir, []
+        real, calls = os.scandir, []
 
-        def listdir(fd):
-            names = real(fd)
+        def scandir(fd):
             calls.append(1)
             if len(calls) == 2:
                 # While a folder is walked, it is replaced at its place, and the top folder
                 # changes.
                 os.rename(os.path.join(top, "a"), os.path.join(top, "a-old"))
                 os.mkdir(os.path.join(top, "a"))
-            return names
+            return real(fd)
 
-        os.listdir = listdir
+        os.scandir = scandir
         try:
             problems = b2.private_index(top)[3]
         finally:
-            os.listdir = real
+            os.scandir = real
         self.assertIn("replaced during the walk", problems)
         self.assertIn("changed during the walk", problems)
+
+    def test_the_folder_is_reached_from_the_root_and_checked_again(self):
+        # PR #40, review 7277184349, point 1: a folder on the way replaced by a link, and
+        # the private folder replaced at its place during the walk.
+        top, _ = self.index_tree()
+        real = os.path.join(self.w, "real")
+        os.rename(top, os.path.join(self.w, "moved"))
+        os.mkdir(real)
+        os.rename(os.path.join(self.w, "moved"), os.path.join(real, "index"))
+        os.symlink(real, os.path.join(self.w, "parent"))
+        self.assertEqual(b2.private_index(os.path.join(self.w, "parent", "index"))[3],
+                         {"path through a link": 1})
+        top = os.path.join(real, "index")
+        scandir, calls = os.scandir, []
+
+        def replacing(fd):
+            calls.append(1)
+            if len(calls) == 1:
+                os.rename(top, top + "-old")
+                os.mkdir(top)
+            return scandir(fd)
+
+        os.scandir = replacing
+        try:
+            problems = b2.private_index(top)[3]
+        finally:
+            os.scandir = scandir
+        self.assertIn("replaced during the walk", problems)
+
+    def test_a_mount_of_the_same_file_system_is_not_walked(self):
+        # A bind mount needs root: the mount id of one folder is made to differ instead.
+        top, _ = self.index_tree()
+        self.make(top, "e", "inside")
+        fd = os.open(top, os.O_PATH | os.O_DIRECTORY)
+        try:
+            self.assertIsInstance(b2.mount_id(fd), int)
+        finally:
+            os.close(fd)
+        mounted = os.lstat(os.path.join(top, "e"))
+        real = b2.mount_id
+
+        def mount_id(fd):
+            st = os.fstat(fd)
+            value = real(fd)
+            return value + 1 if (st.st_dev, st.st_ino) == (mounted.st_dev,
+                                                           mounted.st_ino) else value
+
+        b2.mount_id = mount_id
+        try:
+            _, entries, counts, problems = b2.private_index(top)
+            b2.mount_id = lambda fd: None
+            unverified = b2.private_index(top)[3]
+        finally:
+            b2.mount_id = real
+        self.assertEqual(problems, {"another mount": 1})
+        # Its file is neither listed nor counted.
+        inside = os.lstat(os.path.join(top, "e", "inside"))
+        self.assertNotIn((inside.st_dev, inside.st_ino), entries)
+        self.assertEqual(counts, {"examined": 10, "folders": 6, "other entries": 4})
+        self.assertEqual(unverified, {"mounts not verifiable": 1})
+
+    def test_refused_entries_count_towards_the_limit(self):
+        top = os.path.join(self.w, "index")
+        for name in ("g1", "g2", "g3", "g4"):
+            self.make(top, name)
+        real = os.stat
+
+        def vanishing(path, *args, dir_fd=None, follow_symlinks=True):
+            if dir_fd is not None and path in ("g1", "g2", "g3", "g4"):
+                raise FileNotFoundError(path)
+            return real(path, *args, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+        os.stat = vanishing
+        try:
+            _, _, counts, problems = b2.private_index(top, limit=3)
+        finally:
+            os.stat = real
+        self.assertEqual(problems, {"changed during the walk": 2, "limit reached": 1})
+        self.assertEqual(counts, {"examined": 3, "folders": 1, "other entries": 0})
 
     def test_a_folder_on_another_file_system_is_not_walked(self):
         top, _ = self.index_tree()

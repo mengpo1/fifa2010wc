@@ -916,9 +916,13 @@ in
           test_a_shared_identity_is_signalled_even_on_a_partial_record \
           test_an_alias_of_the_private_folder_is_signalled \
           test_a_run_without_written_outside_finding_is_told_so \
+          test_every_path_must_be_external_for_a_conclusion \
           test_the_walk_counts_and_follows_no_link \
           test_the_limit_counts_folders_and_the_depth_is_bounded \
           test_changes_and_replacements_during_the_walk_are_seen \
+          test_the_folder_is_reached_from_the_root_and_checked_again \
+          test_a_mount_of_the_same_file_system_is_not_walked \
+          test_refused_entries_count_towards_the_limit \
           test_a_folder_on_another_file_system_is_not_walked \
           test_each_refusal_of_parse_log_has_its_category \
           test_the_lines_of_the_log_are_counted_by_family \
