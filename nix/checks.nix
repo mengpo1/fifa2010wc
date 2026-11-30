@@ -1105,7 +1105,7 @@ in
                     "codegen exit status: expected 0, found 1: DIFFERS" \
                     "codegen-reason       ok                codegen_reason entry-load, codegen_stage modules, failure_line one, complete, stderr_sequence consistent" \
                     "codegen reason (stderr): entry-load, stage modules, Failed line one, complete" \
-                    "c21                  finding           modules_measured 0, c21_measured False, c21_met False" \
+                    "c21                  finding           modules_measured 0, c21_measured False, builder_measured False, builder_messages 0, builder_unresolved_b 0, builder_unresolved_bl 0, builder_unresolved_function 0, builder_unresolved_function_no_call_target 0, builder_unresolved_conditional_branch_no_call_target 0, builder_unresolved_conditional_branch 0, c21_met False" \
                     "finding c21-not-measured (x1)" \
                     "C2.1 measured (the validation of every module known from a complete stderr): no, 0 of 2 modules" \
                     "unresolved calls: not measured" \
