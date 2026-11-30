@@ -2711,6 +2711,9 @@ def make_profile(engine, compare, project):
         "m1-interrupted": "an application or a restoration of M-1 was interrupted, or its "
                           "state is not known: restore first (docs/J2_B2_M1.md)",
         "m1-busy": "the M-1 tool runs: prepare checks again once it ends",
+        "autofix-invalid": "an autofix overlay (D-025) is not named for its binary or holds "
+                           "something other than [functions] entries of name, size, end and "
+                           "parent",
         "test-config-invalid": "an included configuration is missing, unreadable, not "
                                "TOML, circular, too deep, or sets a key of the manifest",
         "app-config-present": "app/rexglue.toml exists: ReXGlue would read it",
@@ -2733,7 +2736,7 @@ def make_profile(engine, compare, project):
                                     "timeout-above-t-a", "g3-original-missing",
                                     "g3-derogation-invalid", "g3-original-consumed",
                                     "m1-derogation-invalid", "m1-more-than-one",
-                                    "m1-interrupted", "m1-busy"))
+                                    "m1-interrupted", "m1-busy", "autofix-invalid"))
     engine.PROBE_CHECK_NAMES.update(("write-denied-game", "write-denied-project-config",
                                      "writable-generated", "writable-project",
                                      "shm-private"))
@@ -2754,7 +2757,8 @@ def make_profile(engine, compare, project):
                         "m1_state": engine._enum("not applied", "applied", "restored",
                                                  "interrupted", "invalid", "busy",
                                                  "not known"),
-                        "m1_derogation_ok": _bool},
+                        "m1_derogation_ok": _bool,
+                        "autofix_files": _int, "autofix_entries": _int},
         "resources": {"memory_total_mib": _int, "memory_available_mib": _int,
                       "swap_total_mib": _int, "disk_free_mib": _int,
                       "shm_default_limit_mib": _int},
@@ -2856,6 +2860,47 @@ def make_profile(engine, compare, project):
             if any(inside(path, folder) for path in (inputs or {}).get("configs", [])):
                 findings.append(("g3-original-consumed", "an include"))
             return {"g3_original_present": present, "g3_derogation_ok": ok}, findings
+
+        def autofix_state(self, ctx, inputs):
+            """The autofix overlays (D-025): in each binary table of the manifest, an include
+            of config/autofix/ is that binary's overlay (private_project.autofix_include),
+            named last; each overlay codegen consumes holds only [functions] entries of name,
+            size, end and parent (private_project.autofix_check). Only counts reach the
+            summary."""
+            facts = {"autofix_files": 0, "autofix_entries": 0}
+            findings = []
+            prefix = f"{project.CONFIG_DIR}/{project.AUTOFIX_DIR}/"
+            try:
+                with open(self.manifest(ctx), "rb") as f:
+                    table = tomllib.loads(f.read(project.MAX_FILE_READ).decode("utf-8"))
+            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+                return facts, findings  # the project step reports the manifest
+            for _, binary in project.binaries(table):
+                values = binary.get("includes", [])
+                if not isinstance(values, list):
+                    continue
+                xex = os.path.basename(str(binary.get("file_path", "")))
+                for index, value in enumerate(values):
+                    if isinstance(value, str) and posixpath.normpath(value).startswith(prefix):
+                        if value != project.autofix_include(xex) or index != len(values) - 1:
+                            findings.append(("autofix-invalid", "an overlay not named last, "
+                                                                "or for another binary"))
+            folder = os.path.join(os.path.realpath(self.config_root(ctx)), project.AUTOFIX_DIR)
+            for path in (inputs or {}).get("configs", []):
+                if not inside(path, folder):
+                    continue
+                facts["autofix_files"] += 1
+                try:
+                    with open(path, "rb") as f:
+                        data = f.read(project.MAX_FILE_READ + 1)
+                except OSError as exc:
+                    findings.append(("autofix-invalid", f"an overlay is not readable "
+                                                        f"({exc.strerror})"))
+                    continue
+                problems, entries = project.autofix_check(data)
+                facts["autofix_entries"] += entries
+                findings += [("autofix-invalid", problem) for problem in problems]
+            return facts, findings
 
         def m1_state(self, ctx, inputs):
             """Derogation M-1 (D-022), checked at each prepare against its proof by the same
@@ -3062,6 +3107,9 @@ def make_profile(engine, compare, project):
             m1_facts, m1_findings = self.m1_state(ctx, inputs)
             facts.update(m1_facts)
             findings += m1_findings
+            autofix_facts, autofix_findings = self.autofix_state(ctx, inputs)
+            facts.update(autofix_facts)
+            findings += autofix_findings
             steps.add("test-config", "ok", facts=facts, findings=findings)
             steps.add("resources", "ok", facts=self.resources(ctx),
                       notes=["recorded before the step; the needs of a real generation "

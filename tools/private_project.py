@@ -170,6 +170,16 @@ M1_FAILED = re.compile(r"^Failed: (.*?)(?: \(after \d+(?:\.\d+)?s\))?$")
 M1_REASON = re.compile(r"^function 0x([0-9A-Fa-f]{8}) is millicode, which no config entry "
                        r"may replace$")
 M1_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# D-025: the autofix overlay. One file per binary, config/autofix/<XEX name without .xex>.toml,
+# named last in that binary's includes, after those of project A (a later file overrides).
+# It holds only a [functions] table of entries ReXGlue v0.11.0 reads (src/codegen/config.cpp:
+# 221-262): a start seed { name = "sub_<address>" }, a bound (size or end), or a chunk
+# (parent). The files of project A stay as they are; removing the include and the file
+# undoes it all.
+AUTOFIX_DIR = "autofix"
+AUTOFIX_KEY = re.compile(r"^0x[0-9A-F]{8}$")
+AUTOFIX_FIELDS = {"name", "size", "end", "parent"}
+MAX_AUTOFIX_ENTRIES = 200000
 MAX_FILE_READ = 64 << 20
 MAX_JOURNAL_READ = 1 << 20
 # Phases of a journal. The last three end an attempt; any other is an interrupted one.
@@ -1231,8 +1241,13 @@ def staged_findings(root_fd, files, includes, commit):
         return [f"{PROJECT_DIR}/{MANIFEST_NAME}: {type(error).__name__}"], 0, None
     for label, binary in binaries(table):
         xex = os.path.basename(str(binary.get("file_path", ""))).lower()
-        if binary.get("includes", []) != includes.get(xex):
-            findings.append(f"{label}.includes is not that of project A at {commit}")
+        if xex not in includes:
+            findings.append(f"{label} is not a binary of project A at {commit}")
+            continue
+        problems, _ = autofix_findings(root_fd, xex, binary.get("includes", []),
+                                       includes[xex])
+        findings += [f"{label}.includes: {problem} (project A at {commit})"
+                     for problem in problems]
     verify = m1_verify(root_fd, blobs=files, commit=commit)
     findings += verify["problems"]
     applied = verify["state"] == "applied"
@@ -1267,6 +1282,67 @@ def staged_findings(root_fd, files, includes, commit):
         findings.append(f"{CONFIG_DIR}/: {len(unreadable)} entries not readable; the "
                         "derogations cannot be checked")
     return findings, (1 if applied and not findings else 0), verify
+
+
+def autofix_include(xex):
+    """The include of the autofix overlay of the binary `xex` (D-025), relative to project/."""
+    stem = xex[:-len(".xex")] if xex.lower().endswith(".xex") else xex
+    return f"{CONFIG_DIR}/{AUTOFIX_DIR}/{stem.lower()}.toml"
+
+
+def autofix_check(data):
+    """(problems, entries) of an autofix overlay (D-025): only a [functions] table whose keys are
+    upper-case 0xXXXXXXXX addresses and whose values hold only name (sub_<that address>),
+    size or end (positive integers, not both, end above the address) and parent (an
+    address). Problems are fixed texts: no address or value."""
+    try:
+        table = tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        return [f"autofix overlay: not TOML ({type(error).__name__})"], 0
+    if set(table) - {"functions"}:
+        return ["autofix overlay: a key outside [functions]"], 0
+    functions = table.get("functions", {})
+    if not isinstance(functions, dict):
+        return ["autofix overlay: [functions] is not a table"], 0
+    problems = set()
+    for key, value in functions.items():
+        if not AUTOFIX_KEY.match(key):
+            problems.add("autofix overlay: a key is not an upper-case 0xXXXXXXXX address")
+            continue
+        address = int(key, 16)
+        if not isinstance(value, dict) or not value or set(value) - AUTOFIX_FIELDS:
+            problems.add("autofix overlay: an entry is not a table of name, size, end, parent")
+            continue
+        if "name" in value and value["name"] != f"sub_{key[2:]}":
+            problems.add("autofix overlay: a name is not sub_<its address>")
+        for field in ("size", "end", "parent"):
+            if field in value and (not isinstance(value[field], int)
+                                   or isinstance(value[field], bool)
+                                   or not 0 < value[field] <= 0xFFFFFFFF):
+                problems.add(f"autofix overlay: a {field} is not a positive 32-bit integer")
+        if "size" in value and "end" in value:
+            problems.add("autofix overlay: an entry has both size and end")
+        if isinstance(value.get("end"), int) and value["end"] <= address:
+            problems.add("autofix overlay: an end is not above its address")
+    if len(functions) > MAX_AUTOFIX_ENTRIES:
+        problems.add(f"autofix overlay: more than {MAX_AUTOFIX_ENTRIES} entries")
+    return sorted(problems), len(functions)
+
+
+def autofix_findings(root_fd, xex, includes, expected):
+    """(findings, entries): the includes of one binary of the private manifest against those
+    of project A, `expected`. They are equal, or the same followed by the binary's autofix
+    overlay (D-025), which must pass autofix_check."""
+    overlay = autofix_include(xex)
+    if includes == expected:
+        return [], 0
+    if not isinstance(includes, list) or includes != list(expected) + [overlay]:
+        return ["includes are neither those of project A nor those followed by the autofix "
+                "overlay of the binary"], 0
+    status, data = read_below(root_fd, [PROJECT_DIR] + overlay.split("/"))
+    if status != "ok":
+        return [f"the autofix overlay is {status}"], 0
+    return autofix_check(data)
 
 
 def report(findings, notes=(), ok_message="nothing found"):

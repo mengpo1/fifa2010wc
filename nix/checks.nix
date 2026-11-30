@@ -979,7 +979,7 @@ in
           test_resources_are_recorded_without_a_claimed_need \
           test_the_log_level_is_info_and_local \
           test_the_staged_configuration_of_c_a_passes_prepare \
-          test_g3_is_checked_at_each_prepare \
+          test_g3_is_checked_at_each_prepare test_the_autofix_overlay_is_counted_and_checked \
           test_each_stage_of_a_failure_is_named test_markers_phases_and_families_are_counted \
           test_a_success_reads_as_finished test_missing_partial_and_unknown_outputs \
           test_links_fifos_sockets_and_folders_are_not_read \
@@ -1359,6 +1359,24 @@ in
         ${b2-m1}/bin/fifa2010wc-b2-m1 --help > "$out/help.txt"
         grep -q -- "--apply" "$out/help.txt" && grep -q -- "--restore" "$out/help.txt"
       '';
+
+  # D-025, lot 3: the autofix overlay tool on a synthetic private folder (made-up addresses).
+  b2-autofix-selftest = pkgs.runCommand "b2-autofix-selftest" { } ''
+    set -euo pipefail
+    mkdir -p "$out"
+    ${python}/bin/python3 -I ${self}/tools/test_b2_autofix.py -v > "$out/selftest.txt" 2>&1 \
+      || { cat "$out/selftest.txt"; exit 1; }
+    tail -n 3 "$out/selftest.txt"
+    for t in test_seed_adds_one_start_per_new_target_and_names_the_overlays \
+             test_the_checks_of_stage_config_accept_it_and_nothing_else \
+             test_a_second_seed_on_the_same_run_adds_nothing test_a_dry_run_writes_nothing \
+             test_drop_restores_the_includes_and_keeps_the_files \
+             test_overlay_content_outside_the_format_is_refused \
+             test_an_output_folder_without_its_code_range_refuses \
+             test_a_run_name_that_is_not_a_b2_run_is_refused; do
+      grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
+    done
+  '';
 
   private-project-selftest =
     pkgs.runCommand "private-project-selftest" { nativeBuildInputs = [ pkgs.git ]; } ''

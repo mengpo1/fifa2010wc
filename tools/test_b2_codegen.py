@@ -703,6 +703,41 @@ class ArbitrationTest(B2Fixture):
                 self.write_manifest()
         self.assertEqual(self.tool("prepare"), 0, self.output)
 
+    def test_the_autofix_overlay_is_counted_and_checked(self):
+        """D-025: an overlay named last in a binary's includes, config/autofix/<module>.toml,
+        holding only [functions] entries of name, size, end and parent, is consumed and
+        counted; anything else in it, or an overlay named for another binary, blocks run."""
+        overlay = '[functions]\n0x82100300 = { name = "sub_82100300" }\n' \
+                  '0x82100400 = { size = 0x40 }\n'
+        self.config("autofix/fifadllzf.toml", overlay)
+        self.config("autofix/default.toml", '[functions]\n0x82000300 = { end = 0x82000340 }\n')
+        self.write_text(self.manifest, read_text(self.manifest).replace(
+            'includes = ["config/fifadllzf.toml"]',
+            'includes = ["config/fifadllzf.toml", "config/autofix/fifadllzf.toml"]', 1))
+        self.assertEqual(self.tool("prepare"), 0, self.output)
+        self.assertIn("autofix_files 1, autofix_entries 2", self.output)
+        self.assertNotIn("0x821", self.output)
+        cases = (
+            ("another key", '[functions]\n0x82100300 = { name = "sub_82100300", x = 1 }\n'),
+            ("a wrong name", '[functions]\n0x82100300 = { name = "sub_82100304" }\n'),
+            ("a setting", "function_table_base = 0x8C100000\n"),
+        )
+        for name, text in cases:
+            with self.subTest(name=name):
+                self.config("autofix/fifadllzf.toml", text)
+                self.assertEqual(self.tool("run"), 1)
+                self.assertIn("finding autofix-invalid", self.output)
+                self.assertEqual(self.run_dirs(), [])
+                self.assertNotIn("0x821", self.output)
+                self.assert_shareable(self.output)
+        self.config("autofix/fifadllzf.toml", overlay)
+        # The overlay of the entrypoint, named by the module.
+        self.write_text(self.manifest, read_text(self.manifest).replace(
+            '"config/autofix/fifadllzf.toml"', '"config/autofix/default.toml"', 1))
+        self.assertEqual(self.tool("run"), 1)
+        self.assertIn("finding autofix-invalid", self.output)
+        self.assertEqual(self.run_dirs(), [])
+
     def test_g3_is_checked_at_each_prepare(self):
         """G-3: the kept original is there and consumed by nothing, and default.toml is it
         less its one function_table_base line, nothing else; a residual inherited value

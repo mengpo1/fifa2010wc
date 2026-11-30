@@ -19,6 +19,14 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# D-025: the diagnostics of the build may reach the assistant as metadata (file, position,
+# message), never the generated code itself. Clang prints the source line of a diagnostic
+# under it unless told not to.
+option(WC2010_DIAGNOSTICS_WITHOUT_SOURCE "Diagnostics without the source line (D-025)" ON)
+if (WC2010_DIAGNOSTICS_WITHOUT_SOURCE)
+  add_compile_options(-fno-caret-diagnostics)
+endif ()
+
 set(_wc2010_repo "${CMAKE_CURRENT_LIST_DIR}/..")
 include("${_wc2010_repo}/cmake/fifa2010wc_toolchain.cmake")
 find_package(rexglue 0.11 CONFIG REQUIRED)
