@@ -97,6 +97,9 @@ llvmPackages_20.stdenv.mkDerivation {
     # 0002: a counter branch (bdz, bdnz) to a function entry is a call, not a goto to a
     # label no block defines (D-025, lot 2; the first real builds of the host).
     ../patches/rexglue-sdk/0002-ctr-branch-classify.patch
+    # 0003: a branch is a goto only when a block of the function being written begins at the
+    # target (D-025, lot 2).
+    ../patches/rexglue-sdk/0003-emission-classify.patch
   ];
 
   nativeBuildInputs = [
