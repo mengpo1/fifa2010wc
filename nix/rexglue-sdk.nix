@@ -100,9 +100,6 @@ llvmPackages_20.stdenv.mkDerivation {
     # 0003: a branch is a goto only when a block of the function being written begins at the
     # target (D-025, lot 2).
     ../patches/rexglue-sdk/0003-emission-classify.patch
-    # 0004: a second entry into one body keeps the blocks it reaches below itself (D-025,
-    # J3; the boot loop of the second module).
-    ../patches/rexglue-sdk/0004-entry-above-loop.patch
     # 0005: the synchronisation calls a stalled title is read from, at trace level only
     # (D-025, J3).
     ../patches/rexglue-sdk/0005-sync-trace.patch
