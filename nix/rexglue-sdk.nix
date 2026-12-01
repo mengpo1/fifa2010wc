@@ -109,6 +109,10 @@ llvmPackages_20.stdenv.mkDerivation {
     # 0006: what a loaded module is, and whether its entry point runs, at info level
     # only (D-025, J3; diagnostic).
     ../patches/rexglue-sdk/0006-module-load-trace.patch
+    # 0007: a body that runs off its end enters the function that begins there, instead
+    # of calling what that function's first instruction calls (D-025, J3; the
+    # constructor list of the second module stopped at its 142nd entry).
+    ../patches/rexglue-sdk/0007-fall-through-next.patch
   ];
 
   nativeBuildInputs = [

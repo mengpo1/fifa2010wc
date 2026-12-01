@@ -1,0 +1,160 @@
+fifa2010wc patch 0007 for ReXGlue v0.11.0 (a3e1d82), on top of 0002, 0003 and 0004: a body
+that runs off its end enters the function that begins there
+
+Need (D-025, J3): the second module loads, its DllMain runs and returns true, and the game
+then stops for good on a critical section of its own at 0x839b0838, which nothing ever
+initialises. The module's _initterm walks the list of its constructors from 0x838e0010 to
+0x838e5b28, bound in r30 and cursor in r31, and calls every entry that is neither zero nor
+-1: 5595 of its 5830 entries are code. Hooking twelve of them shows entries 1 to 100 run and
+entries 150 and beyond never do; hooking each of the forty-nine in between names the one that
+ends the walk. Constructor 142, sub_8388f450, returns with r30 at 0x8231ecec instead of
+0x838e5b28 and r31 at 0x838eeaa8 instead of 0x838e0248, so the loop's own cursor passes its
+bound and _initterm stops. The 5453 constructors left include entry 151, which is the only
+code of the module that initialises that critical section: it never runs, the section stays
+zero, and a zero lock_count reads as taken by nobody. The thread that takes it waits for an
+owner that will never release it.
+
+Cause: a pointer of the game's data names a function at 0x8388f600 (our configuration carries
+it, from project A), and that address is the epilogue of sub_8388f450 -- the body falls into
+it, and it restores r30 and r31 before its blr. Writing sub_8388f450, the builder reaches the
+end of its bounds with a block that falls through and asks EmitFunctionCall for block_end.
+That emitter does not resolve the address it is given: it resolves the call edge the scan
+recorded *at* that address, and the scan records one as soon as a block of the body begins
+there. The first instruction of the epilogue is a call, so the body written ends by calling
+the callee of the epilogue and returning -- the epilogue itself, its two restores and its blr
+included, is never written. 475 bodies of this module end that way, 318 of them on an
+epilogue that restores a non-volatile register.
+
+Change: when a function begins at the address a body runs off into, the body enters that
+function, whichever way the scan classified the edge. The old path stays for the case where
+no function begins there, which is where resolving the call edge of that address is what is
+meant.
+
+Tests (tests/unit/codegen/fall_through_next_test.cpp, run in checkPhase): on a synthetic
+image of four functions, no game data, one runs off its end into the next, whose own first
+instruction calls a third; the body written for it enters the next and does not call the
+third. They fix the rule; the proof of the defect is the measurement above, which
+no synthetic image reproduces, because it needs the scan to have recorded a call edge at the
+neighbour's entry.
+
+Provenance: written for this project against v0.11.0 (a3e1d82). Not a patch of project A: its
+series holds nothing about this path. Touches no XEX or cryptography file (O3, D-015).
+
+diff -ruN a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
+diff -ruN a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
+--- a/src/codegen/function_graph.cpp
++++ b/src/codegen/function_graph.cpp
+@@ -738,12 +738,18 @@
+         BuilderContext builder_ctx{
+             body, ctx, *this, insn, block_end, data, local_variables, csr_state, nullptr, &mmio};
+         const FunctionNode* next = ctx.graph.GetFunction(block_end);
+-        if (has_fall_through) {
+-          builder_ctx.EmitFunctionCall(block_end);
+-          EmitPrintln(body, "\treturn;");
+-        } else if (next && !next->IsImport()) {
++        // A body that runs off its end into a function enters that function, whether the
++        // scan called that a fall through or not. EmitFunctionCall resolves the call edge
++        // recorded at the address it is given, and the scan records one there as soon as a
++        // block of this body begins at it, so asking for the address would emit the callee
++        // of the first instruction of the neighbour and skip everything it does -- its
++        // register restores among it, when the neighbour is the epilogue of this body.
++        if (next && !next->IsImport()) {
+           builder_ctx.EmitCallToFunction(*next);
+           EmitPrintln(body, "\treturn;");
++        } else if (has_fall_through) {
++          builder_ctx.EmitFunctionCall(block_end);
++          EmitPrintln(body, "\treturn;");
+         } else if (last.opcode != rex::codegen::detail::Opcode::bl &&
+                    last.opcode != rex::codegen::detail::Opcode::bla) {
+           REXCG_WARN("0x{:08X} runs off its end into 0x{:08X}, which is not a function", GetBase(),
+diff -ruN a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -237,6 +237,7 @@
+   codegen/call_usage_test.cpp
+   codegen/ctr_branch_test.cpp
+   codegen/entry_above_loop_test.cpp
++  codegen/fall_through_next_test.cpp
+   codegen/function_scanner_test.cpp
+   codegen/hook_scan_test.cpp
+   codegen/manifest_test.cpp
+diff -ruN a/tests/unit/codegen/fall_through_next_test.cpp b/tests/unit/codegen/fall_through_next_test.cpp
+--- /dev/null
++++ b/tests/unit/codegen/fall_through_next_test.cpp
+@@ -0,0 +1,76 @@
++/**
++ * @file        tests/unit/codegen/fall_through_next_test.cpp
++ * @brief       A body that runs off its end enters the function there (fifa2010wc patch)
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include "code_image.h"
++#include "rex_test.h"
++#include "temp_folder.h"
++
++#include <format>
++#include <string>
++#include <vector>
++
++namespace {
++
++using rex::u32;
++
++constexpr u32 kBlr = 0x4E800020;
++constexpr u32 kNop = 0x60000000;
++constexpr u32 kEntryIndex = 0;  // the first function of an image is its entry point
++constexpr u32 kFirstIndex = 1;
++constexpr u32 kNextIndex = 4;
++constexpr u32 kCalleeIndex = 6;
++
++constexpr u32 Address(u32 index) {
++  return rex::test::kCodeImageBase + rex::test::kCodeImageCodeOffset + index * 4;
++}
++
++/** bl: a call, the first instruction of the neighbour the first body runs into. */
++constexpr u32 Bl(u32 from_index, u32 to_index) {
++  return 0x48000001 | ((to_index - from_index) * 4 & 0x03FFFFFC);
++}
++
++/**
++ * Four functions of a synthetic image, no game data: after the entry point, one runs off its
++ * end into the next, whose own first instruction calls a third. That is the shape of a body
++ * cut from its epilogue, which a pointer of the data can name a function of its own.
++ */
++std::string Generate() {
++  const std::vector<u32> words = {kBlr,
++                                  kNop, kNop, kNop,
++                                  Bl(kNextIndex, kCalleeIndex), kBlr,
++                                  kBlr};
++  const rex::test::PDataEntry pdata[] = {{Address(kEntryIndex), 1},
++                                         {Address(kFirstIndex), 3},
++                                         {Address(kNextIndex), 2},
++                                         {Address(kCalleeIndex), 1}};
++  rex::test::TempFolder folder;
++  const auto result = rex::test::GenerateFromImage(
++      folder, rex::test::BuildCodeImage(words, pdata), {}, /*force=*/false);
++  INFO((result ? std::string() : result.error().message));
++  REQUIRE(result);
++  const auto tree = rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
++  const auto begin = tree.find(std::format("DEFINE_REX_FUNC(sub_{:08X})", Address(kFirstIndex)));
++  REQUIRE(begin != std::string::npos);
++  return tree.substr(begin, tree.find("\n}\n", begin) - begin);
++}
++
++}  // namespace
++
++REX_TEST_CASE("A body that runs off its end calls the function there",
++              "[codegen][fallthroughnext]") {
++  const auto body = Generate();
++  CHECK(body.find(std::format("sub_{:08X}(ctx, base);", Address(kNextIndex))) !=
++        std::string::npos);
++}
++
++REX_TEST_CASE("It does not call what the neighbour calls instead",
++              "[codegen][fallthroughnext]") {
++  const auto body = Generate();
++  CHECK(body.find(std::format("sub_{:08X}(ctx, base);", Address(kCalleeIndex))) ==
++        std::string::npos);
++}
