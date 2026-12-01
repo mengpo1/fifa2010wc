@@ -157,7 +157,8 @@ class AutofixTest(unittest.TestCase):
         autofix.seed(self.private, RUN)
         before = self.read("project/config/autofix/default.toml")
         text = "\n".join(autofix.seed(self.private, RUN))
-        self.assertIn("0 seeds added, 1 overlay entries", text)
+        self.assertIn("0 seeds added, 0 ends lowered to the next start, "
+                      "1 overlay entries", text)
         self.assertEqual(self.read("project/config/autofix/default.toml"), before)
 
     def test_a_dry_run_writes_nothing(self):
@@ -233,7 +234,7 @@ class AutofixTest(unittest.TestCase):
         log = self.build_log([diagnostic(27, 0x82100700)])
         text = "\n".join(autofix.seed(self.private, build_log=log))
         self.assertIn("[[modules]] #0: 1 distinct targets, 0 already configured, 1 seeds "
-                      "added, 2 overlay entries", text)
+                      "added, 0 ends lowered to the next start, 2 overlay entries", text)
         module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
         self.assertEqual(sorted(module["functions"]), ["0x82100500", "0x82100700"])
 
@@ -274,7 +275,7 @@ class AutofixTest(unittest.TestCase):
         self.assertIn("diagnostics read: 1", text)
         self.assertIn("[[modules]] #0: 1 distinct targets, 1 bounds added, 0 already bounded, "
                       "0 with no function below them, 0 whose configuration says more than a "
-                      "default name, 1 overlay entries", text)
+                      "default name, 0 ends lowered to the next start, 1 overlay entries", text)
         module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
         self.assertEqual(module, {"functions": {
             "0x82100900": {"name": "sub_82100900", "end": 0x82100A00}}})
@@ -300,7 +301,7 @@ class AutofixTest(unittest.TestCase):
         text = "\n".join(autofix.bound(self.private, log))
         self.assertIn("2 distinct targets, 0 bounds added, 0 already bounded, 1 with no "
                       "function below them, 1 whose configuration says more than a default "
-                      "name, 0 overlay entries", text)
+                      "name, 0 ends lowered to the next start, 0 overlay entries", text)
         self.assertFalse(os.path.exists(os.path.join(self.private, "project", "config",
                                                      "autofix")))
 
@@ -314,6 +315,33 @@ class AutofixTest(unittest.TestCase):
             "0x82100900": {"name": "sub_82100900", "end": 0x82100A00}}})
         self.assertEqual(project.autofix_check(
             self.read("project/config/autofix/fifadllzf.toml").encode())[0], [])
+
+    def test_a_seed_inside_a_bounded_function_lowers_its_end(self):
+        # ReXGlue refuses the manifest when two explicit boundaries overlap, so the end of the
+        # function a new start falls in comes down to that start.
+        autofix.bound(self.private, self.build_log([diagnostic(27, 0x82100B00)]))
+        self.log([sink("E", "Unresolved conditional branch to 0x82100A00 from 0x82100A80")])
+        text = "\n".join(autofix.seed(self.private, RUN))
+        self.assertIn("1 seeds added, 1 ends lowered to the next start, 2 overlay entries", text)
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(module["functions"]["0x82100900"]["end"], 0x82100A00)
+        self.assertEqual(module["functions"]["0x82100A00"], {"name": "sub_82100A00"})
+        self.assertEqual(project.autofix_check(
+            self.read("project/config/autofix/fifadllzf.toml").encode())[0], [])
+
+    def test_normalize_lowers_the_ends_it_finds_and_adds_nothing(self):
+        autofix.bound(self.private, self.build_log([diagnostic(27, 0x82100B00)]))
+        # A start between the function and its end, written as a seed of its own.
+        self.write("project/config/autofix/fifadllzf.toml",
+                   '[functions]\n0x82100900 = { name = "sub_82100900", end = 0x82100B00 }\n'
+                   '0x82100A00 = { name = "sub_82100A00" }\n')
+        text = "\n".join(autofix.normalize(self.private))
+        self.assertIn("[[modules]] #0: 1 ends lowered to the next start, 2 overlay entries",
+                      text)
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(module["functions"]["0x82100900"]["end"], 0x82100A00)
+        again = "\n".join(autofix.normalize(self.private))
+        self.assertIn("0 ends lowered to the next start", again)
 
     def test_a_build_log_outside_one_folder_of_logs_is_refused(self):
         for name in ("build1.log", "../build1.log", f"{BUILD}/../../build1.log",

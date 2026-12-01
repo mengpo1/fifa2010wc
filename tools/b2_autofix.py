@@ -25,6 +25,10 @@ in an overlay of the private test configuration:
                                greatest start below it) in config/autofix/<module>.toml, so
                                codegen stops that function there and resolves the branch as a
                                call. ReXGlue refuses end with size (src/codegen/config.cpp)
+  normalize                    lower every end of the overlay that spans a configured start,
+                               without adding anything: two explicit boundaries that overlap
+                               make ReXGlue refuse the manifest (`config Overlapping
+                               boundaries`). seed and bound apply it before they write
   status                       the entries of each overlay, and whether the manifest names it
   drop                         remove the overlay includes from the manifest; the files stay
 
@@ -334,6 +338,25 @@ def by_module(targets, ranges):
     return found, lines + [f"targets in no module's code, or in two: {outside}"]
 
 
+def no_overlap(entries, starts):
+    """Lower every end of `entries` that spans a configured start, to the first start above its
+    address: a function stops where the next one begins. Two explicit boundaries that overlap
+    make ReXGlue refuse the manifest before it reads anything (config.cpp, config Overlapping
+    boundaries), and a start seeded inside a function this overlay bounds does exactly that.
+    Returns how many were lowered."""
+    ordered = sorted(starts)
+    lowered = 0
+    for key, entry in entries.items():
+        end = entry.get("end")
+        if end is None:
+            continue
+        index = bisect.bisect_right(ordered, int(key, 16))
+        if index < len(ordered) and ordered[index] < end:
+            entries[key] = dict(entry, end=ordered[index])
+            lowered += 1
+    return lowered
+
+
 def enclosing(starts, target):
     """The configured function start a target falls in: the greatest one below it, or None."""
     index = bisect.bisect_left(starts, target)
@@ -364,7 +387,8 @@ def bound(private, build_log, dry_run=False):  # noqa: C901 - one plan per binar
                 missing += 1
                 continue
             key = f"0x{start:08X}"
-            if "end" in entries.get(key, {}) or "size" in entries.get(key, {}):
+            held = entries.get(key, {})
+            if "size" in held or ("end" in held and held["end"] <= value):
                 kept += 1
                 continue
             # The overlay replaces the whole entry (insert_or_assign), and it may hold only a
@@ -375,10 +399,12 @@ def bound(private, build_log, dry_run=False):  # noqa: C901 - one plan per binar
                 continue
             entries[key] = {"name": f"sub_{start:08X}", "end": value}
             added += 1
+        lowered = no_overlap(entries, set(consumed) | {int(k, 16) for k in entries})
         plans.append((path, entries, include, bool(entries)))
         lines.append(f"{label}: {len(values)} distinct targets, {added} bounds added, "
                      f"{kept} already bounded, {missing} with no function below them, "
                      f"{refused} whose configuration says more than a default name, "
+                     f"{lowered} ends lowered to the next start, "
                      f"{len(entries)} overlay entries")
     if dry_run:
         return lines + ["dry run: nothing written"]
@@ -418,9 +444,29 @@ def seed(private, run=None, build_log=None, dry_run=False, analysis=None):
         new = sorted(wanted - known)
         for value in new:
             entries[f"0x{value:08X}"] = {"name": f"sub_{value:08X}"}
+        lowered = no_overlap(entries, known | set(new))
         plans.append((path, entries, project.autofix_include(xex), bool(entries)))
         lines.append(f"{label}: {len(wanted)} distinct targets, {len(wanted & known)} already "
-                     f"configured, {len(new)} seeds added, {len(entries)} overlay entries")
+                     f"configured, {len(new)} seeds added, {lowered} ends lowered to the next "
+                     f"start, {len(entries)} overlay entries")
+    if dry_run:
+        return lines + ["dry run: nothing written"]
+    with_lock(private, write_plans(private, text, plans))
+    return lines + ["overlays written; the manifest names each non-empty one last"]
+
+
+def normalize(private, dry_run=False):
+    """Apply the invariant to the overlays as they are, adding nothing."""
+    binaries, text = manifest_binaries(private)
+    lines, plans = [], []
+    for label, xex, binary in binaries:
+        path, entries = overlay_entries(private, xex)
+        include = project.autofix_include(xex)
+        consumed = configured_entries(private, binary, skip=include)
+        lowered = no_overlap(entries, set(consumed) | {int(k, 16) for k in entries})
+        plans.append((path, entries, include, bool(entries)))
+        lines.append(f"{label}: {lowered} ends lowered to the next start, "
+                     f"{len(entries)} overlay entries")
     if dry_run:
         return lines + ["dry run: nothing written"]
     with_lock(private, write_plans(private, text, plans))
@@ -469,6 +515,8 @@ def main(argv):
     two.add_argument("--build-log", required=True,
                      help="a host build log, <folder>/<file>.log under logs/")
     two.add_argument("--dry-run", action="store_true")
+    three = sub.add_parser("normalize", help="lower every end that spans a configured start")
+    three.add_argument("--dry-run", action="store_true")
     sub.add_parser("status", help="the overlays and whether the manifest names them")
     sub.add_parser("drop", help="remove the overlay includes from the manifest")
     args = parser.parse_args(argv)
@@ -480,6 +528,8 @@ def main(argv):
             lines = seed(args.private, args.run, args.build_log, args.dry_run, args.analysis)
         elif args.command == "bound":
             lines = bound(args.private, args.build_log, args.dry_run)
+        elif args.command == "normalize":
+            lines = normalize(args.private, args.dry_run)
         elif args.command == "status":
             lines = status(args.private)
         else:
