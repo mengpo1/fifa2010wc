@@ -46,8 +46,8 @@ t1 = load(os.path.join(HERE, "test_b1_extract.py"), "test_b1_extract")
 b1 = t1.b1
 b2 = load(B2_TOOL, "b2_codegen")
 b2_compare = load(os.path.join(HERE, "address_compare.py"), "address_compare")
-B2 = b2.make_profile(b1, b2_compare,
-                     load(os.path.join(HERE, "private_project.py"), "private_project"))
+b2_project = load(os.path.join(HERE, "private_project.py"), "private_project")
+B2 = b2.make_profile(b1, b2_compare, b2_project)
 SENTINEL = t1.SENTINEL
 
 # The fake `rexglue codegen`. It records its arguments, working folder, core size limit and
@@ -666,8 +666,7 @@ class ArbitrationTest(B2Fixture):
         """G-4: the test copy may carry its function_table_base line set to the value the
         project pins. prepare then reads one consumed setting, state `set`, and no conflict;
         any other value is neither form of the copy and stops B2."""
-        import private_project as pp_module  # the module the profile was built with
-        pinned = f"function_table_base = 0x{pp_module.TABLE_BASE_J3:X}\n"
+        pinned = f"function_table_base = 0x{b2_project.TABLE_BASE_J3:X}\n"
         self.config("default.toml", pinned + TEST_CONFIG["default.toml"])
         self.assertEqual(self.tool("prepare"), 0)
         self.assertIn("table_base_settings 1, ", self.output)
