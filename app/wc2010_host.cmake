@@ -74,12 +74,22 @@ rexglue_setup_host_library(wc2010_common)
 # symbol the generated code defines, so it is built in the target that links that code: the
 # host for a function of the entrypoint, the module library for one of the module.
 option(WC2010_BOOT_PROBE "Build the boot probe (D-025)" OFF)
+# A probe that hooks a few functions by name belongs in the repository. One that hooks
+# thousands of them is a list of the guest's function addresses, which never leaves the
+# private folder (D-025, control check_proprietary_data): point this at a file there.
+set(WC2010_BOOT_PROBE_FILE
+    "${CMAKE_CURRENT_LIST_DIR}/src/wc2010_boot_probe.cpp"
+    CACHE FILEPATH "The source of the boot probe"
+)
 if (WC2010_BOOT_PROBE)
   if (NOT TARGET wc2010_fifadllzf)
     message(FATAL_ERROR "WC2010_BOOT_PROBE needs the module target of the generated code")
   endif ()
-  # The function it hooks is of the module, so it is built in the module target.
-  target_sources(wc2010_fifadllzf PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/wc2010_boot_probe.cpp")
+  if (NOT EXISTS "${WC2010_BOOT_PROBE_FILE}")
+    message(FATAL_ERROR "No boot probe at ${WC2010_BOOT_PROBE_FILE}")
+  endif ()
+  # The functions it hooks are of the module, so it is built in the module target.
+  target_sources(wc2010_fifadllzf PRIVATE "${WC2010_BOOT_PROBE_FILE}")
 endif ()
 add_executable(wc2010 "${CMAKE_CURRENT_LIST_DIR}/src/main.cpp")
 rexglue_setup_target(wc2010)
@@ -88,6 +98,6 @@ target_link_libraries(wc2010 PRIVATE wc2010_common)
 get_property(_wc2010_modules DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 list(FILTER _wc2010_modules INCLUDE REGEX "^wc2010_")
 message(STATUS "wc2010 host: ${CMAKE_CURRENT_SOURCE_DIR}")
-message(STATUS "  boot probe: ${WC2010_BOOT_PROBE}")
+message(STATUS "  boot probe: ${WC2010_BOOT_PROBE} (${WC2010_BOOT_PROBE_FILE})")
 message(STATUS "  generated sources (entrypoint): ${WC2010_OUTPUT_DIR}")
 message(STATUS "  targets: ${_wc2010_modules}")

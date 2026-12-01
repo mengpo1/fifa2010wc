@@ -840,3 +840,38 @@
 - **Ce qui ne change pas** : C-a pour tout le reste, G-3 pour B2, M-1 (D-022), O3 (D-015) et
   D-007. Aucune donnée propriétaire ne sort ; la valeur et les deux tailles sont des
   métadonnées que D-025 autorise à partager.
+
+## D-027 — G-5 : les registres que ReXGlue garde en locales reviennent dans le contexte
+
+**Statut** : acceptée le 2026-12-01 (D-025, J3), réversible d'une ligne.
+
+- **Le constat**, mesuré : le correctif 0007 rend sa marche à la liste des constructeurs du
+  second module, qui en franchit 2174 au lieu de 142. Le 2174e, `sub_8389ADA8`, pose
+  `ctr = 2` et un pointeur, puis **tombe** dans la moitié suivante, `sub_8389ADB8`, qui y
+  déroule une boucle `bdnz`. Une amorce de la moisson de pointeurs sépare les deux moitiés.
+  Le code écrit passe donc de l'une à l'autre par un appel, et `ctr` est une **variable
+  locale** de chaque fonction : la boucle démarre à zéro, décompte vers quatre milliards et
+  finit par écrire à l'adresse invitée 0. Le titre meurt là.
+- **Pourquoi** : `config/codegen_options.toml` de la copie de test, reprise du projet A
+  (C-a), pose `ctr_as_local`, `xer_as_local` et `cr_as_local`. Son commentaire dit
+  l'hypothèse : « des registres qui ne survivent pas à une fonction ». Cette hypothèse est
+  fausse ici, parce que la configuration porte des milliers d'amorces qui coupent des
+  fonctions en deux : à chaque coupure, une chute traverse une frontière de fonction et
+  l'état gardé en locale ne la traverse pas. La synchronisation que le SDK prévoit
+  (`share_registers`) ne couvre que `r14-r31`, `f14-f31`, les vecteurs et `cr2-cr5` — ni
+  `ctr`, ni `xer`.
+- **La décision** : les trois options passent à `false` dans la copie de test. `ctr`, `xer`
+  et `cr` vivent alors dans le contexte, que tout appel transporte, et une chute conserve
+  l'état complet de la machine. C'est le défaut du SDK v0.11.0 lui-même
+  (`ctr_as_local_variable = false`, `xer_as_local_variable = false`).
+- **Le coût** : de la vitesse, pas de la justesse. Il n'est pas mesuré ; la priorité de J3
+  est que le jeu avance.
+- **Ce qui reste ouvert** : un correctif de SDK qui synchroniserait l'état complet sur une
+  chute — `ctr` et `xer` compris — rendrait la localisation possible à nouveau. Il n'est pas
+  écrit : l'option de configuration suffit et ne touche pas le générateur.
+- **Divergence assumée avec C-a** : C-a reprend la configuration du projet A ; G-5 en écarte
+  trois options, et rien d'autre. Le projet A porte les mêmes amorces ; son portage démarre,
+  sans que l'on sache si son générateur écrit la même chute.
+- **Réversible** : remettre `true` aux trois lignes de
+  `$WC2010_PRIVATE_DIR/project/config/codegen_options.toml`. L'original de `config/original/`
+  n'est jamais touché.
