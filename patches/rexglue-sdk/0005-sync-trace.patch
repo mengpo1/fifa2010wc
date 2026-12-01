@@ -24,28 +24,37 @@ Touches no XEX or cryptography file (O3, D-015). It changes no behaviour: it onl
 
 --- a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
 +++ b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
-@@ -439,6 +439,13 @@
+@@ -415,6 +415,7 @@
+ }
+ 
+ X_STATUS RtlInitializeCriticalSectionAndSpinCount(X_RTL_CRITICAL_SECTION* cs, u32 spin_count) {
++  REXKRNL_TRACE("RtlInitializeCriticalSectionAndSpinCount spin={}", spin_count);
+   u32 spin_count_div_256 = (spin_count + 255) >> 8;
+   if (spin_count_div_256 > 255) {
+     spin_count_div_256 = 255;
+@@ -439,6 +440,14 @@
    u32 cur_thread = KernelThread::GetCallingThread()->GetGuestObject();
    u32 spin_count = cs->header.absolute * 256;
  
 +  // fifa2010wc patch 0005: a title that stops with its threads asleep is read from the log,
 +  // and these were the only synchronisation calls it did not hold. Trace level, so a normal
 +  // run writes nothing.
-+  REXKRNL_TRACE("RtlEnterCriticalSection cs={:#x} thread={:#x} owner={:#x} recursion={}",
-+                cs.GetGuestAddress(), cur_thread, static_cast<u32>(cs->owning_thread),
-+                static_cast<i32>(cs->recursion_count));
++  REXKRNL_TRACE(
++      "RtlEnterCriticalSection cs={:#x} thread={:#x} owner={:#x} recursion={} lock={} spin={}",
++      cs.GetGuestAddress(), cur_thread, static_cast<u32>(cs->owning_thread),
++      static_cast<i32>(cs->recursion_count), LockCount(*cs).load(), spin_count);
 +
    if (cs->owning_thread == cur_thread) {
      ++LockCount(*cs);
      cs->recursion_count++;
-@@ -479,6 +486,10 @@
+@@ -479,6 +488,10 @@
  }
  
  void RtlLeaveCriticalSection_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
-+  REXKRNL_TRACE("RtlLeaveCriticalSection cs={:#x} thread={:#x} recursion={}",
++  REXKRNL_TRACE("RtlLeaveCriticalSection cs={:#x} thread={:#x} recursion={} lock={}",
 +                cs.GetGuestAddress(),
 +                KernelThread::GetCallingThread()->GetGuestObject(),
-+                static_cast<i32>(cs->recursion_count));
++                static_cast<i32>(cs->recursion_count), LockCount(*cs).load());
    REX_ASSERT(cs->owning_thread == KernelThread::GetCallingThread()->GetGuestObject());
  
    REX_ASSERT(cs->recursion_count > 0);
