@@ -1,0 +1,163 @@
+fifa2010wc patch 0005 for ReXGlue v0.11.0 (a3e1d82), on top of 0002 to 0004: the
+synchronisation calls a stalled title is read from
+
+Need (D-025, J3): with the two modules loaded and the boot loop gone, the game loads four
+megabytes of assets, starts its Filesystem and AssetStream threads, and stops with every
+guest thread asleep. Their stacks, read from the report each thread writes on a signal,
+say what they wait on: the main thread is inside RtlEnterCriticalSection, a worker inside
+NtWaitForSingleObjectEx. Which section, which object, and who holds or signals them is in
+none of the logs: those calls are the only synchronisation ones ReXGlue does not trace,
+their neighbours (RtlInitializeCriticalSection, NtCreateEvent) being traced.
+
+Change: a trace line in RtlEnterCriticalSection and RtlLeaveCriticalSection with the
+section, the calling thread and the recursion count; one in NtWaitForSingleObjectEx with
+the object handle, the alertable flag and the timeout; one in KeSetEvent and NtSetEvent
+with the event. All at the trace level of the kernel category, so a normal run writes
+nothing and only a diagnosis run pays for them.
+
+Tests (tests/unit/kernel/sync_trace_test.cpp, run in checkPhase): on the kernel fixture, a
+guest thread initialises a section, enters it and leaves it; the lines are in the log with
+the section and the thread.
+
+Provenance: written for this project against v0.11.0 (a3e1d82). Not a patch of project A.
+Touches no XEX or cryptography file (O3, D-015). It changes no behaviour: it only writes.
+
+--- a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+@@ -439,6 +439,13 @@
+   u32 cur_thread = KernelThread::GetCallingThread()->GetGuestObject();
+   u32 spin_count = cs->header.absolute * 256;
+ 
++  // fifa2010wc patch 0005: a title that stops with its threads asleep is read from the log,
++  // and these were the only synchronisation calls it did not hold. Trace level, so a normal
++  // run writes nothing.
++  REXKRNL_TRACE("RtlEnterCriticalSection cs={:#x} thread={:#x} owner={:#x} recursion={}",
++                cs.GetGuestAddress(), cur_thread, static_cast<u32>(cs->owning_thread),
++                static_cast<i32>(cs->recursion_count));
++
+   if (cs->owning_thread == cur_thread) {
+     ++LockCount(*cs);
+     cs->recursion_count++;
+@@ -479,6 +486,10 @@
+ }
+ 
+ void RtlLeaveCriticalSection_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
++  REXKRNL_TRACE("RtlLeaveCriticalSection cs={:#x} thread={:#x} recursion={}",
++                cs.GetGuestAddress(),
++                KernelThread::GetCallingThread()->GetGuestObject(),
++                static_cast<i32>(cs->recursion_count));
+   REX_ASSERT(cs->owning_thread == KernelThread::GetCallingThread()->GetGuestObject());
+ 
+   REX_ASSERT(cs->recursion_count > 0);
+--- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+@@ -16,6 +16,7 @@
+ #include <cstddef>
+ #include <cstring>
+ #include <memory>
++#include <string>
+ #include <vector>
+ 
+ #include <rex/chrono.h>
+@@ -472,6 +473,8 @@
+ }
+ 
+ u32 KeSetEvent_entry(GuestPtrT<X_KEVENT> event_ptr, u32 increment, u32 wait) {
++  // fifa2010wc patch 0005: who signals, to read a deadlock against the waits above.
++  REXKRNL_TRACE("KeSetEvent event={:#x}", event_ptr.GetGuestAddress());
+   return KeSetEvent(event_ptr.GetGuestAddress(), increment, wait);
+ }
+ 
+@@ -540,6 +543,7 @@
+ }
+ 
+ u32 NtSetEvent_entry(u32 handle, MappedU32 previous_state_ptr) {
++  REXKRNL_TRACE("NtSetEvent handle={:#x}", handle);
+   return NtSetEvent(handle, previous_state_ptr);
+ }
+ 
+@@ -928,6 +932,9 @@
+ u32 NtWaitForSingleObjectEx_entry(u32 object_handle, u32 wait_mode, u32 alertable,
+                                   MappedU64 timeout_ptr) {
+   u64 timeout = timeout_ptr ? static_cast<u64>(*timeout_ptr) : 0u;
++  // fifa2010wc patch 0005: which object a thread waits on, and whether it ever ends.
++  REXKRNL_TRACE("NtWaitForSingleObjectEx handle={:#x} alertable={} timeout={}", object_handle,
++                alertable, timeout_ptr ? std::to_string(timeout) : std::string("none"));
+   ObjectPin object = kernel::GetCurrent().GetObjectTable().Get(object_handle);
+   if (!object) {
+     return X_STATUS_INVALID_HANDLE;
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -15,6 +15,7 @@
+   hid/key_chord_test.cpp
+   hid/virtual_key_test.cpp
+   kernel/heap_allocation_test.cpp
++  kernel/sync_trace_test.cpp
+   kernel/access_violation_test.cpp
+   kernel/memory_budget_test.cpp
+   base/byte_swap_test.cpp
+--- /dev/null
++++ b/tests/unit/kernel/sync_trace_test.cpp
+@@ -0,0 +1,62 @@
++/**
++ * @file        tests/unit/kernel/sync_trace_test.cpp
++ * @brief       The synchronisation calls write what a stalled title needs (fifa2010wc patch)
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include <string>
++#include <vector>
++
++#include <rex/logging/log_category.h>
++#include <rex/logging/logger.h>
++
++#include "kernel_fixture.h"
++#include "rex_test.h"
++
++namespace {
++
++using rex::u32;
++using rex::test::Caller;
++using rex::test::KernelFixture;
++
++class LineSink final : public rex::log::ILogSink {
++ public:
++  void Write(const rex::log::Message& message) override { lines.emplace_back(message.text); }
++  void Flush() override {}
++  std::vector<std::string> lines;
++};
++
++bool Holds(const std::vector<std::string>& lines, std::string_view text) {
++  for (const auto& line : lines) {
++    if (line.find(text) != std::string::npos) {
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
++REX_TEST_CASE("A critical section and a wait write who takes what", "[kernel][synctrace]") {
++  LineSink sink;
++  auto sink_guard = REX_LOGGER().AddSink(sink);
++  const std::string level = REX_LOGGER().level.Get();
++  REQUIRE(REX_LOGGER().level.Set("trace"));
++
++  {
++    KernelFixture fixture;
++    fixture.RunOnGuestThread([](Caller& c) {
++      const u32 cs = rex::test::PutFilled(c, 0x20);
++      c.Kernel("RtlInitializeCriticalSection", {cs});
++      c.Kernel("RtlEnterCriticalSection", {cs});
++      c.Kernel("RtlLeaveCriticalSection", {cs});
++    });
++  }
++
++  REQUIRE(REX_LOGGER().level.Set(level));
++  CHECK(Holds(sink.lines, "RtlEnterCriticalSection cs="));
++  CHECK(Holds(sink.lines, "RtlLeaveCriticalSection cs="));
++  CHECK(Holds(sink.lines, "thread="));
++}
