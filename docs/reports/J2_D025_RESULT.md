@@ -9,9 +9,10 @@
 
 ## 1. Résultat en une ligne
 
-L'exécutable natif existe, démarre, ouvre sa fenêtre Vulkan et **charge les deux modules du
-jeu** : `fifadllzf.xex` enregistre ses 99 681 fonctions [V]. Le fil invité principal part
-ensuite en boucle dans l'init de ce module, sans appel noyau [V] ; c'est le point d'arrêt.
+L'exécutable natif existe, démarre, ouvre sa fenêtre Vulkan, **charge les deux modules du
+jeu**, lit 4 Mo de ses archives et lance ses 17 fils, dont son gestionnaire de travaux et son
+système de fichiers [V]. Il s'immobilise ensuite sur une section critique du jeu laissée non
+initialisée : §7. J3 n'est pas franchi.
 
 ## 2. Ce qui a été exécuté, dans l'ordre
 
@@ -23,16 +24,18 @@ ensuite en boucle dans l'init de ce module, sans appel noyau [V] ; c'est le poin
 | 2 | Correctifs SDK 0002 et 0003 | compilation **sans erreur** [V] |
 | J3 | Premier démarrage | Vulkan, fenêtre, mémoire invitée, code invité exécuté [V] |
 | J3 | Dérogation G-4 (D-026) | les deux modules chargent [V] |
+| J3 | Correctif SDK 0004 | la boucle du démarrage disparaît ; messages du constructeur 632 → 269 [V] |
+| J3 | Overlay retiré, correctif 0005 (diagnostic) | le jeu charge ses actifs et s'arrête sur une section critique à zéro [V] |
 
 ## 3. Génération retenue
 
-Dernière génération, `b2-run-20261201T130305Z` [V] :
+La génération qui a d'abord fait compiler l'hôte, `b2-run-20261201T130305Z`, sortait 0 avec
+718 fichiers, une validation sans erreur (`unresolved_calls 0`, `millicode_errors 0`,
+`config_errors 0`) et **632** messages du constructeur contre 1801 au deuxième essai [V].
 
-- `codegen` sort 0, 718 fichiers écrits, validation sans erreur
-  (`unresolved_calls 0`, `millicode_errors 0`, `config_errors 0`) ;
-- messages du constructeur de code (D-024) : **632**, contre 1801 au deuxième essai ;
-  C2.1 n'est pas tenue, ce que D-025 n'exige plus pour compiler ;
-- `entry_diagnostics 42`.
+Les générations suivantes ont suivi les correctifs du SDK et le retrait de l'overlay : 269
+messages avec l'overlay et le correctif 0004, 427 sans overlay [V]. C2.1 n'est tenue dans
+aucune, ce que D-025 n'exige plus pour compiler.
 
 Les sorties de chaque génération sont conservées à côté de la courante
 (9 dossiers, 3,3 Gio au total, 1,3 Tio libres) [V] ; rien n'a été supprimé.
@@ -47,12 +50,13 @@ Les sorties de chaque génération sont conservées à côté de la courante
   figure, car il vise les binaires du SDK, dont les dépendances sont toutes dans le magasin :
   la vérification a été refaite à la main sur le même critère.
 
-## 5. Les deux correctifs du SDK
+## 5. Les correctifs du SDK
 
-Tous deux dans le mécanisme établi (`patches/rexglue-sdk/`, D-011, A2), avec leur besoin et
+Tous dans le mécanisme établi (`patches/rexglue-sdk/`, D-011, A2), avec leur besoin et
 leur provenance en en-tête, leurs tests exécutés en `checkPhase`, et sans toucher un fichier
 XEX ou cryptographique (O3, D-015 ; contrôle `sdk-patches`). `nix build .#rexglue-sdk` :
-**2239 tests sur 2239** [V].
+**2243 tests sur 2243** [V]. Les deux premiers font compiler, les deux suivants font
+démarrer ; le détail de 0004 et 0005 est au §8.
 
 - **0002** : les branchements de compteur (`bdz`, `bdnz` et leurs formes) ne classaient pas
   leur cible, contrairement à tous les autres chemins du constructeur.
