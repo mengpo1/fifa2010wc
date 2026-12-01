@@ -1,0 +1,137 @@
+fifa2010wc patch 0008 for ReXGlue v0.11.0 (a3e1d82), on top of 0002, 0003, 0004 and 0007: a
+conditional branch to a known function calls it
+
+Need (D-025, J3): with 0007 and G-5 the second module finishes its DllMain, the title reaches
+its asset threads, and it then dies on REXCPU_FATAL, "Unresolved branch from 0x831FCB80 to
+0x831FCB20", on its main thread inside the constructor list. 0x831FCB20 is a configured
+function of the module, written and registered under that very name; 0x831FCB80 is a `bne`
+sixteen bytes inside sub_831FCB70. The generated code of the module holds 215 of these fatal
+calls, which the builder counts as "unresolved conditional branch, no call target" (214 at
+the run of this patch), each one a path that ends the title the moment the game takes it.
+
+Cause: writing a conditional branch the classification calls a function, the builder asks
+FindCallTarget for the branch's own address and refuses when the scan recorded no call edge
+there -- although the target it holds is a function and the graph names it. The scan records
+such an edge for an unconditional branch out of a body, not for every conditional one, so a
+seed that names a function at the target of a conditional branch turns that branch into a
+fatal call instead of a jump.
+
+Change: when no edge was recorded and a function of the graph begins at the target, the branch
+calls that function and returns, as it does with the edge. The fatal stays for a target no
+function begins at, which is the case that is genuinely unresolved.
+
+Tests (tests/unit/codegen/conditional_branch_function_test.cpp, run in checkPhase): on a
+synthetic image of three functions, no game data, one branches on a condition to another; the
+body written calls it and holds no fatal call.
+
+Provenance: written for this project against v0.11.0 (a3e1d82). Not a patch of project A: its
+series holds nothing about this path. Touches no XEX or cryptography file (O3, D-015).
+
+diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
+--- a/src/codegen/builder/context.cpp
++++ b/src/codegen/builder/context.cpp
+@@ -413,6 +413,17 @@
+           Println("\t\treturn;");
+           Println("\t}}");
+         }
++      } else if (const FunctionNode* known = GetGraph().GetFunction(target);
++                 known && !known->IsImport()) {
++        // The classification already says a function begins at the target, and the graph
++        // names it. Only the call edge the scan records at the site is missing, which it
++        // does not record for every conditional branch; refusing on that alone writes a
++        // fatal call into a path the title does take.
++        emit_ctx.Reference(known->GetName());
++        Println("\tif ({}{}.{}) {{", negate ? "!" : "", CR(insn.operands[0]), cond);
++        Println("\t\t{}(ctx, base);", known->GetName());
++        Println("\t\treturn;");
++        Println("\t}}");
+       } else {
+         REXCG_ERROR("Unresolved conditional branch to 0x{:08X} from 0x{:08X} (no CallTarget)",
+                     target, base);
+diff -ruN a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -236,6 +236,7 @@
+   codegen/skip_lr_test.cpp
+   codegen/call_usage_test.cpp
+   codegen/ctr_branch_test.cpp
++  codegen/conditional_branch_function_test.cpp
+   codegen/entry_above_loop_test.cpp
+   codegen/fall_through_next_test.cpp
+   codegen/function_scanner_test.cpp
+diff -ruN a/tests/unit/codegen/conditional_branch_function_test.cpp b/tests/unit/codegen/conditional_branch_function_test.cpp
+--- /dev/null
++++ b/tests/unit/codegen/conditional_branch_function_test.cpp
+@@ -0,0 +1,72 @@
++/**
++ * @file        tests/unit/codegen/conditional_branch_function_test.cpp
++ * @brief       A conditional branch to a known function calls it (fifa2010wc patch)
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include "code_image.h"
++#include "rex_test.h"
++#include "temp_folder.h"
++
++#include <format>
++#include <string>
++#include <vector>
++
++namespace {
++
++using rex::i32;
++using rex::u32;
++
++constexpr u32 kBlr = 0x4E800020;
++constexpr u32 kCmplwi = 0x280B0000;  // cmplwi cr0,r11,0
++constexpr u32 kEntryIndex = 0;       // the first function of an image is its entry point
++constexpr u32 kFromIndex = 1;
++constexpr u32 kBranchIndex = 2;
++constexpr u32 kTargetIndex = 4;
++
++constexpr u32 Address(u32 index) {
++  return rex::test::kCodeImageBase + rex::test::kCodeImageCodeOffset + index * 4;
++}
++
++/** bne: bc 4,2,target, a conditional branch on the condition register. */
++constexpr u32 Bne(u32 from_index, u32 to_index) {
++  return 0x40820000 |
++         ((static_cast<i32>(to_index) - static_cast<i32>(from_index)) * 4 & 0x0000FFFC);
++}
++
++/**
++ * Three functions of a synthetic image, no game data: one branches on a condition to another,
++ * which is where a jump into a neighbour's code lands once a seed names a function there.
++ */
++std::string Generate() {
++  const std::vector<u32> words = {kBlr,
++                                  kCmplwi, Bne(kBranchIndex, kTargetIndex), kBlr,
++                                  kBlr};
++  const rex::test::PDataEntry pdata[] = {
++      {Address(kEntryIndex), 1}, {Address(kFromIndex), 3}, {Address(kTargetIndex), 1}};
++  rex::test::TempFolder folder;
++  const auto result = rex::test::GenerateFromImage(
++      folder, rex::test::BuildCodeImage(words, pdata), {}, /*force=*/false);
++  INFO((result ? std::string() : result.error().message));
++  REQUIRE(result);
++  const auto tree = rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
++  const auto begin = tree.find(std::format("DEFINE_REX_FUNC(sub_{:08X})", Address(kFromIndex)));
++  REQUIRE(begin != std::string::npos);
++  return tree.substr(begin, tree.find("\n}\n", begin) - begin);
++}
++
++}  // namespace
++
++REX_TEST_CASE("A conditional branch to a known function calls it",
++              "[codegen][conditionalbranchfunction]") {
++  const auto body = Generate();
++  CHECK(body.find(std::format("sub_{:08X}(ctx, base);", Address(kTargetIndex))) !=
++        std::string::npos);
++}
++
++REX_TEST_CASE("It writes no fatal call for that branch", "[codegen][conditionalbranchfunction]") {
++  const auto body = Generate();
++  CHECK(body.find("REXCPU_FATAL") == std::string::npos);
++}

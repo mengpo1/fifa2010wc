@@ -113,6 +113,9 @@ llvmPackages_20.stdenv.mkDerivation {
     # of calling what that function's first instruction calls (D-025, J3; the
     # constructor list of the second module stopped at its 142nd entry).
     ../patches/rexglue-sdk/0007-fall-through-next.patch
+    # 0008: a conditional branch to a known function calls it, instead of writing a
+    # fatal call because no call edge was recorded at the branch (D-025, J3).
+    ../patches/rexglue-sdk/0008-conditional-branch-function.patch
   ];
 
   nativeBuildInputs = [
