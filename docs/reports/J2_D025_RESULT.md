@@ -124,9 +124,32 @@ fil 6 lit l'adresse invitée `0x4` dans `sub_8215BF50` du module d'entrée, c'es
 déréférence un pointeur nul. Les deux symptômes s'excluent dans une même exécution [V].
 
 **Lecture** : une initialisation du jeu ne s'exécute pas, laissant derrière elle une section
-critique à zéro et un pointeur nul. Quelle initialisation reste **[I]**. Les fonctions de la
-chaîne de plantage ne sont nommées par aucune configuration du projet A : ce sont des
-fonctions découvertes.
+critique à zéro et un pointeur nul. Les fonctions de la chaîne de plantage ne sont nommées
+par aucune configuration du projet A : ce sont des fonctions découvertes.
+
+### Ce que la suite du diagnostic a établi
+
+- **Le blocage est déterministe** : `sub_8267BD20`, l'utilitaire d'entrée en section, est
+  appelé **287 fois** à chaque exécution, et la 287ᵉ porte sur la section non initialisée [V].
+  Seul le plantage, lui, est intermittent.
+- **Le correctif 0004 est exonéré** : sans lui, le titre s'arrête aussitôt sur
+  `Unresolved branch from 0x82682404 to 0x82682180`, trois fois sur trois [V]. C'est lui qui
+  porte le jeu jusqu'au chargement des actifs.
+- **L'ordonnancement est hors de cause** : ReXGlue ignore par défaut les priorités et les
+  affinités des fils invités (`runtime.ignore_thread_priorities`, `…_affinities`), que le jeu
+  pose 14 et 26 fois ; les honorer ne change ni les compteurs ni le blocage [V].
+- **La zone de données est vierge** : lue tous les quatre octets sur 0x839b0400-0x839b0a00,
+  elle donne 14 mots à `-1` — les 14 sections d'un tableau qu'une boucle initialise depuis
+  `sub_828435F8` — et 347 à `0`, dont la nôtre [V].
+- **Le chemin d'initialisation ne tourne jamais** : des six fonctions du module qui portent
+  cette adresse en immédiat, `sub_8284A808` tourne une fois et `sub_826ED660` 52 fois, tandis
+  que `sub_8284A890`, `sub_8284A950`, `sub_8388F780` et `sub_838D4468` ne tournent pas du
+  tout ; le seul appelant de `sub_8284A890` est `sub_8284AB60`, qui ne tourne pas non plus [V].
+
+Le jeu utilise donc ce sous-système sans l'avoir initialisé, de façon reproductible. Ce qui
+aurait dû déclencher cette initialisation reste **[I]** : l'établir demande de lire le code
+généré ou le code invité, que D-025 interdit à l'assistant. Le point d'entrée le plus court
+pour le porteur : ce que fait `sub_8284A808` autour de `+0x19b`, où elle prend la section.
 
 ## 8. Outils ajoutés
 

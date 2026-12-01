@@ -5,17 +5,16 @@
 // weak, so it takes its place at link time and calls the original through __imp__. Nothing
 // of what the game does changes.
 //
-// What it answers here: the title stops on one critical section of the module whose lock
-// word reads 0, which ReXGlue reads as held, while -1 means free, and that word is already
-// 0 at the first instructions of the module. Is that one section, or a whole run of them
-// the game never initialises?
+// What it answers here: the title stops on the critical section at 0x839b0838, which no
+// initialiser of the kernel ever touches, while a loop initialises fourteen others of one
+// array through sub_828435F8. Six functions of the module carry that address; three of them
+// sit together, and one is on the stack where the title stops. Which of them run, and does
+// the initialiser ever see that section?
 //
-// It reads four bytes every four bytes over six hundred bytes of the module's data, at one
-// fixed place, and reports three counts. No value of the game leaves the probe, and nothing
-// is written (D-025).
+// Counts and addresses only, reported when the process ends, from the host thread that
+// unwinds the statics: nothing is written and no value of the game leaves the probe (D-025).
 
 #include <atomic>
-#include <cstdint>
 
 #include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
@@ -26,50 +25,62 @@
 namespace {
 
 using rex::u32;
+using rex::u64;
 
-// The offset of lock_count in the guest structure: X_DISPATCH_HEADER of 16 bytes, then the
-// count. The section the main thread stops on is at 0x839b0838.
-constexpr u32 kLockOffset = 0x10;
-constexpr u32 kSweepFrom = 0x839b0400;
-constexpr u32 kSweepTo = 0x839b0a00;
+constexpr u32 kSection = 0x839b0838;
 
-std::atomic<bool> swept{false};
-std::atomic<int> free_slots{0};   // the word reads -1: a section ready to take
-std::atomic<int> held_slots{0};   // the word reads 0: a section that reads as held
-std::atomic<int> other_slots{0};  // anything else: no section at that place
+struct Counts {
+  const char* name;
+  std::atomic<u64> calls{0};
+  std::atomic<u64> on_section{0};  // called with that section as first argument
 
-void Sweep(const rex::u8* base) {
-  for (u32 at = kSweepFrom; at + kLockOffset + 4 <= kSweepTo; at += 4) {
-    const auto word = *reinterpret_cast<const volatile std::int32_t*>(base + at + kLockOffset);
-    if (word == -1) {
-      free_slots.fetch_add(1, std::memory_order_relaxed);
-    } else if (word == 0) {
-      held_slots.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      other_slots.fetch_add(1, std::memory_order_relaxed);
+  void enter(const PPCContext& ctx) {
+    calls.fetch_add(1, std::memory_order_relaxed);
+    if (ctx.r3.u32 == kSection) {
+      on_section.fetch_add(1, std::memory_order_relaxed);
     }
   }
-}
+};
+
+Counts init_wrapper{"sub_828435F8 (initialises a section)"};
+Counts user_a{"sub_8284A808 (on the stack of the stall)"};
+Counts user_b{"sub_8284A890"};
+Counts user_c{"sub_8284A950"};
+Counts user_d{"sub_826ED660"};
+Counts user_e{"sub_8388F780"};
+Counts user_f{"sub_838D4468"};
+Counts taker{"sub_8267BD20 (takes the section)"};
+Counts maybe_init{"sub_8284AB60 (the only caller of the initialiser)"};
+
+Counts* const all[] = {&init_wrapper, &user_a, &user_b, &user_c,
+                       &user_d, &user_e, &user_f, &taker, &maybe_init};
 
 struct Report {
   ~Report() {
-    REXLOG_INFO("boot probe: the data around the section, read every four bytes as a lock "
-                "word: {} free (-1), {} held (0), {} neither",
-                free_slots.load(std::memory_order_relaxed),
-                held_slots.load(std::memory_order_relaxed),
-                other_slots.load(std::memory_order_relaxed));
+    for (const Counts* one : all) {
+      REXLOG_INFO("boot probe: {} entered {} times, {} of them on that section", one->name,
+                  one->calls.load(std::memory_order_relaxed),
+                  one->on_section.load(std::memory_order_relaxed));
+    }
   }
 };
 const Report report;
 
 }  // namespace
 
-// Early in the module, on the path the main thread takes before it reaches the section.
-REX_EXTERN(__imp__sub_82658150);
-REX_HOOK_RAW(sub_82658150) {
-  bool expected = false;
-  if (swept.compare_exchange_strong(expected, true)) {
-    Sweep(base);
+#define WC2010_PROBE(symbol, counts)        \
+  REX_EXTERN(__imp__##symbol);              \
+  REX_HOOK_RAW(symbol) {                    \
+    (counts).enter(ctx);                    \
+    __imp__##symbol(ctx, base);             \
   }
-  __imp__sub_82658150(ctx, base);
-}
+
+WC2010_PROBE(sub_828435F8, init_wrapper)
+WC2010_PROBE(sub_8284A808, user_a)
+WC2010_PROBE(sub_8284A890, user_b)
+WC2010_PROBE(sub_8284A950, user_c)
+WC2010_PROBE(sub_826ED660, user_d)
+WC2010_PROBE(sub_8388F780, user_e)
+WC2010_PROBE(sub_838D4468, user_f)
+WC2010_PROBE(sub_8267BD20, taker)
+WC2010_PROBE(sub_8284AB60, maybe_init)
