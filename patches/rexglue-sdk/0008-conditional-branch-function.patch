@@ -17,37 +17,75 @@ seed that names a function at the target of a conditional branch turns that bran
 fatal call instead of a jump.
 
 Change: when no edge was recorded and a function of the graph begins at the target, the branch
-calls that function and returns, as it does with the edge. The fatal stays for a target no
-function begins at, which is the case that is genuinely unresolved.
+enters that function. It enters it by a tail call, where a tail call is allowed: such a branch
+backwards is how a loop whose head a seed named a function of its own reaches that head again,
+and a call would spend a frame of the host stack on every turn of it. The fatal stays for a
+target no function begins at, which is the case that is genuinely unresolved.
 
 Tests (tests/unit/codegen/conditional_branch_function_test.cpp, run in checkPhase): on a
 synthetic image of three functions, no game data, one branches on a condition to another; the
-body written calls it and holds no fatal call.
+body written enters it by a tail call and holds no fatal call.
 
 Provenance: written for this project against v0.11.0 (a3e1d82). Not a patch of project A: its
 series holds nothing about this path. Touches no XEX or cryptography file (O3, D-015).
 
 diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
+diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
+diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
 --- a/src/codegen/builder/context.cpp
 +++ b/src/codegen/builder/context.cpp
-@@ -413,6 +413,17 @@
-           Println("\t\treturn;");
-           Println("\t}}");
-         }
-+      } else if (const FunctionNode* known = GetGraph().GetFunction(target);
-+                 known && !known->IsImport()) {
-+        // The classification already says a function begins at the target, and the graph
-+        // names it. Only the call edge the scan records at the site is missing, which it
-+        // does not record for every conditional branch; refusing on that alone writes a
-+        // fatal call into a path the title does take.
-+        emit_ctx.Reference(known->GetName());
+@@ -393,16 +393,34 @@
+       break;
+ 
+     case TargetType::kFunction:
+-    case TargetType::kImport:
+-      if (const auto* call_target = FindCallTarget(base)) {
+-        if (call_target->IsFunction()) {
+-          auto* target_fn = call_target->AsFunction();
+-          emit_ctx.Reference(target_fn->GetName());
+-          Println("\tif ({}{}.{}) {{", negate ? "!" : "", CR(insn.operands[0]), cond);
+-          Println("\t\t{}(ctx, base);", target_fn->GetName());
++    case TargetType::kImport: {
++      // The function the branch enters: the one the edge recorded at this address names, or,
++      // when the scan recorded no edge here -- which it does not for every conditional
++      // branch -- the one the graph has at the target. Refusing on the missing edge alone
++      // wrote a fatal call into a path the title does take.
++      const FunctionNode* entered = nullptr;
++      const auto* call_target = FindCallTarget(base);
++      if (call_target && call_target->IsFunction()) {
++        entered = call_target->AsFunction();
++      } else if (!call_target) {
++        const FunctionNode* known = GetGraph().GetFunction(target);
++        entered = known && !known->IsImport() ? known : nullptr;
++      }
++      if (entered) {
++        emit_ctx.Reference(entered->GetName());
 +        Println("\tif ({}{}.{}) {{", negate ? "!" : "", CR(insn.operands[0]), cond);
-+        Println("\t\t{}(ctx, base);", known->GetName());
-+        Println("\t\treturn;");
++        // A tail call where one is allowed, not a call and a return: a conditional branch
++        // backwards is how a loop whose head a seed named a function of its own reaches that
++        // head again, and a call would spend a frame of the host stack on every turn of it.
++        if (CanTailCall() && !entered->GetMillicode() && !entered->IsRegisterSharing()) {
++          Println("\t\tREX_MUSTTAIL return {}(ctx, base);", entered->GetName());
++        } else {
++          Println("\t\t{}(ctx, base);", entered->GetName());
+           Println("\t\treturn;");
+-          Println("\t}}");
+-        } else if (call_target->IsImport()) {
++        }
 +        Println("\t}}");
-       } else {
-         REXCG_ERROR("Unresolved conditional branch to 0x{:08X} from 0x{:08X} (no CallTarget)",
-                     target, base);
++      } else if (call_target) {
++        if (call_target->IsImport()) {
+           const auto& import_target = std::get<CallTarget::ToImport>(call_target->value);
+           std::string func_name = "__imp__" + import_target.name;
+           std::replace(func_name.begin(), func_name.end(), '@', '_');
+@@ -420,6 +438,7 @@
+                 negate ? "!" : "", CR(insn.operands[0]), cond, base, target);
+       }
+       break;
++    }
+ 
+     case TargetType::kUnknown:
+       REXCG_ERROR("Unresolved conditional branch to 0x{:08X} from 0x{:08X}", target, base);
 diff -ruN a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
 --- a/tests/unit/CMakeLists.txt
 +++ b/tests/unit/CMakeLists.txt
@@ -62,10 +100,10 @@ diff -ruN a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
 diff -ruN a/tests/unit/codegen/conditional_branch_function_test.cpp b/tests/unit/codegen/conditional_branch_function_test.cpp
 --- /dev/null
 +++ b/tests/unit/codegen/conditional_branch_function_test.cpp
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,79 @@
 +/**
 + * @file        tests/unit/codegen/conditional_branch_function_test.cpp
-+ * @brief       A conditional branch to a known function calls it (fifa2010wc patch)
++ * @brief       A conditional branch to a known function enters it (fifa2010wc patch)
 + *
 + * @license     BSD 3-Clause License
 + *              See LICENSE file in the project root for full license text.
@@ -124,11 +162,18 @@ diff -ruN a/tests/unit/codegen/conditional_branch_function_test.cpp b/tests/unit
 +
 +}  // namespace
 +
-+REX_TEST_CASE("A conditional branch to a known function calls it",
++REX_TEST_CASE("A conditional branch to a known function enters it",
 +              "[codegen][conditionalbranchfunction]") {
 +  const auto body = Generate();
 +  CHECK(body.find(std::format("sub_{:08X}(ctx, base);", Address(kTargetIndex))) !=
 +        std::string::npos);
++}
++
++REX_TEST_CASE("It spends no frame of the host stack on it",
++              "[codegen][conditionalbranchfunction]") {
++  const auto body = Generate();
++  CHECK(body.find(std::format("REX_MUSTTAIL return sub_{:08X}(ctx, base);",
++                              Address(kTargetIndex))) != std::string::npos);
 +}
 +
 +REX_TEST_CASE("It writes no fatal call for that branch", "[codegen][conditionalbranchfunction]") {
