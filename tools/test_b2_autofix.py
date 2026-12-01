@@ -414,6 +414,22 @@ class AutofixTest(unittest.TestCase):
         with self.assertRaises(autofix.Refused):
             autofix.pin(self.private, ["0x82100A00 "])
 
+    def test_pin_marks_an_entry_as_sharing_registers(self):
+        # A function carved out of the middle of another one must let its caller sync the
+        # registers ReXGlue keeps in locals, or a wait loop split that way never ends.
+        text = "\n".join(autofix.pin(self.private, ["0x82100A00", "0x82100400"],
+                                     share_registers=True))
+        self.assertIn("2 addresses, 1 seeds added, 1 already configured, "
+                      "2 marked as sharing registers", text)
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(module["functions"]["0x82100A00"],
+                         {"name": "sub_82100A00", "share_registers": True})
+        self.assertEqual(module["functions"]["0x82100400"],
+                         {"name": "sub_82100400", "share_registers": True})
+        self.assertEqual(project.autofix_check(
+            self.read("project/config/autofix/fifadllzf.toml").encode())[0], [])
+        self.assertNotRegex(text, r"0x[0-9A-Fa-f]{8}|sub_")
+
     def test_forget_removes_the_entries_it_names(self):
         autofix.seed(self.private, RUN)
         before = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))

@@ -266,7 +266,7 @@ M1_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # undoes it all.
 AUTOFIX_DIR = "autofix"
 AUTOFIX_KEY = re.compile(r"^0x[0-9A-F]{8}$")
-AUTOFIX_FIELDS = {"name", "size", "end", "parent"}
+AUTOFIX_FIELDS = {"name", "size", "end", "parent", "share_registers"}
 MAX_AUTOFIX_ENTRIES = 200000
 MAX_FILE_READ = 64 << 20
 MAX_JOURNAL_READ = 1 << 20
@@ -1381,8 +1381,10 @@ def autofix_include(xex):
 def autofix_check(data):
     """(problems, entries) of an autofix overlay (D-025): only a [functions] table whose keys are
     upper-case 0xXXXXXXXX addresses and whose values hold only name (sub_<that address>),
-    size or end (positive integers, not both, end above the address) and parent (an
-    address). Problems are fixed texts: no address or value."""
+    size or end (positive integers, not both, end above the address), parent (an address)
+    and share_registers (a boolean: the caller syncs its localized registers across the
+    call, which a function carved out of the middle of another one needs, since ReXGlue
+    keeps CR, CTR and XER in locals). Problems are fixed texts: no address or value."""
     try:
         table = tomllib.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
@@ -1399,7 +1401,8 @@ def autofix_check(data):
             continue
         address = int(key, 16)
         if not isinstance(value, dict) or not value or set(value) - AUTOFIX_FIELDS:
-            problems.add("autofix overlay: an entry is not a table of name, size, end, parent")
+            problems.add("autofix overlay: an entry is not a table of name, size, end, "
+                         "parent, share_registers")
             continue
         if "name" in value and value["name"] != f"sub_{key[2:]}":
             problems.add("autofix overlay: a name is not sub_<its address>")
@@ -1408,6 +1411,8 @@ def autofix_check(data):
                                    or isinstance(value[field], bool)
                                    or not 0 < value[field] <= 0xFFFFFFFF):
                 problems.add(f"autofix overlay: a {field} is not a positive 32-bit integer")
+        if "share_registers" in value and not isinstance(value["share_registers"], bool):
+            problems.add("autofix overlay: a share_registers is not a boolean")
         if "size" in value and "end" in value:
             problems.add("autofix overlay: an entry has both size and end")
         if isinstance(value.get("end"), int) and value["end"] <= address:

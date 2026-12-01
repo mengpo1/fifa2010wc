@@ -29,7 +29,12 @@ in an overlay of the private test configuration:
                                diagnostic in the generated file: this tool reads that file to
                                find it, and only its address leaves the tool
   pin --address <0x…>          add a start seed at one address, named rather than read from a
-                               log, to try a boundary. Repeatable; `forget` undoes it
+                               log, to try a boundary. Repeatable; `forget` undoes it.
+                               --share-registers marks those entries so that the caller syncs
+                               its localized registers across the call (ReXGlue keeps CR, CTR
+                               and XER in locals): a function carved out of the middle of
+                               another one does not see them otherwise, and a wait loop split
+                               that way never ends
   forget --address <0x…>       remove one entry of an overlay, by its address, when a seed
                                proves to split a function of the game: the generated code
                                then loops between the halves instead of running the loop the
@@ -284,9 +289,13 @@ def render_overlay(entries):
     lines = ["# D-025: autofix overlay of the private test configuration, written by",
              "# tools/b2_autofix.py. Not a file of project A; remove its include to undo it.",
              "", "[functions]"]
+    def written(value):
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        return f'"{value}"' if isinstance(value, str) else f"0x{value:X}"
+
     for key in sorted(entries):
-        fields = ", ".join(f'{k} = "{v}"' if isinstance(v, str) else f"{k} = 0x{v:X}"
-                           for k, v in sorted(entries[key].items()))
+        fields = ", ".join(f"{k} = {written(v)}" for k, v in sorted(entries[key].items()))
         lines.append(f"{key} = {{ {fields} }}")
     return "\n".join(lines) + "\n"
 
@@ -555,9 +564,11 @@ def addresses_of(values):
     return found
 
 
-def pin(private, addresses, dry_run=False):
+def pin(private, addresses, dry_run=False, share_registers=False):
     """Add a start seed at each named address, in the overlay of the module whose code range
-    holds it. The same entry as a seed read from a log, and `forget` undoes it."""
+    holds it. The same entry as a seed read from a log, and `forget` undoes it. With
+    `share_registers`, the entry also carries that field, on an address already configured
+    as well."""
     wanted = addresses_of(addresses)
     binaries, text = manifest_binaries(private)
     ranges = [code_range(private, b) for _, _, b in binaries]
@@ -576,16 +587,22 @@ def pin(private, addresses, dry_run=False):
         include = project.autofix_include(xex)
         consumed = configured_entries(private, binary, skip=include)
         known = set(consumed) | {int(k, 16) for k in entries}
-        added = 0
+        added, marked = 0, 0
         for value in sorted(values):
-            if value in known:
-                continue
-            entries[f"0x{value:08X}"] = {"name": f"sub_{value:08X}"}
-            added += 1
+            key = f"0x{value:08X}"
+            if value not in known:
+                entries[key] = {"name": f"sub_{value:08X}"}
+                added += 1
+            if share_registers:
+                entry = dict(entries.get(key) or {"name": f"sub_{value:08X}"})
+                entry["share_registers"] = True
+                entries[key] = entry
+                marked += 1
         lowered = no_overlap(entries, known | values)
         plans.append((path, entries, include, bool(entries)))
         lines.append(f"{label}: {len(values)} addresses, {added} seeds added, "
                      f"{len(values) - added} already configured, "
+                     f"{marked} marked as sharing registers, "
                      f"{lowered} ends lowered to the next start, "
                      f"{len(entries)} overlay entries")
     if dry_run:
@@ -663,6 +680,8 @@ def main(argv):
     five = sub.add_parser("pin", help="add a start seed at one address, by its address")
     five.add_argument("--address", action="append", required=True,
                       help="an address in a module's code (repeatable)")
+    five.add_argument("--share-registers", action="store_true",
+                      help="also mark the entries so the caller syncs its localized registers")
     five.add_argument("--dry-run", action="store_true")
     four = sub.add_parser("forget", help="remove one entry of an overlay, by its address")
     four.add_argument("--address", action="append", required=True,
@@ -682,7 +701,7 @@ def main(argv):
         elif args.command == "bound":
             lines = bound(args.private, args.build_log, args.dry_run)
         elif args.command == "pin":
-            lines = pin(args.private, args.address, args.dry_run)
+            lines = pin(args.private, args.address, args.dry_run, args.share_registers)
         elif args.command == "forget":
             lines = forget(args.private, args.address, args.dry_run)
         elif args.command == "normalize":
