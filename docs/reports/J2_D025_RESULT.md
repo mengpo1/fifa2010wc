@@ -1,7 +1,7 @@
-# Rapport de la démarche D-025 — exécutable natif obtenu, démarré, deux modules chargés
+# Rapport de la démarche D-025 — initialisation du jeu franchie, rendu atteint
 
 > Démarche expérimentale accélérée D-025, exécutée par Remote Control sur la machine du
-> porteur les 2026-11-30 et 2026-12-01, sur la branche `claude/j2-b5-host`.
+> porteur du 2026-11-30 au 2026-12-02, sur la branche `claude/j2-b5-host`.
 > Ce rapport ne reprend que des nombres, des adresses, des noms de fonctions et des statuts :
 > aucun corps de code généré, aucune ressource du jeu, aucun chemin du dossier privé
 > (D-007, D-025, CP-5).
@@ -9,10 +9,13 @@
 
 ## 1. Résultat en une ligne
 
-L'exécutable natif existe, démarre, ouvre sa fenêtre Vulkan, **charge les deux modules du
-jeu**, lit 4 Mo de ses archives et lance ses 17 fils, dont son gestionnaire de travaux et son
-système de fichiers [V]. Il s'immobilise ensuite sur une section critique du jeu laissée non
-initialisée : §7. J3 n'est pas franchi.
+L'exécutable natif existe, démarre, charge les deux modules du jeu, **exécute l'intégralité de
+l'initialisation du second module** — ses 5595 constructeurs, un par un, mesurés [V] —, ouvre
+ses archives de données réelles, programme ses registres audio, crée son fil de rendu et
+**présente des trames Vulkan** [V]. Il meurt ensuite au bout de 1,3 s sur une lecture à travers
+un pointeur nul, dans ce fil de rendu, au même endroit à trois essais sur trois [V].
+**L'initialisation du jeu est franchie ; le premier affichage significatif ne l'est pas
+encore** : §11.
 
 ## 2. Ce qui a été exécuté, dans l'ordre
 
@@ -195,9 +198,84 @@ compte à la fin du processus. C'est ainsi qu'a été établi que la boucle du d
 
 ## 10. État laissé
 
-- Dossier privé : overlay **retiré du manifeste** (1144 entrées conservées dans leurs
-  fichiers), G-4 appliquée, dernière sortie en place, binaires construits, aucun objet dans
-  `/dev/shm`, aucun processus du jeu.
-- Dépôt : 13 commits sur `claude/j2-b5-host`, arbre propre, **aucune fusion sur `main`**.
+- Dossier privé : overlay **nommé par le manifeste**, 5237 entrées (1153 des amorces de lot 3
+  et 4084 de la moisson de J3), G-4 appliquée, G-5 posée dans
+  `config/codegen_options.toml`, dernière sortie en place, binaires construits sans sonde,
+  aucun objet dans `/dev/shm`, aucun processus du jeu.
+- Dépôt : arbre propre, **aucune fusion sur `main`**.
 - Réversible : `b2_autofix.py drop` (overlay), `private_project.py table-base --restore`
-  (G-4), retrait des deux lignes de `nix/rexglue-sdk.nix` (correctifs SDK).
+  (G-4), les trois lignes de `codegen_options.toml` remises à `true` (G-5), retrait des lignes
+  de `nix/rexglue-sdk.nix` (correctifs SDK).
+
+## 11. Extension J3 — la cause racine de l'initialisation manquante, et ce qu'elle a ouvert
+
+### 11.1 Ce que l'analyse du code généré a établi [V]
+
+La nouvelle autorisation (analyse locale du code généré et des instructions invitées) a permis
+de remonter la chaîne complète. Les instructions PowerPC d'origine figurent en commentaire du
+code engendré, ce qui rend la comparaison directe.
+
+- La section critique sur laquelle le jeu s'immobilisait, `0x839B0838`, est le champ `+0x40`
+  d'un objet global du module à `0x839B07F8`. Cinq fonctions forment cette adresse : trois la
+  prennent, deux la relâchent, **aucune ne l'initialise**.
+- `sub_8267BD20(section, &délai)` est le preneur de verrou du jeu : il lit le délai pointé, et
+  `-1` y signifie attente infinie. Il renvoie la profondeur du verrou, à `cs+0x20` : `== 1`
+  veut dire « premier détenteur », ce que `sub_8284A808` compare — la forme d'un garde
+  « le premier appelant fait l'initialisation ».
+- `sub_8388F780` **est** l'initialiseur de cette section (il l'appelle avec `sub_8267CC60`).
+  Il n'a aucun appelant direct : c'est l'entrée **151** de la liste des constructeurs du
+  module, que `_initterm` parcourt de `0x838E0010` à `0x838E5B28` (5830 entrées, dont 5595 de
+  code), compteur en `r31` et borne en `r30`.
+- Sondage de douze entrées : les n° 1 à 100 tournent, les n° 150 et au-delà jamais. Sondage
+  des quarante-neuf intermédiaires avec leurs registres : le **n° 142**, `sub_8388F450`, rend
+  `r30` et `r31` abîmés, donc le curseur passe la borne et **`_initterm` sort**. Les 5453
+  constructeurs suivants ne tournent pas, dont celui qui initialise la section. Un compteur de
+  verrou à zéro se lit « pris, par personne » : le jeu attendait un propriétaire qui
+  n'existait pas.
+- Cause dans ReXGlue : une amorce de la moisson de pointeurs (notre configuration, héritée du
+  projet A) nomme une fonction à l'adresse de l'**épilogue** de `sub_8388F450` — celui qui
+  restaure `r30` et `r31`. Arrivé au bout de ses bornes, le générateur demandait
+  `EmitFunctionCall(block_end)`, un émetteur qui résout non pas l'adresse donnée mais l'arête
+  d'appel enregistrée **à** cette adresse ; la première instruction de l'épilogue étant un
+  appel, le corps écrit finissait par appeler cet appelé, épilogue sauté. **475 corps** du
+  module finissaient ainsi, **318** sur un épilogue qui restaure un registre non volatil.
+
+### 11.2 Les correctifs, et ce qu'ils ont débloqué
+
+| Correctif | Objet | Mesure après |
+|---|---|---|
+| **0007** | un corps qui court au-delà de ses bornes **entre** dans la fonction qui commence là | les constructeurs passent de 142 à **2174** |
+| **G-5** (D-027) | `ctr`, `xer`, `cr` quittent les variables locales : une chute traverse une frontière de fonction, et ce qu'une locale garde ne la traverse pas | les **5595** constructeurs tournent ; `DllMain` rend `TRUE` |
+| **0008** | un branchement conditionnel vers une fonction connue **y entre**, par un saut en queue, au lieu d'écrire un appel fatal faute d'arête enregistrée | sites fatals du module : **215 → 1** ; messages du constructeur 269 → 26 |
+| amorces | 4083 pointeurs de code de l'image, moissonnés dans le module chargé, qui désignent le milieu d'une fonction (86 574 valeurs distinctes relevées, dont 82 491 déjà des fonctions : la moisson est fiable à 96 %) | l'appel invalide à `0x82A30110` disparaît ; le jeu atteint son fil de rendu |
+| **0009** | diagnostic : le rapport de plantage dit l'état invité du fil (`r1`, `lr`, dernière cible indirecte) | les plantages suivants sont lisibles |
+
+`nix build .#rexglue-sdk` passe toute la suite à chaque étape, les nouveaux cas compris.
+
+### 11.3 Où le jeu s'arrête maintenant [V]
+
+Le fil `RenderThread` lit à travers un pointeur nul, champ `+0x170`, dans `sub_836601A8`
+(chaîne `sub_8365FC78 → sub_82F70A78 → sub_82F6DEA8 → sub_82F6A908 → sub_82F6A880 →
+sub_82F6A820 → sub_82F6A5D8 → sub_836601A8`). Déterministe : 3 essais sur 3, `r1` sain.
+
+Deux pièges de méthode, corrigés et notés pour la suite :
+
+- **les offsets du rapport de plantage sont décalés de `0x1000`** par rapport aux adresses
+  virtuelles des symboles (le rapport soustrait la base du fichier, le segment exécutable de
+  cette bibliothèque est `0x1000` plus loin). Deux séries de sentinelles posées d'après la
+  mauvaise correspondance n'ont rien déclenché ;
+- **un hook ne voit pas un appel que le compilateur hôte a inliné**. Les sondes qui comptent
+  des entrées atteintes indirectement (la liste des constructeurs) sont fiables ; celles posées
+  sur un appel direct du même voisinage peuvent rester muettes.
+
+### 11.4 Ce qui reste ouvert [I]
+
+- Quel pointeur est nul dans `sub_836601A8`, et quelle création ne l'a pas rempli. Le global
+  `0x83AE14C0` que cette fonction lit **est** renseigné avant la boucle de rendu (mesuré) : le
+  nul est un autre.
+- Le correctif **0004 n'est pas exonéré** : son utilité reste démontrée (il a supprimé la
+  boucle du démarrage), son innocuité ne l'est pas.
+- Les **anomalies d'ordonnancement ne sont pas exclues**, même si ce point de mort est
+  déterministe.
+- Le coût en vitesse de G-5 n'est pas mesuré.
+- 1 site fatal subsiste dans le code du module, et 25 messages du constructeur.
