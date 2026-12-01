@@ -83,21 +83,46 @@ celle du §7, valable quelles que soient ces tailles. Après application [V] :
 La valeur héritée du projet A (`0x86100000`) n'est pas reprise, conformément au §7, bien que
 le calcul montre qu'elle tiendrait aussi.
 
-## 7. Le point d'arrêt
+## 7. Ce que le jeu fait maintenant, et où il s'arrête
 
-Après le chargement du module, le fil invité principal consomme 100 % d'un cœur
-(599 tics en 6 s) **sans aucun appel noyau** [V] : il sonde de la mémoire. Son compteur
-ordinal, échantillonné par `ptrace` (registres et `/proc` seulement, jamais la mémoire du
-processus), reste dans `sub_82682230` et `sub_82682180` [V]. Le second fil invité que le jeu
-crée s'exécute 35 ms et se termine normalement [V].
+Après les correctifs 0003 et 0004, l'hôte compile **sans overlay** : les 1144 amorces que
+l'autofix avait posées ne sont plus nécessaires, et sans elles le plantage intermittent du
+démarrage disparaît (3 exécutions sur 3 propres contre 3 sur 3 en échec). L'overlay est donc
+retiré du manifeste (fichiers conservés, `drop` réversible) [V].
 
-Deux essais de frontières : retirer les deux amorces de cette zone donne
-`Unresolved branch from 0x82682404 to 0x82682180` et l'arrêt fatal de ReXGlue ; n'en garder
-qu'une laisse la même boucle [V]. La cause exacte reste **[I]** : l'établir demanderait de
-lire le corps du code généré ou la mémoire du processus, que D-025 interdit.
+Le jeu, lui, va bien plus loin [V] :
 
-**Suite proposée** : les `pc/fixes/` du projet A, écartés par C-a (D-021), traitent ce genre
-d'attente au démarrage ; les consulter est une décision de périmètre du porteur.
+- il charge ses deux modules, puis **4 Mo** de données depuis ses archives ;
+- il sonde ses fichiers de configuration (`d:\user.ini`, `d:\rna.ini`, …), absents, ce qui
+  ne l'arrête pas ;
+- il démarre **17 fils invités**, dont `Job Manager - Job Thread` (×4), `AssetStream::Load`,
+  `AssetStream::Unpack`, `AssetStream::Translate` et `Filesystem` (×3).
+
+Puis il s'immobilise, sans consommer de processeur. Le correctif 0005 (diagnostic) rend la
+scène lisible :
+
+| Sous-système | État mesuré |
+|---|---|
+| Fil principal ↔ `Filesystem` | **vivant** : 21 allers-retours de sémaphores, 5 lectures |
+| `Job Manager` (4 fils) | **mort** : chacun attend un sémaphore jamais libéré ; scrutin par seconde |
+| `AssetStream` (3 fils) | **en attente** d'un travail qui n'arrive pas |
+| Fil principal | bloqué dans `RtlEnterCriticalSection` sur `0x839b0838` |
+
+**La cause immédiate est chiffrée** : cette section est entrée avec `owner=0`, `recursion=0`
+et surtout **`lock=0`**, alors que « libre » s'écrit `-1` dans ReXGlue. Elle est donc marquée
+prise sans propriétaire : l'acquisition attend un événement que personne ne signalera. Or
+cette adresse n'apparaît dans **aucune** initialisation de section du journal, par l'une ou
+l'autre des deux fonctions du noyau, alors que le module en initialise bien d'autres dans la
+même zone (un tableau régulier, de `0x839b04d0` à `0x839b063c`, pas de 0x1C) [V].
+
+Une seconde forme du même défaut apparaît par intermittence : au lieu de s'immobiliser, le
+fil 6 lit l'adresse invitée `0x4` dans `sub_8215BF50` du module d'entrée, c'est-à-dire
+déréférence un pointeur nul. Les deux symptômes s'excluent dans une même exécution [V].
+
+**Lecture** : une initialisation du jeu ne s'exécute pas, laissant derrière elle une section
+critique à zéro et un pointeur nul. Quelle initialisation reste **[I]**. Les fonctions de la
+chaîne de plantage ne sont nommées par aucune configuration du projet A : ce sont des
+fonctions découvertes.
 
 ## 8. Outils ajoutés
 
@@ -109,6 +134,21 @@ ou retirer une amorce nommément). Chaque écriture est comptée, réversible, e
 tient que des nombres et des mots fixes.
 
 `tools/private_project.py` (41 tests) : G-4, ses contrôles et `table-base --set | --restore`.
+
+`app/src/wc2010_boot_probe.cpp` (option `WC2010_BOOT_PROBE`, jamais dans une construction
+normale) : des crochets qui comptent, sans journaliser dans le fil invité, et qui rendent
+compte à la fin du processus. C'est ainsi qu'a été établi que la boucle du démarrage tournait
+2 milliards de fois avec une seule signature d'arguments.
+
+**Correctifs du SDK 0004 et 0005** (en plus de 0002 et 0003) :
+
+- **0004** : une seconde entrée dans un même corps garde les blocs qu'elle atteint sous
+  elle. C'est le correctif qui a supprimé la boucle du démarrage ; ses tests reproduisent le
+  cas et échouaient avant le changement. Messages du constructeur : 632 → 269.
+- **0005**, diagnostic seul : les entrées et sorties de section critique (avec le compteur de
+  verrou), les attentes d'objet, les signalements d'événement et de sémaphore, et
+  l'initialisation avec compte de rotation. Niveau trace : une exécution normale n'écrit rien
+  et aucun comportement ne change.
 
 ## 9. Ce que le harnais a relevé, et ce que cela vaut
 
@@ -128,9 +168,9 @@ tient que des nombres et des mots fixes.
 
 ## 10. État laissé
 
-- Dossier privé : overlay à 1063 entrées, G-4 appliquée, sortie de
-  `b2-run-20261201T130305Z` en place, binaires construits, aucun objet dans `/dev/shm`,
-  aucun processus du jeu.
+- Dossier privé : overlay **retiré du manifeste** (1144 entrées conservées dans leurs
+  fichiers), G-4 appliquée, dernière sortie en place, binaires construits, aucun objet dans
+  `/dev/shm`, aucun processus du jeu.
 - Dépôt : 13 commits sur `claude/j2-b5-host`, arbre propre, **aucune fusion sur `main`**.
 - Réversible : `b2_autofix.py drop` (overlay), `private_project.py table-base --restore`
   (G-4), retrait des deux lignes de `nix/rexglue-sdk.nix` (correctifs SDK).

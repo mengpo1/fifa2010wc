@@ -1,18 +1,16 @@
-// fifa2010wc: the probe of the boot loop (D-025, milestone J3).
+// fifa2010wc: the probe of the boot stall (D-025, milestone J3).
 //
-// After the game loads its second module, the main guest thread loops at a hundred percent
-// with no kernel call, between two functions of that module (docs/reports/J2_D025_RESULT.md
-// section 7). This file hooks them to learn the shape of that loop: who calls whom, how
-// often, and from which address.
-//
-// It is built into the module library only when WC2010_BOOT_PROBE is ON, never in a normal
-// build (app/wc2010_host.cmake). A hook defines the function's own symbol, which the
+// Built into the module library and the host when WC2010_BOOT_PROBE is ON, never in a
+// normal build (app/wc2010_host.cmake). A hook defines the function's own symbol, which the
 // generated code declares weak, so it takes its place at link time and calls the original
-// through __imp__ (resources/templates/codegen/pch_h.inja of ReXGlue v0.11.0). Nothing of
-// what the game does changes.
+// through __imp__. Nothing of what the game does changes.
 //
-// What it writes: a name, a count and the address a call returns to, which D-025 allows.
-// Never a value the game holds, never a byte of its memory.
+// Counting only: a call into the host logger from a guest thread of this title has ended it
+// on a read of a null guest pointer, so what the probe reports goes out when the process
+// ends, from the host thread that unwinds the statics, never from a guest thread.
+//
+// What it writes: names, counts, and whether an argument register was zero, which D-025
+// allows. Never a value the game holds, never a byte of its memory.
 
 #include <array>
 #include <atomic>
@@ -28,77 +26,61 @@ namespace {
 using rex::u32;
 using rex::u64;
 
-// Counting only: a call into the host logger from a guest thread of this loop ends the title
-// on a read of a null guest pointer (A/B of 2026-12-01, five runs each way), while a hook
-// that only calls the original changes nothing. What this probe reports goes out when the
-// process ends, from the host thread that unwinds the statics, never from the guest thread.
-//
-// What it answers: does the loop make progress? It keeps no value of the game, only how many
-// distinct signatures of the first argument registers it has seen, capped, and whether the
-// last entry differs from the first. A signature is a mix of four registers, never written
-// out (D-025: counts and fixed words only).
-constexpr u64 kDistinctCap = 64;
-
-struct Trace {
+struct Counts {
+  const char* name;
   std::atomic<u64> calls{0};
-  std::atomic<u64> first{0};
-  std::atomic<u64> last{0};
-  std::atomic<u64> distinct{0};
-  std::array<std::atomic<u64>, kDistinctCap> seen{};
+  std::atomic<u64> first_null{0};   // r3 == 0 at entry
+  std::atomic<u64> second_null{0};  // r4 == 0 at entry
 
-  void enter(u64 signature) {
-    const u64 count = calls.fetch_add(1, std::memory_order_relaxed);
-    last.store(signature, std::memory_order_relaxed);
-    if (count == 0) {
-      first.store(signature, std::memory_order_relaxed);
+  void enter(const PPCContext& ctx) {
+    calls.fetch_add(1, std::memory_order_relaxed);
+    if (ctx.r3.u32 == 0) {
+      first_null.fetch_add(1, std::memory_order_relaxed);
     }
-    const u64 known = distinct.load(std::memory_order_relaxed);
-    for (u64 i = 0; i < known && i < kDistinctCap; ++i) {
-      if (seen[i].load(std::memory_order_relaxed) == signature) {
-        return;
-      }
-    }
-    if (known < kDistinctCap) {
-      seen[known].store(signature, std::memory_order_relaxed);
-      distinct.store(known + 1, std::memory_order_relaxed);
+    if (ctx.r4.u32 == 0) {
+      second_null.fetch_add(1, std::memory_order_relaxed);
     }
   }
 
-  void report(const char* name) const {
-    const u64 count = calls.load(std::memory_order_relaxed);
-    const u64 known = distinct.load(std::memory_order_relaxed);
-    REXLOG_INFO("boot probe: {} entered {} times, {}{} distinct argument signatures, "
-                "last {} the first", name, count, known >= kDistinctCap ? "at least " : "",
-                known, first.load(std::memory_order_relaxed) ==
-                       last.load(std::memory_order_relaxed) ? "equals" : "differs from");
+  void report() const {
+    REXLOG_INFO("boot probe: {} entered {} times, first argument null {} times, second {}",
+                name, calls.load(std::memory_order_relaxed),
+                first_null.load(std::memory_order_relaxed),
+                second_null.load(std::memory_order_relaxed));
   }
 };
 
-u64 signature(const PPCContext& ctx) {
-  return ctx.r3.u64 ^ (ctx.r4.u64 << 1) ^ (ctx.r5.u64 << 2) ^ (ctx.r6.u64 << 3);
-}
-
-Trace trace_sub_82682180;
-Trace trace_sub_82682230;
+Counts counts_sub_8215BF50{"sub_8215BF50"};
+Counts counts_sub_8215C360{"sub_8215C360"};
+Counts counts_sub_820FB718{"sub_820FB718"};
 
 struct Report {
   ~Report() {
-    trace_sub_82682180.report("sub_82682180");
-    trace_sub_82682230.report("sub_82682230");
+    counts_sub_8215BF50.report();
+    counts_sub_8215C360.report();
+    counts_sub_820FB718.report();
   }
 };
 const Report report;
 
 }  // namespace
 
-REX_EXTERN(__imp__sub_82682180);
-REX_HOOK_RAW(sub_82682180) {
-  trace_sub_82682180.enter(signature(ctx));
-  __imp__sub_82682180(ctx, base);
+// The chain the crash report names, from the faulting function up: it reads a guest address
+// of four, so some pointer it is given, or loads, is null.
+REX_EXTERN(__imp__sub_8215BF50);
+REX_HOOK_RAW(sub_8215BF50) {
+  counts_sub_8215BF50.enter(ctx);
+  __imp__sub_8215BF50(ctx, base);
 }
 
-REX_EXTERN(__imp__sub_82682230);
-REX_HOOK_RAW(sub_82682230) {
-  trace_sub_82682230.enter(signature(ctx));
-  __imp__sub_82682230(ctx, base);
+REX_EXTERN(__imp__sub_8215C360);
+REX_HOOK_RAW(sub_8215C360) {
+  counts_sub_8215C360.enter(ctx);
+  __imp__sub_8215C360(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_820FB718);
+REX_HOOK_RAW(sub_820FB718) {
+  counts_sub_820FB718.enter(ctx);
+  __imp__sub_820FB718(ctx, base);
 }

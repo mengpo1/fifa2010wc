@@ -65,21 +65,18 @@ if (EXISTS "${_wc2010_out}/dll_targets.cmake")
   include("${_wc2010_out}/dll_targets.cmake")
 endif ()
 
-# D-025, J3: the probe of the boot loop, in the module library and on demand only. A hook
-# takes the place of the weak symbol the generated code defines, so it is built with that
-# code, in its target (src/wc2010_boot_probe.cpp).
-option(WC2010_BOOT_PROBE "Build the boot probe into the module library (D-025)" OFF)
-if (WC2010_BOOT_PROBE)
-  if (NOT TARGET wc2010_fifadllzf)
-    message(FATAL_ERROR "WC2010_BOOT_PROBE needs the module target of the generated code")
-  endif ()
-  target_sources(wc2010_fifadllzf PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/wc2010_boot_probe.cpp")
-endif ()
-
 # The host, as `rexglue init` writes it: hooks in an OBJECT library (an archive would drop the
 # REX_EXPORT symbols), main.cpp on the executable.
 add_library(wc2010_common OBJECT "${CMAKE_CURRENT_LIST_DIR}/src/wc2010_hooks.cpp")
 rexglue_setup_host_library(wc2010_common)
+
+# D-025, J3: the probe of the boot stall, on demand only. A hook takes the place of the weak
+# symbol the generated code defines, so it is built in the target that links that code: the
+# host for a function of the entrypoint, the module library for one of the module.
+option(WC2010_BOOT_PROBE "Build the boot probe (D-025)" OFF)
+if (WC2010_BOOT_PROBE)
+  target_sources(wc2010_common PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/wc2010_boot_probe.cpp")
+endif ()
 add_executable(wc2010 "${CMAKE_CURRENT_LIST_DIR}/src/main.cpp")
 rexglue_setup_target(wc2010)
 target_link_libraries(wc2010 PRIVATE wc2010_common)
