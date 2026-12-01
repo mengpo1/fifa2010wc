@@ -401,6 +401,18 @@ class AutofixTest(unittest.TestCase):
         again = "\n".join(autofix.normalize(self.private))
         self.assertIn("0 ends lowered to the next start", again)
 
+    def test_forget_removes_the_entries_it_names(self):
+        autofix.seed(self.private, RUN)
+        before = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertIn("0x82100500", before["functions"])
+        text = "\n".join(autofix.forget(self.private, ["0x82100500", "0x82999999"]))
+        self.assertIn("[[modules]] #0: 1 entries removed", text)
+        self.assertIn("[entrypoint]: 0 entries removed", text)
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(module["functions"], {})
+        with self.assertRaises(autofix.Refused):
+            autofix.forget(self.private, ["82100500"])
+
     def test_a_build_log_outside_one_folder_of_logs_is_refused(self):
         for name in ("build1.log", "../build1.log", f"{BUILD}/../../build1.log",
                      f"{BUILD}/build1.txt", f"{BUILD}/sub/build1.log"):

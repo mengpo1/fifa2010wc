@@ -28,6 +28,10 @@ in an overlay of the private test configuration:
                                function is the last DEFINE_REX_FUNC above the line of the
                                diagnostic in the generated file: this tool reads that file to
                                find it, and only its address leaves the tool
+  forget --address <0x…>       remove one entry of an overlay, by its address, when a seed
+                               proves to split a function of the game: the generated code
+                               then loops between the halves instead of running the loop the
+                               function holds. Repeatable; counted, as every addition is
   normalize                    lower every end of the overlay that spans a configured start,
                                without adding anything: two explicit boundaries that overlap
                                make ReXGlue refuse the manifest (`config Overlapping
@@ -480,7 +484,9 @@ def write_plans(private, text, plans):
     """The action, under the lock, that writes each overlay and the includes of the manifest."""
     def apply():
         for path, entries, _, keep in plans:
-            if keep:
+            # An overlay emptied by `forget` is written empty, not left as it was; the
+            # manifest then names it no more (keep).
+            if keep or os.path.exists(path):
                 text_overlay = render_overlay(entries)
                 problems, _ = project.autofix_check(text_overlay.encode())
                 if problems:
@@ -537,6 +543,34 @@ def normalize(private, dry_run=False):
     return lines + ["overlays written; the manifest names each non-empty one last"]
 
 
+def forget(private, addresses, dry_run=False):
+    """Remove the named entries from the overlay of each binary that holds them."""
+    wanted = set()
+    for text in addresses:
+        if not re.fullmatch(r"0[xX][0-9A-Fa-f]{1,8}", text):
+            raise Refused("an address is not 0xXXXXXXXX")
+        wanted.add(int(text, 16))
+    binaries, text = manifest_binaries(private)
+    lines, plans = [], []
+    for label, xex, binary in binaries:
+        path, entries = overlay_entries(private, xex)
+        include = project.autofix_include(xex)
+        removed = 0
+        for value in sorted(wanted):
+            if entries.pop(f"0x{value:08X}", None) is not None:
+                removed += 1
+        consumed = configured_entries(private, binary, skip=include)
+        lowered = no_overlap(entries, set(consumed) | {int(k, 16) for k in entries})
+        plans.append((path, entries, include, bool(entries)))
+        lines.append(f"{label}: {removed} entries removed, "
+                     f"{lowered} ends lowered to the next start, "
+                     f"{len(entries)} overlay entries")
+    if dry_run:
+        return lines + ["dry run: nothing written"]
+    with_lock(private, write_plans(private, text, plans))
+    return lines + ["overlays written; the manifest names each non-empty one last"]
+
+
 def status(private):
     binaries, _ = manifest_binaries(private)
     lines = []
@@ -579,6 +613,10 @@ def main(argv):
     two.add_argument("--build-log", required=True,
                      help="a host build log, <folder>/<file>.log under logs/")
     two.add_argument("--dry-run", action="store_true")
+    four = sub.add_parser("forget", help="remove one entry of an overlay, by its address")
+    four.add_argument("--address", action="append", required=True,
+                      help="an address of an overlay entry (repeatable)")
+    four.add_argument("--dry-run", action="store_true")
     three = sub.add_parser("normalize", help="lower every end that spans a configured start")
     three.add_argument("--dry-run", action="store_true")
     sub.add_parser("status", help="the overlays and whether the manifest names them")
@@ -592,6 +630,8 @@ def main(argv):
             lines = seed(args.private, args.run, args.build_log, args.dry_run, args.analysis)
         elif args.command == "bound":
             lines = bound(args.private, args.build_log, args.dry_run)
+        elif args.command == "forget":
+            lines = forget(args.private, args.address, args.dry_run)
         elif args.command == "normalize":
             lines = normalize(args.private, args.dry_run)
         elif args.command == "status":
