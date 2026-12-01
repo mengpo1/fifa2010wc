@@ -21,10 +21,13 @@ in an overlay of the private test configuration:
                                'loc_<address>'` of clang names a target codegen branched to
                                without emitting its block, and logs no builder message for it
   bound --build-log <log>      for each `undeclared label` of a host build, add an exclusive
-                               end = <that address> to the configured function it falls in (the
-                               greatest start below it) in config/autofix/<module>.toml, so
-                               codegen stops that function there and resolves the branch as a
-                               call. ReXGlue refuses end with size (src/codegen/config.cpp)
+                               end = <that address> to the function whose body holds the
+                               branch, in config/autofix/<module>.toml, so codegen stops that
+                               function before the target and resolves the branch as a call.
+                               ReXGlue refuses end with size (src/codegen/config.cpp). The
+                               function is the last DEFINE_REX_FUNC above the line of the
+                               diagnostic in the generated file: this tool reads that file to
+                               find it, and only its address leaves the tool
   normalize                    lower every end of the overlay that spans a configured start,
                                without adding anything: two explicit boundaries that overlap
                                make ReXGlue refuse the manifest (`config Overlapping
@@ -67,7 +70,10 @@ project = _load("private_project")
 ADDRESS = re.compile(r"0x([0-9A-F]{8})")
 LABEL_FAMILY = "undeclared label"
 LABEL_LINE = re.compile(
-    r"^[^\s:]+\.cpp:\d+:\d+: error: use of undeclared label 'loc_([0-9A-F]{8})'$")
+    r"^([^\s:]+\.cpp):(\d+):\d+: error: use of undeclared label 'loc_([0-9A-F]{8})'$")
+# The function definition the code writer emits (src/codegen/function_graph.cpp:410,549).
+DEFINE_REX_FUNC = re.compile(r"^DEFINE_REX_FUNC\(sub_([0-9A-F]{8})\)")
+MAX_SOURCE = 16 << 20
 LABEL_NEAR = re.compile(r"undeclared label")
 ANALYSIS_LINE = re.compile(r"^ {2}0x([0-9A-F]{8}) from 0x([0-9A-F]{8}): (.+)$")
 ANALYSIS_NEAR = re.compile(r"in no function|no CallEdge|millicode run")
@@ -134,14 +140,50 @@ def label_targets(data):
     """({LABEL_FAMILY: [target, ...]}, skipped) of the `use of undeclared label` diagnostics of
     a host build log, each line read strictly (LABEL_LINE). A line in another form, or near them
     in no pinned form, is counted in `skipped`, not read, as for the builder messages."""
-    found, skipped = {LABEL_FAMILY: []}, 0
+    sites, skipped = label_sites(data)
+    return {LABEL_FAMILY: [target for target, _, _ in sites]}, skipped
+
+
+def label_sites(data):
+    """([(target, file, line), ...], skipped) of the same diagnostics, with where each one is:
+    the file clang names and the line in it."""
+    sites, skipped = [], 0
     for line in data.decode("utf-8", "replace").splitlines():
         match = LABEL_LINE.match(line)
         if match:
-            found[LABEL_FAMILY].append(int(match.group(1), 16))
+            sites.append((int(match.group(3), 16), match.group(1), int(match.group(2))))
         else:
             skipped += bool(LABEL_NEAR.search(line))
-    return found, skipped
+    return sites, skipped
+
+
+def below_private(private, path):
+    """The parts of `path` under the private folder, refusing anything else."""
+    root = project.canonical(private)
+    full = os.path.normpath(path)
+    if not full.startswith(root.rstrip(os.sep) + os.sep):
+        raise Refused("a diagnostic names a file outside the private folder")
+    parts = os.path.relpath(full, root).split(os.sep)
+    if any(part in ("", os.curdir, os.pardir) for part in parts):
+        raise Refused("a diagnostic names a file by a path that leaves the private folder")
+    return parts
+
+
+def site_function(private, path, line):
+    """(kind, address) of the generated function whose body holds `line` of `path`: the last
+    DEFINE_REX_FUNC above it. The generated code is read here and nowhere else; only this
+    address leaves the tool (D-025). `kind` is "address" for a default name, "named" for a
+    function a configuration names, whose address this tool cannot derive (millicode entries
+    among them, M-1 territory), and "none" when no definition stands above the line."""
+    data = read_private(private, *below_private(private, path), limit=MAX_SOURCE)
+    found = ("none", None)
+    for number, text in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+        if number > line:
+            break
+        if text.startswith("DEFINE_REX_FUNC("):
+            match = DEFINE_REX_FUNC.match(text)
+            found = ("address", int(match.group(1), 16)) if match else ("named", None)
+    return found
 
 
 def read_private(private, *parts, limit=project.MAX_FILE_READ):
@@ -315,11 +357,15 @@ def seed_targets(private, run, build_log, analysis=None):
         return builder_targets(run_log(private, run)) + ("builder messages",)
     if analysis is not None:
         return analysis_targets(run_log(private, analysis)) + ("analysis errors",)
+    return label_targets(read_build_log(private, build_log)) + ("diagnostics",)
+
+
+def read_build_log(private, build_log):
+    """The bytes of a host build log, named <folder>/<file>.log under logs/."""
     if not BUILD_LOG.fullmatch(build_log) or ".." in build_log.split("/"):
         raise Refused("the build log is not <folder>/<file>.log under logs/")
     folder, name = build_log.split("/")
-    data = read_private(private, "logs", folder, name, limit=MAX_LOG)
-    return label_targets(data) + ("diagnostics",)
+    return read_private(private, "logs", folder, name, limit=MAX_LOG)
 
 
 def by_module(targets, ranges):
@@ -363,46 +409,64 @@ def enclosing(starts, target):
     return starts[index - 1] if index else None
 
 
-def bound(private, build_log, dry_run=False):  # noqa: C901 - one plan per binary
-    """Add an exclusive end at each `undeclared label` target to the function it falls in. The
-    target is itself a configured start (codegen analysed the function past it, so its branch
-    became a goto to a block that is not one); cutting the function there turns that branch
-    into a call. The lowest target of a function wins; an entry already bounded is kept."""
-    targets, skipped, counted = seed_targets(private, None, build_log)
+def bound(private, build_log, dry_run=False):
+    """Stop the function whose body holds each `undeclared label` branch at that target, so
+    codegen resolves the branch as a call. The function is the one the generated file names
+    above the line of the diagnostic, not the one the target falls in: the two differ as soon
+    as the branch reaches past the next function start. The lowest target of a function wins;
+    an end already at or below the target is kept, and the case is counted."""
+    data = read_build_log(private, build_log)
+    sites, skipped = label_sites(data)
     binaries, text = manifest_binaries(private)
     ranges = [code_range(private, b) for _, _, b in binaries]
-    wanted, grouping = by_module(targets, ranges)
-    lines = [f"{counted} read: {sum(map(len, targets.values()))}",
-             f"lines near them in another form, not read: {skipped}"] + grouping
+    lines = [f"diagnostics read: {len(sites)}",
+             f"lines near them in another form, not read: {skipped}"]
+    wanted = [[] for _ in binaries]
+    outside = 0
+    for target, path, line in sites:
+        owners = [i for i, (lo, hi) in enumerate(ranges) if lo <= target < hi]
+        if len(owners) == 1:
+            wanted[owners[0]].append((target, path, line))
+        else:
+            outside += 1
+    lines.append(f"targets in no module's code, or in two: {outside}")
     plans = []
     for (label, xex, binary), values in zip(binaries, wanted):
         path, entries = overlay_entries(private, xex)
         include = project.autofix_include(xex)
         consumed = configured_entries(private, binary, skip=include)
-        starts = sorted(set(consumed) | {int(k, 16) for k in entries})
-        added, kept, missing, refused = 0, 0, 0, 0
-        for value in sorted(values):
-            start = enclosing(starts, value)
-            if start is None:
+        added, kept, missing, refused, backward, named = 0, 0, 0, 0, 0, 0
+        for target, source, line in sorted(values):
+            kind, site = site_function(private, source, line)
+            if kind == "named":
+                named += 1
+                continue
+            if kind == "none":
                 missing += 1
                 continue
-            key = f"0x{start:08X}"
+            if target <= site:
+                # The branch reaches below its own function: a start, not an end, is the fix.
+                backward += 1
+                continue
+            key = f"0x{site:08X}"
             held = entries.get(key, {})
-            if "size" in held or ("end" in held and held["end"] <= value):
+            if "size" in held or ("end" in held and held["end"] <= target):
                 kept += 1
                 continue
             # The overlay replaces the whole entry (insert_or_assign), and it may hold only a
             # name of sub_<its address>: anything more in the configuration would be dropped.
-            said = consumed.get(start, {})
-            if set(said) - {"name"} or said.get("name", f"sub_{start:08X}") != f"sub_{start:08X}":
+            said = consumed.get(site, {})
+            if set(said) - {"name"} or said.get("name", f"sub_{site:08X}") != f"sub_{site:08X}":
                 refused += 1
                 continue
-            entries[key] = {"name": f"sub_{start:08X}", "end": value}
+            entries[key] = {"name": f"sub_{site:08X}", "end": target}
             added += 1
         lowered = no_overlap(entries, set(consumed) | {int(k, 16) for k in entries})
         plans.append((path, entries, include, bool(entries)))
-        lines.append(f"{label}: {len(values)} distinct targets, {added} bounds added, "
-                     f"{kept} already bounded, {missing} with no function below them, "
+        lines.append(f"{label}: {len(values)} diagnostics, {added} bounds added, "
+                     f"{kept} already bounded, {missing} with no function above the line, "
+                     f"{named} in a function the configuration names, "
+                     f"{backward} branching below their own function, "
                      f"{refused} whose configuration says more than a default name, "
                      f"{lowered} ends lowered to the next start, "
                      f"{len(entries)} overlay entries")

@@ -32,9 +32,10 @@ def sink(level, text, category="codegen"):
     return f"2026-12-01 00:00:00.000 {level} {category:<10} t00315 {text}"
 
 
-def diagnostic(unit, address, line=10, column=5):
-    return (f"generated/fifadllzf/wc2010_recomp.{unit}.cpp:{line}:{column}: "
-            f"error: use of undeclared label 'loc_{address:08X}'")
+def diagnostic(private, unit, address, line=10, column=5):
+    """A clang error of a host build, on a generated file of the private folder."""
+    path = os.path.join(private, "generated", "fifadllzf", f"wc2010_recomp.{unit}.cpp")
+    return f"{path}:{line}:{column}: error: use of undeclared label 'loc_{address:08X}'"
 
 
 def analysis_error(target, site, body=None):
@@ -104,6 +105,20 @@ class AutofixTest(unittest.TestCase):
 
     def log(self, lines):
         self.write(f"logs/{RUN}/codegen.log", "\n".join(lines) + "\n")
+
+    def source(self, unit, addresses, head=0):
+        """A generated file with one DEFINE_REX_FUNC per address, as the code writer emits it,
+        after `head` lines of its own. {address: the line of a statement inside it}."""
+        lines = ['#include "wc2010_pch.h"'] * head
+        inside = {}
+        for address in addresses:
+            lines.append(f"DEFINE_REX_FUNC(sub_{address:08X}) {{")
+            lines.append("\tREX_FUNC_PROLOGUE();")
+            lines.append("\tgoto loc_00000000;")
+            inside[address] = len(lines)
+            lines.append("}")
+        self.write(f"generated/fifadllzf/wc2010_recomp.{unit}.cpp", "\n".join(lines) + "\n")
+        return inside
 
     def build_log(self, lines):
         self.write(f"logs/{BUILD}/build1.log", "\n".join(lines) + "\n")
@@ -203,11 +218,11 @@ class AutofixTest(unittest.TestCase):
 
     def test_seed_from_a_build_log_adds_one_start_per_undeclared_label(self):
         log = self.build_log([
-            diagnostic(27, 0x82000400),
-            diagnostic(40, 0x82000200),  # configured
-            diagnostic(45, 0x82100700),
-            diagnostic(87, 0x82100700),  # the same target, another unit
-            diagnostic(119, 0x90000100),  # another level
+            diagnostic(self.private, 27, 0x82000400),
+            diagnostic(self.private, 40, 0x82000200),  # configured
+            diagnostic(self.private, 45, 0x82100700),
+            diagnostic(self.private, 87, 0x82100700),  # the same target, another unit
+            diagnostic(self.private, 119, 0x90000100),  # another level
             "error: use of undeclared label 'loc_8210'",  # near
             "[12/361] Building CXX object CMakeFiles/wc2010_fifadllzf.dir/wc2010_recomp.9.cpp.o",
         ])
@@ -231,7 +246,7 @@ class AutofixTest(unittest.TestCase):
 
     def test_the_two_sources_add_up_in_the_same_overlay(self):
         autofix.seed(self.private, RUN)
-        log = self.build_log([diagnostic(27, 0x82100700)])
+        log = self.build_log([diagnostic(self.private, 27, 0x82100700)])
         text = "\n".join(autofix.seed(self.private, build_log=log))
         self.assertIn("[[modules]] #0: 1 distinct targets, 0 already configured, 1 seeds "
                       "added, 0 ends lowered to the next start, 2 overlay entries", text)
@@ -269,13 +284,16 @@ class AutofixTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.private, "project", "config",
                                                      "autofix")))
 
-    def test_bound_cuts_the_function_an_undeclared_label_falls_in(self):
-        log = self.build_log([diagnostic(27, 0x82100A00)])
+    def test_bound_cuts_the_function_whose_body_holds_the_branch(self):
+        inside = self.source(27, [0x82100900])
+        log = self.build_log([diagnostic(self.private, 27, 0x82100A00, inside[0x82100900])])
         text = "\n".join(autofix.bound(self.private, log))
         self.assertIn("diagnostics read: 1", text)
-        self.assertIn("[[modules]] #0: 1 distinct targets, 1 bounds added, 0 already bounded, "
-                      "0 with no function below them, 0 whose configuration says more than a "
-                      "default name, 0 ends lowered to the next start, 1 overlay entries", text)
+        self.assertIn("[[modules]] #0: 1 diagnostics, 1 bounds added, 0 already bounded, "
+                      "0 with no function above the line, 0 in a function the configuration "
+                      "names, 0 branching below their own function, 0 whose configuration "
+                      "says more than a default name, "
+                      "0 ends lowered to the next start, 1 overlay entries", text)
         module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
         self.assertEqual(module, {"functions": {
             "0x82100900": {"name": "sub_82100900", "end": 0x82100A00}}})
@@ -287,27 +305,63 @@ class AutofixTest(unittest.TestCase):
                                                      "autofix", "default.toml")))
         self.assertNotRegex(text, r"0x[0-9A-Fa-f]{8}|sub_|loc_")
 
-    def test_the_lowest_label_of_a_function_wins_and_a_second_bound_adds_nothing(self):
-        log = self.build_log([diagnostic(27, 0x82100B00), diagnostic(40, 0x82100A00)])
+    def test_the_function_of_the_branch_is_not_the_one_of_the_target(self):
+        # The branch reaches past the next function start: the target falls in 0x82100A00,
+        # the branch sits in 0x82100900, and it is that one which must stop.
+        inside = self.source(27, [0x82100900])
+        self.write("project/config/fifadllzf_pointers.toml",
+                   '[functions]\n0x82100900 = { name = "sub_82100900" }\n'
+                   '0x82100A00 = { name = "sub_82100A00" }\n')
+        log = self.build_log([diagnostic(self.private, 27, 0x82100A80, inside[0x82100900])])
         text = "\n".join(autofix.bound(self.private, log))
-        self.assertIn("2 distinct targets, 1 bounds added, 1 already bounded", text)
+        self.assertIn("1 bounds added", text)
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(sorted(module["functions"]), ["0x82100900"])
+        self.assertEqual(module["functions"]["0x82100900"]["end"], 0x82100A00,
+                         "the end comes down to the next configured start")
+
+    def test_the_lowest_target_of_a_function_wins_and_a_second_bound_adds_nothing(self):
+        inside = self.source(27, [0x82100900])
+        line = inside[0x82100900]
+        log = self.build_log([diagnostic(self.private, 27, 0x82100B00, line),
+                              diagnostic(self.private, 27, 0x82100A00, line)])
+        text = "\n".join(autofix.bound(self.private, log))
+        self.assertIn("2 diagnostics, 1 bounds added, 1 already bounded", text)
         module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
         self.assertEqual(module["functions"]["0x82100900"]["end"], 0x82100A00)
         again = "\n".join(autofix.bound(self.private, log))
         self.assertIn("0 bounds added, 2 already bounded", again)
 
-    def test_bound_refuses_a_function_whose_configuration_says_more(self):
-        log = self.build_log([diagnostic(27, 0x82100500), diagnostic(40, 0x82100150)])
+    def test_bound_counts_what_it_cannot_cut(self):
+        inside = self.source(27, [0x82100400])  # its configuration says a size
+        head = self.source(40, [0x82100900], head=3)
+        self.write("generated/fifadllzf/wc2010_recomp.54.cpp",
+                   "DEFINE_REX_FUNC(__savevmx_64) {\n\tgoto loc_00000000;\n}\n")
+        log = self.build_log([
+            diagnostic(self.private, 27, 0x82100A00, inside[0x82100400]),
+            diagnostic(self.private, 40, 0x82100500, head[0x82100900]),  # below its function
+            diagnostic(self.private, 40, 0x82100A00, 2),  # no definition above the line
+            diagnostic(self.private, 54, 0x82100A00, 2),  # a function the configuration names
+        ])
         text = "\n".join(autofix.bound(self.private, log))
-        self.assertIn("2 distinct targets, 0 bounds added, 0 already bounded, 1 with no "
-                      "function below them, 1 whose configuration says more than a default "
-                      "name, 0 ends lowered to the next start, 0 overlay entries", text)
+        self.assertIn("4 diagnostics, 0 bounds added, 0 already bounded, 1 with no function "
+                      "above the line, 1 in a function the configuration names, 1 branching "
+                      "below their own function, 1 whose configuration says more than a "
+                      "default name, 0 ends lowered to the next start, 0 overlay entries",
+                      text)
         self.assertFalse(os.path.exists(os.path.join(self.private, "project", "config",
                                                      "autofix")))
 
+    def test_a_diagnostic_outside_the_private_folder_is_refused(self):
+        log = self.build_log(["/etc/passwd.cpp:1:1: error: use of undeclared label "
+                              "'loc_82100A00'"])
+        with self.assertRaises(autofix.Refused):
+            autofix.bound(self.private, log)
+
     def test_a_seed_and_a_bound_hold_in_the_same_overlay(self):
         autofix.seed(self.private, RUN)
-        log = self.build_log([diagnostic(27, 0x82100A00)])
+        inside = self.source(27, [0x82100900])
+        log = self.build_log([diagnostic(self.private, 27, 0x82100A00, inside[0x82100900])])
         autofix.bound(self.private, log)
         module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
         self.assertEqual(module, {"functions": {
@@ -319,7 +373,9 @@ class AutofixTest(unittest.TestCase):
     def test_a_seed_inside_a_bounded_function_lowers_its_end(self):
         # ReXGlue refuses the manifest when two explicit boundaries overlap, so the end of the
         # function a new start falls in comes down to that start.
-        autofix.bound(self.private, self.build_log([diagnostic(27, 0x82100B00)]))
+        inside = self.source(27, [0x82100900])
+        autofix.bound(self.private, self.build_log(
+            [diagnostic(self.private, 27, 0x82100B00, inside[0x82100900])]))
         self.log([sink("E", "Unresolved conditional branch to 0x82100A00 from 0x82100A80")])
         text = "\n".join(autofix.seed(self.private, RUN))
         self.assertIn("1 seeds added, 1 ends lowered to the next start, 2 overlay entries", text)
@@ -330,7 +386,9 @@ class AutofixTest(unittest.TestCase):
             self.read("project/config/autofix/fifadllzf.toml").encode())[0], [])
 
     def test_normalize_lowers_the_ends_it_finds_and_adds_nothing(self):
-        autofix.bound(self.private, self.build_log([diagnostic(27, 0x82100B00)]))
+        inside = self.source(27, [0x82100900])
+        autofix.bound(self.private, self.build_log(
+            [diagnostic(self.private, 27, 0x82100B00, inside[0x82100900])]))
         # A start between the function and its end, written as a seed of its own.
         self.write("project/config/autofix/fifadllzf.toml",
                    '[functions]\n0x82100900 = { name = "sub_82100900", end = 0x82100B00 }\n'
