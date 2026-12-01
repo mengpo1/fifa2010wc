@@ -11,7 +11,7 @@ their neighbours (RtlInitializeCriticalSection, NtCreateEvent) being traced.
 
 Change: a trace line in RtlEnterCriticalSection and RtlLeaveCriticalSection with the
 section, the calling thread and the recursion count; one in NtWaitForSingleObjectEx with
-the object handle, the alertable flag and the timeout; one in KeSetEvent and NtSetEvent
+the object handle, the alertable flag and the timeout; one in KeSetEvent, NtSetEvent, KeReleaseSemaphore and NtReleaseSemaphore
 with the event. All at the trace level of the kernel category, so a normal run writes
 nothing and only a diagnosis run pays for them.
 
@@ -76,7 +76,25 @@ Touches no XEX or cryptography file (O3, D-015). It changes no behaviour: it onl
    return NtSetEvent(handle, previous_state_ptr);
  }
  
-@@ -928,6 +932,9 @@
+@@ -607,6 +611,8 @@
+ 
+ u32 KeReleaseSemaphore_entry(GuestPtrT<X_KSEMAPHORE> semaphore_ptr, u32 increment, u32 adjustment,
+                              u32 wait) {
++  REXKRNL_TRACE("KeReleaseSemaphore semaphore={:#x} adjustment={}",
++                semaphore_ptr.GetGuestAddress(), adjustment);
+   return KeReleaseSemaphore(semaphore_ptr.GetGuestAddress(), increment, adjustment, wait);
+ }
+ 
+@@ -653,6 +659,8 @@
+ }
+ 
+ u32 NtReleaseSemaphore_entry(u32 sem_handle, u32 release_count, MappedU32 previous_count_ptr) {
++  // fifa2010wc patch 0005: a job queue signals with a semaphore as often as with an event.
++  REXKRNL_TRACE("NtReleaseSemaphore handle={:#x} count={}", sem_handle, release_count);
+   X_STATUS result = X_STATUS_SUCCESS;
+   i32 previous_count = 0;
+ 
+@@ -928,6 +936,9 @@
  u32 NtWaitForSingleObjectEx_entry(u32 object_handle, u32 wait_mode, u32 alertable,
                                    MappedU64 timeout_ptr) {
    u64 timeout = timeout_ptr ? static_cast<u64>(*timeout_ptr) : 0u;
