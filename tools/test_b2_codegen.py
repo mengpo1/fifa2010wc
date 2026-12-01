@@ -662,6 +662,18 @@ class ArbitrationTest(B2Fixture):
         with open(path, "w") as f:
             f.write(text)
 
+    def test_the_table_base_of_derogation_g4_is_the_one_setting_allowed(self):
+        """G-4: the test copy may carry its function_table_base line set to the value the
+        project pins. prepare then reads one consumed setting, state `set`, and no conflict;
+        any other value is neither form of the copy and stops B2."""
+        import private_project as pp_module  # the module the profile was built with
+        pinned = f"function_table_base = 0x{pp_module.TABLE_BASE_J3:X}\n"
+        self.config("default.toml", pinned + TEST_CONFIG["default.toml"])
+        self.assertEqual(self.tool("prepare"), 0)
+        self.assertIn("table_base_settings 1, ", self.output)
+        self.assertIn("table_base_state set", self.output)
+        self.assertNotIn("table-base-conflict", self.output)
+
     def test_a_table_base_in_any_consumed_configuration_blocks_run(self):
         """F-a: a value set in an include, even an indirect one, is a conflict; a 0 in the
         manifest does not undo it (MergeScalar keeps a non-zero value) and is counted too.

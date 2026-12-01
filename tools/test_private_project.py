@@ -498,6 +498,49 @@ class StageConfigTests(Folder):
             with self.subTest(label=label):
                 self.assertTrue(pp.g3_check(original, staged))
 
+    def test_g4_sets_the_pinned_value_and_nothing_else(self):
+        # G-4: the other form the test copy may take, the line set to the value this project
+        # pins. The inherited value of project A is never one of the two forms.
+        original = PROJECT_A_FILES["pc/config/default.toml"].encode()
+        copy, line, problems = pp.g4_derive(original)
+        self.assertEqual(problems, [])
+        self.assertEqual(line, 2)
+        self.assertEqual(copy, original.replace(
+            b"function_table_base = 0x8C100000",
+            f"function_table_base = 0x{pp.TABLE_BASE_J3:X}".encode()))
+        self.assertEqual(pp.table_base_state(original, copy), ("set", []))
+        removed, _, _ = pp.g3_derive(original)
+        self.assertEqual(pp.table_base_state(original, removed), ("removed", []))
+        state, problems = pp.table_base_state(original, original)
+        self.assertIsNone(state, "the inherited value is neither form")
+        self.assertTrue(problems)
+        self.assertEqual(pp.g3_check(original, copy), [])
+
+    def test_table_base_writes_one_form_then_the_other(self):
+        private = tempfile.mkdtemp(prefix="table-base-test-")
+        self.addCleanup(shutil.rmtree, private, True)
+        original = PROJECT_A_FILES["pc/config/default.toml"].encode()
+        folder = os.path.join(private, "project", "config")
+        os.makedirs(os.path.join(folder, "original"))
+        with open(os.path.join(folder, "original", "default.toml"), "wb") as f:
+            f.write(original)
+        staged = os.path.join(folder, "default.toml")
+        with open(staged, "wb") as f:
+            f.write(pp.g3_derive(original)[0])
+
+        findings, notes = pp.table_base(private, True)
+        self.assertEqual(findings, [])
+        self.assertTrue(any("set" in note for note in notes))
+        with open(staged, "rb") as f:
+            self.assertEqual(pp.table_base_state(original, f.read()), ("set", []))
+
+        findings, notes = pp.table_base(private, False)
+        self.assertEqual(findings, [])
+        with open(staged, "rb") as f:
+            self.assertEqual(pp.table_base_state(original, f.read()), ("removed", []))
+        with open(os.path.join(folder, "original", "default.toml"), "rb") as f:
+            self.assertEqual(f.read(), original, "the kept original never changes")
+
     def test_g3_refuses_what_it_does_not_cover(self):
         # G-3 covers one top-level line of default.toml and nothing else; refused, with
         # nothing written: no such line, the key named twice, the key inside a table, a line

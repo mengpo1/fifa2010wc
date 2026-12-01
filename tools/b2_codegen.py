@@ -15,7 +15,8 @@ adds only what is proper to B2:
   includes, transitively, hook sources and templates) are inventoried; all but the
   manifest must lie in project/config/, read-only in the sandbox; the manifest may change
   only by its sdk_version line, and codegen.d must list nothing else;
-- the arbitrations of D-021: no consumed configuration sets function_table_base (F-a),
+- the arbitrations of D-021: the only consumed function_table_base is the one derogation
+  G-4 allows, and none at all without it (F-a),
   config/default.toml is the kept original less that one line and nothing else (G-3),
   the original is consumed by nothing, the time-out is two hours at most (T-a), the log
   level is info (L-a);
@@ -2753,6 +2754,7 @@ def make_profile(engine, compare, project):
                         "function_entries": _int, "crt_entries": _int,
                         "table_base_settings": _int, "timeout_seconds": _int,
                         "g3_original_present": _bool, "g3_derogation_ok": _bool,
+                        "table_base_state": engine._enum("removed", "set", "unknown"),
                         "m1_removals": _int,
                         "m1_state": engine._enum("not applied", "applied", "restored",
                                                  "interrupted", "invalid", "busy",
@@ -2827,14 +2829,15 @@ def make_profile(engine, compare, project):
             return os.path.join(ctx.private, CONFIG_DIR)
 
         def g3_state(self, ctx, inputs):
-            """Derogation G-3 (D-021), checked at each prepare by the same function as
-            stage-config (private_project.g3_check): the kept original is a regular file,
-            consumed by nothing, and config/default.toml, consumed, is exactly the
-            original less its one top-level function_table_base line."""
+            """Derogations G-3 (D-021) and G-4, checked at each prepare by the same function
+            as stage-config (private_project.table_base_state): the kept original is a regular
+            file, consumed by nothing, and config/default.toml, consumed, is exactly that
+            original less its one top-level function_table_base line (G-3, state `removed`),
+            or that line set to the value this project pins (G-4, state `set`)."""
             root = os.path.realpath(self.config_root(ctx))
             original = os.path.join(root, project.G3_ORIGINAL)
             staged = os.path.join(root, project.G3_FILE)
-            findings, present, ok = [], False, False
+            findings, present, ok, state = [], False, False, None
             try:
                 st = os.lstat(original)
                 present = stat.S_ISREG(st.st_mode) and st.st_nlink == 1
@@ -2848,9 +2851,9 @@ def make_profile(engine, compare, project):
                         kept = f.read()
                     with open(staged, "rb") as f:
                         copy = f.read()
-                    problems = project.g3_check(kept, copy)
+                    state, problems = project.table_base_state(kept, copy)
                 except OSError as exc:
-                    problems = [f"{project.G3_FILE}: {exc.strerror}"]
+                    state, problems = None, [f"{project.G3_FILE}: {exc.strerror}"]
                 consumed = (inputs or {}).get("configs", [])
                 if consumed and staged not in consumed:  # none: test-config-absent says it
                     problems.append(f"{project.G3_FILE} is not consumed")
@@ -2859,7 +2862,8 @@ def make_profile(engine, compare, project):
             folder = os.path.dirname(original)
             if any(inside(path, folder) for path in (inputs or {}).get("configs", [])):
                 findings.append(("g3-original-consumed", "an include"))
-            return {"g3_original_present": present, "g3_derogation_ok": ok}, findings
+            return {"g3_original_present": present, "g3_derogation_ok": ok,
+                    "table_base_state": state or "unknown"}, findings
 
         def autofix_state(self, ctx, inputs):
             """The autofix overlays (D-025): in each binary table of the manifest, an include
@@ -3096,12 +3100,13 @@ def make_profile(engine, compare, project):
                              table_base_settings=inputs["table_base"])
             if not facts["config_files"]:
                 findings.append(("test-config-absent", "no configuration file consumed"))
-            if facts["table_base_settings"]:
+            g3_facts, g3_findings = self.g3_state(ctx, inputs)
+            allowed = 1 if g3_facts["table_base_state"] == "set" else 0
+            if facts["table_base_settings"] != allowed:
                 findings.append(("table-base-conflict", f"{facts['table_base_settings']} "
-                                                        "consumed tables"))
+                                                        f"consumed tables, {allowed} allowed"))
             if not 0 < ctx.args.timeout <= MAX_TIMEOUT:
                 findings.append(("timeout-above-t-a", f"{ctx.args.timeout} s"))
-            g3_facts, g3_findings = self.g3_state(ctx, inputs)
             facts.update(g3_facts)
             findings += g3_findings
             m1_facts, m1_findings = self.m1_state(ctx, inputs)

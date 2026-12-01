@@ -130,16 +130,104 @@ def g3_derive(data):
     return copy, index + 1, []
 
 
-def g3_check(original, staged):
-    """The problems of a staged default.toml against the kept original: it must be exactly
-    g3_derive(original), byte for byte."""
+# Derogation G-4 to C-a, after G-3 (D-021) and M-1 (D-022). The dispatch table of a module
+# sits at image_base + image_size unless function_table_base moves it (SDK patch 0001), and
+# the table of default.xex then runs into the image of fifadllzf.xex: measured at the first
+# start, table 0x821F0000-0x82430CF8 against image 0x82300000-0x83B50000. Step 2 of
+# docs/J2_A3_FUNCTION_TABLE.md section 7 settles the value once the code sizes are known
+# (c_def 0x11067C, c_dll 0x1288DD4): the value below is the one that holds whatever they are,
+# past the greatest end the table of fifadllzf.xex can have. The inherited value of project A
+# is never taken, which is what option F-a protects; the original stays intact in
+# config/original/, where no include reaches it. The test copy has exactly two allowed forms:
+# the line removed (G-3, for B2) or the line set to this value (G-4, to run the game).
+TABLE_BASE_J3 = 0x86C10000
+
+
+def g4_derive(data):
+    """Derogation G-4: the pinned default.toml with the value of its one function_table_base
+    line set to TABLE_BASE_J3, and nothing else. The refusals of g3_derive hold, and the
+    parsed table must differ from the original by that value alone. Returns (copy, line
+    number, problems)."""
+    _, number, problems = g3_derive(data)
+    if problems:
+        return None, None, [text.replace("G-3:", "G-4:") for text in problems]
+    lines = data.splitlines(keepends=True)
+    index = number - 1
+    ending = b""
+    for candidate in (b"\r\n", b"\n"):
+        if lines[index].endswith(candidate):
+            ending = candidate
+            break
+    written = f"{TABLE_BASE_KEY} = 0x{TABLE_BASE_J3:X}".encode() + ending
+    copy = b"".join(lines[:index] + [written] + lines[index + 1:])
+    try:
+        original = tomllib.loads(data.decode("utf-8"))
+        derived = tomllib.loads(copy.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        return None, None, [f"G-4: {G3_FILE} is not TOML ({type(error).__name__})"]
+    expected = dict(original)
+    expected[TABLE_BASE_KEY] = TABLE_BASE_J3
+    if derived != expected:
+        return None, None, [f"G-4: setting line {number} of {G3_FILE} changes more than the "
+                            f"value of its top-level {TABLE_BASE_KEY}"]
+    return copy, number, []
+
+
+def table_base_state(original, staged):
+    """(state, problems) of a staged default.toml against the kept original: "removed" when it
+    is the G-3 form, "set" when it is the G-4 form, None with the problems otherwise."""
     copy, _, problems = g3_derive(original)
     if problems:
-        return problems
-    if staged != copy:
-        return [f"G-3: {CONFIG_DIR}/{G3_FILE} is not the original less its {TABLE_BASE_KEY} "
-                "line: another change"]
-    return []
+        return None, problems
+    if staged == copy:
+        return "removed", []
+    g4, _, problems = g4_derive(original)
+    if problems:
+        return None, problems
+    if staged == g4:
+        return "set", []
+    return None, [f"G-3/G-4: {CONFIG_DIR}/{G3_FILE} is neither the original less its "
+                  f"{TABLE_BASE_KEY} line nor that line set to the pinned value"]
+
+
+def g3_check(original, staged):
+    """The problems of a staged default.toml against the kept original: it must be exactly
+    g3_derive(original) (G-3) or g4_derive(original) (G-4), byte for byte."""
+    return table_base_state(original, staged)[1]
+
+
+def table_base(private, apply_g4):
+    """Write the test copy of default.toml in the G-4 form (`apply_g4`) or back in the G-3
+    form, from the kept original, under the lock M-1 takes. Counts and fixed words only."""
+    root_fd = os.open(canonical(private), DIR_FLAGS)
+    lock_fd = None
+    try:
+        lock_fd = open_below(root_fd, [PROJECT_DIR, CONFIG_DIR], create=False)
+        if not m1_lock(lock_fd, exclusive=True):
+            return ["table-base: the M-1 tool or a prepare of B2 holds the lock"], []
+        status, original = read_below(root_fd, [PROJECT_DIR, CONFIG_DIR] +
+                                      G3_ORIGINAL.split("/"))
+        if status != "ok":
+            return [f"table-base: {CONFIG_DIR}/{G3_ORIGINAL}: {status}"], []
+        copy, _, problems = (g4_derive(original) if apply_g4 else g3_derive(original))
+        if problems:
+            return problems, []
+        staged = os.path.join(canonical(private), PROJECT_DIR, CONFIG_DIR, G3_FILE)
+        temporary = os.path.join(os.path.dirname(staged), f".{G3_FILE}.table-base")
+        with open(temporary, "wb") as out:
+            out.write(copy)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, staged)
+        state, problems = table_base_state(original, copy)
+        if problems:
+            return problems, []
+        return [], [f"the test copy of {G3_FILE} is the original with its {TABLE_BASE_KEY} "
+                    f"{state}" + (f", at 0x{TABLE_BASE_J3:X}" if state == "set" else "")]
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        os.close(root_fd)
 
 
 # Derogation M-1 to C-a (D-022): after G-3, the only other change to the pinned
@@ -1377,6 +1465,11 @@ def main(argv):
     stg.add_argument("--check", action="store_true",
                      help="check the staged copy against the commit and write nothing: G-3 "
                           "and M-1 (D-022) are the only differences allowed")
+    tbl = sub.add_parser("table-base", help="derogation G-4: set the function_table_base of "
+                                            "the test copy to the pinned value, or undo it")
+    one = tbl.add_mutually_exclusive_group(required=True)
+    one.add_argument("--set", action="store_true", help="write the G-4 form")
+    one.add_argument("--restore", action="store_true", help="write the G-3 form back")
     chk = sub.add_parser("check", help="check the manifest of the private folder")
     chk.add_argument("--manifest", default=None,
                      help=f"default: <private folder>/{PROJECT_DIR}/{MANIFEST_NAME}")
@@ -1404,6 +1497,9 @@ def main(argv):
         findings, notes = stage_config(args.private_dir, args.source, args.guard,
                                        repo=args.repo, git=args.git, commit=args.commit)
         return report(findings, notes, ok_message="the test configuration is staged")
+    if args.command == "table-base":
+        findings, notes = table_base(args.private_dir, args.set)
+        return report(findings, notes, ok_message="the test copy carries the form asked for")
     manifest = args.manifest or os.path.join(args.private_dir, PROJECT_DIR, MANIFEST_NAME)
     findings, resolved = check_manifest(manifest, args.private_dir)
     notes = [f"{label} -> {path}" for label, path in resolved.items()]

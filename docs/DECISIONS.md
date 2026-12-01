@@ -34,6 +34,7 @@
 | D-023 | C2.1 de B2 : S-2 renforcé, mesuré seulement sur la preuve complète de la validation de chaque module | **Acceptée** (2026-11-29) ; aucune génération autorisée |
 | D-024 | C2.1 de B2 : les six messages du constructeur de code de ReXGlue v0.11.0 reconnus et comptés à part, chacun bloquant (option B) | **Acceptée** (2026-11-30) ; mise en œuvre soumise à revue ; aucune génération autorisée |
 | D-025 | Démarche expérimentale accélérée : exécution par Remote Control, diagnostics en métadonnées, contrôles de B2 en diagnostics | **Acceptée** (2026-11-30) ; fusion toujours soumise à l'accord du porteur |
+| D-026 | Dérogation G-4 à C-a : la copie de test fixe `function_table_base` à la valeur calculée, pour que la table de `default.xex` sorte de l'image de `fifadllzf.xex` | **Proposée** (2026-12-01) ; mécanisme écrit et contrôlé, application soumise à l'arbitrage du porteur |
 
 ---
 
@@ -803,3 +804,39 @@
   aucune fusion sans l'accord explicite du porteur ; une validation humaine pour toute
   modification du périmètre juridique, tout affaiblissement des protections, toute opération
   destructive ou toute décision fonctionnelle majeure.
+
+## D-026 — Dérogation G-4 à C-a : `function_table_base` au jalon J3
+
+- **Statut** : **Proposée** (2026-12-01). G-3 et M-1 sont des arbitrages du porteur
+  (D-021, D-022) ; celui-ci attend le sien. Le mécanisme est écrit, contrôlé et réversible ;
+  rien n'est appliqué sans accord.
+- **Le constat**, au premier démarrage de l'exécutable natif (D-025, lot 2), journal au
+  niveau *debug* : la table de répartition de `default.xex` occupe `0x821F0000-0x82430CF8`
+  et l'image de `fifadllzf.xex` `0x82300000-0x83B50000`. Elles se recouvrent, et le
+  chargement du second module s'arrête sur « XEX image range 82300000-83B50000 is in use ».
+  Le jeu affiche alors sa propre erreur de disque (`XamShowDirtyDiscErrorUI`).
+- **Pourquoi** : ReXGlue v0.11.0 place la table d'un module à `image_base + image_size`, à
+  moins que `function_table_base` ne la déplace ; c'est le besoin que le correctif 0001 du
+  dépôt (A3, D-021) couvre déjà côté SDK. La clé n'est pas fixée, parce que G-3 l'a retirée
+  de la copie de test pour tenir F-a pendant B2.
+- **La valeur** : `0x86C10000`, celle de l'étape 2 de `docs/J2_A3_FUNCTION_TABLE.md` §7, qui
+  vaut quelles que soient les deux tailles de code. Celles-ci sont maintenant relevées :
+  `c_def = 0x11067C` (journal du démarrage) et `c_dll = 0x1288DD4` (`REX_CODE_SIZE` du code
+  généré). Le calcul du §7 montre aussi que la valeur du projet A, `0x86100000`, tiendrait
+  (`0x83B50000 + (c_dll + 0x10000) × 2 = 0x86081BA8 ≤ 0x86100000`) ; elle n'est pas reprise,
+  conformément au §7, et **la valeur héritée n'est jamais acceptée telle quelle** : c'est ce
+  que protège F-a.
+- **La forme** : la copie de test de `config/default.toml` n'a que deux formes admises, et
+  l'outil les écrit toutes deux depuis l'original conservé :
+  - **G-3** : la ligne retirée, pour B2 (inchangé) ;
+  - **G-4** : la même ligne, avec la valeur épinglée dans le dépôt
+    (`tools/private_project.py`, `TABLE_BASE_J3`), et rien d'autre de modifié.
+- **Contrôles** : `private_project.table_base_state` dit laquelle des deux formes la copie
+  porte, et refuse tout le reste ; `stage-config --check` et chaque `prepare` de B2 la
+  lisent. F-a devient : aucune clé consommée sans G-4, exactement celle de G-4 avec elle
+  (`table_base_settings`, `table_base_state` dans les faits de `prepare`).
+- **Réversible** : `private_project.py table-base --restore` réécrit la forme G-3. L'original
+  de `config/original/` n'est jamais touché.
+- **Ce qui ne change pas** : C-a pour tout le reste, G-3 pour B2, M-1 (D-022), O3 (D-015) et
+  D-007. Aucune donnée propriétaire ne sort ; la valeur et les deux tailles sont des
+  métadonnées que D-025 autorise à partager.
