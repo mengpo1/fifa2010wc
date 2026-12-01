@@ -28,6 +28,8 @@ in an overlay of the private test configuration:
                                function is the last DEFINE_REX_FUNC above the line of the
                                diagnostic in the generated file: this tool reads that file to
                                find it, and only its address leaves the tool
+  pin --address <0x…>          add a start seed at one address, named rather than read from a
+                               log, to try a boundary. Repeatable; `forget` undoes it
   forget --address <0x…>       remove one entry of an overlay, by its address, when a seed
                                proves to split a function of the game: the generated code
                                then loops between the halves instead of running the loop the
@@ -543,13 +545,58 @@ def normalize(private, dry_run=False):
     return lines + ["overlays written; the manifest names each non-empty one last"]
 
 
-def forget(private, addresses, dry_run=False):
-    """Remove the named entries from the overlay of each binary that holds them."""
-    wanted = set()
-    for text in addresses:
+def addresses_of(values):
+    """The addresses of the --address options, each written 0xXXXXXXXX."""
+    found = set()
+    for text in values:
         if not re.fullmatch(r"0[xX][0-9A-Fa-f]{1,8}", text):
             raise Refused("an address is not 0xXXXXXXXX")
-        wanted.add(int(text, 16))
+        found.add(int(text, 16))
+    return found
+
+
+def pin(private, addresses, dry_run=False):
+    """Add a start seed at each named address, in the overlay of the module whose code range
+    holds it. The same entry as a seed read from a log, and `forget` undoes it."""
+    wanted = addresses_of(addresses)
+    binaries, text = manifest_binaries(private)
+    ranges = [code_range(private, b) for _, _, b in binaries]
+    by_binary, outside = [set() for _ in binaries], 0
+    for value in sorted(wanted):
+        owners = [i for i, (lo, hi) in enumerate(ranges) if lo <= value < hi]
+        if len(owners) == 1:
+            by_binary[owners[0]].add(value)
+        else:
+            outside += 1
+    lines = [f"addresses read: {len(wanted)}",
+             f"in no module's code, or in two: {outside}"]
+    plans = []
+    for (label, xex, binary), values in zip(binaries, by_binary):
+        path, entries = overlay_entries(private, xex)
+        include = project.autofix_include(xex)
+        consumed = configured_entries(private, binary, skip=include)
+        known = set(consumed) | {int(k, 16) for k in entries}
+        added = 0
+        for value in sorted(values):
+            if value in known:
+                continue
+            entries[f"0x{value:08X}"] = {"name": f"sub_{value:08X}"}
+            added += 1
+        lowered = no_overlap(entries, known | values)
+        plans.append((path, entries, include, bool(entries)))
+        lines.append(f"{label}: {len(values)} addresses, {added} seeds added, "
+                     f"{len(values) - added} already configured, "
+                     f"{lowered} ends lowered to the next start, "
+                     f"{len(entries)} overlay entries")
+    if dry_run:
+        return lines + ["dry run: nothing written"]
+    with_lock(private, write_plans(private, text, plans))
+    return lines + ["overlays written; the manifest names each non-empty one last"]
+
+
+def forget(private, addresses, dry_run=False):
+    """Remove the named entries from the overlay of each binary that holds them."""
+    wanted = addresses_of(addresses)
     binaries, text = manifest_binaries(private)
     lines, plans = [], []
     for label, xex, binary in binaries:
@@ -613,6 +660,10 @@ def main(argv):
     two.add_argument("--build-log", required=True,
                      help="a host build log, <folder>/<file>.log under logs/")
     two.add_argument("--dry-run", action="store_true")
+    five = sub.add_parser("pin", help="add a start seed at one address, by its address")
+    five.add_argument("--address", action="append", required=True,
+                      help="an address in a module's code (repeatable)")
+    five.add_argument("--dry-run", action="store_true")
     four = sub.add_parser("forget", help="remove one entry of an overlay, by its address")
     four.add_argument("--address", action="append", required=True,
                       help="an address of an overlay entry (repeatable)")
@@ -630,6 +681,8 @@ def main(argv):
             lines = seed(args.private, args.run, args.build_log, args.dry_run, args.analysis)
         elif args.command == "bound":
             lines = bound(args.private, args.build_log, args.dry_run)
+        elif args.command == "pin":
+            lines = pin(args.private, args.address, args.dry_run)
         elif args.command == "forget":
             lines = forget(args.private, args.address, args.dry_run)
         elif args.command == "normalize":

@@ -401,6 +401,19 @@ class AutofixTest(unittest.TestCase):
         again = "\n".join(autofix.normalize(self.private))
         self.assertIn("0 ends lowered to the next start", again)
 
+    def test_pin_seeds_the_address_it_names(self):
+        text = "\n".join(autofix.pin(self.private, ["0x82100A00", "0x82100400", "0x90000000"]))
+        self.assertIn("addresses read: 3", text)
+        self.assertIn("in no module's code, or in two: 1", text)
+        self.assertIn("[[modules]] #0: 2 addresses, 1 seeds added, 1 already configured", text)
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(module["functions"], {"0x82100A00": {"name": "sub_82100A00"}})
+        autofix.forget(self.private, ["0x82100A00"])
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(module["functions"], {})
+        with self.assertRaises(autofix.Refused):
+            autofix.pin(self.private, ["0x82100A00 "])
+
     def test_forget_removes_the_entries_it_names(self):
         autofix.seed(self.private, RUN)
         before = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
