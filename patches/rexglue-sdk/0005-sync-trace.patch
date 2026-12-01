@@ -9,7 +9,7 @@ NtWaitForSingleObjectEx. Which section, which object, and who holds or signals t
 none of the logs: those calls are the only synchronisation ones ReXGlue does not trace,
 their neighbours (RtlInitializeCriticalSection, NtCreateEvent) being traced.
 
-Change: a trace line in RtlEnterCriticalSection and RtlLeaveCriticalSection with the
+Change: a trace line, each with the guest address that called, in RtlEnterCriticalSection and RtlLeaveCriticalSection with the
 section, the calling thread and the recursion count; one in NtWaitForSingleObjectEx with
 the object handle, the alertable flag and the timeout; one in KeSetEvent, NtSetEvent, KeReleaseSemaphore and NtReleaseSemaphore
 with the event. All at the trace level of the kernel category, so a normal run writes
@@ -24,16 +24,46 @@ Touches no XEX or cryptography file (O3, D-015). It changes no behaviour: it onl
 
 --- a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
 +++ b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
-@@ -432,6 +432,8 @@
+@@ -390,6 +390,16 @@
+       reinterpret_cast<u8*>(&cs) + offsetof(X_RTL_CRITICAL_SECTION, lock_count)));
+ }
+ 
++// fifa2010wc patch 0005: which guest code called, so a diagnosis can name the function that
++// initialises a run of sections, or the one that takes a section it never initialised.
++u32 CallerAddress() {
++  auto* thread = KernelThread::GetCallingThread();
++  if (!thread || !thread->GetThreadState() || !thread->GetThreadState()->GetContext()) {
++    return 0;
++  }
++  return static_cast<u32>(thread->GetThreadState()->GetContext()->lr);
++}
++
+ bool TryAcquireLockCount(X_RTL_CRITICAL_SECTION& cs) {
+   i32 expected = -1;
+   return LockCount(cs).compare_exchange_strong(expected, 0);
+@@ -407,10 +417,8 @@
+ }
+ 
+ void RtlInitializeCriticalSection_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
+-  REXKRNL_TRACE(
+-      "RtlInitializeCriticalSection "
+-      "cs={:#x}",
+-      cs.GetGuestAddress());
++  REXKRNL_TRACE("RtlInitializeCriticalSection cs={:#x} from={:#x}", cs.GetGuestAddress(),
++                CallerAddress());
+   RtlInitializeCriticalSection(cs);
+ }
+ 
+@@ -432,6 +440,8 @@
  
  u32 RtlInitializeCriticalSectionAndSpinCount_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs,
                                                     u32 spin_count) {
-+  REXKRNL_TRACE("RtlInitializeCriticalSectionAndSpinCount cs={:#x} spin={}",
-+                cs.GetGuestAddress(), spin_count);
++  REXKRNL_TRACE("RtlInitializeCriticalSectionAndSpinCount cs={:#x} spin={} from={:#x}",
++                cs.GetGuestAddress(), spin_count, CallerAddress());
    return RtlInitializeCriticalSectionAndSpinCount(cs, spin_count);
  }
  
-@@ -439,6 +441,14 @@
+@@ -439,6 +449,15 @@
    u32 cur_thread = KernelThread::GetCallingThread()->GetGuestObject();
    u32 spin_count = cs->header.absolute * 256;
  
@@ -41,14 +71,15 @@ Touches no XEX or cryptography file (O3, D-015). It changes no behaviour: it onl
 +  // and these were the only synchronisation calls it did not hold. Trace level, so a normal
 +  // run writes nothing.
 +  REXKRNL_TRACE(
-+      "RtlEnterCriticalSection cs={:#x} thread={:#x} owner={:#x} recursion={} lock={} spin={}",
++      "RtlEnterCriticalSection cs={:#x} thread={:#x} owner={:#x} recursion={} lock={} spin={} "
++      "from={:#x}",
 +      cs.GetGuestAddress(), cur_thread, static_cast<u32>(cs->owning_thread),
-+      static_cast<i32>(cs->recursion_count), LockCount(*cs).load(), spin_count);
++      static_cast<i32>(cs->recursion_count), LockCount(*cs).load(), spin_count, CallerAddress());
 +
    if (cs->owning_thread == cur_thread) {
      ++LockCount(*cs);
      cs->recursion_count++;
-@@ -479,6 +489,10 @@
+@@ -479,6 +498,10 @@
  }
  
  void RtlLeaveCriticalSection_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
