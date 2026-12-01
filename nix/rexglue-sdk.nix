@@ -106,6 +106,9 @@ llvmPackages_20.stdenv.mkDerivation {
     # 0005: the synchronisation calls a stalled title is read from, at trace level only
     # (D-025, J3).
     ../patches/rexglue-sdk/0005-sync-trace.patch
+    # 0006: what a loaded module is, and whether its entry point runs, at info level
+    # only (D-025, J3; diagnostic).
+    ../patches/rexglue-sdk/0006-module-load-trace.patch
   ];
 
   nativeBuildInputs = [

@@ -15,6 +15,8 @@
 // unwinds the statics: nothing is written and no value of the game leaves the probe (D-025).
 
 #include <atomic>
+#include <format>
+#include <string>
 
 #include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
@@ -29,16 +31,41 @@ using rex::u64;
 
 constexpr u32 kSection = 0x839b0838;
 
+constexpr int kCallers = 8;
+
 struct Counts {
   const char* name;
   std::atomic<u64> calls{0};
   std::atomic<u64> on_section{0};  // called with that section as first argument
+  std::atomic<u32> callers[kCallers]{};  // the distinct return addresses seen, capped
 
   void enter(const PPCContext& ctx) {
     calls.fetch_add(1, std::memory_order_relaxed);
     if (ctx.r3.u32 == kSection) {
       on_section.fetch_add(1, std::memory_order_relaxed);
     }
+    const auto from = static_cast<u32>(ctx.lr);
+    for (int i = 0; i < kCallers; ++i) {
+      u32 empty = 0;
+      const u32 seen = callers[i].load(std::memory_order_relaxed);
+      if (seen == from) {
+        return;
+      }
+      if (seen == 0 && callers[i].compare_exchange_strong(empty, from)) {
+        return;
+      }
+    }
+  }
+
+  std::string where() const {
+    std::string out;
+    for (int i = 0; i < kCallers; ++i) {
+      const u32 seen = callers[i].load(std::memory_order_relaxed);
+      if (seen) {
+        out += std::format(" {:#x}", seen);
+      }
+    }
+    return out;
   }
 };
 
@@ -58,9 +85,9 @@ Counts* const all[] = {&init_wrapper, &user_a, &user_b, &user_c,
 struct Report {
   ~Report() {
     for (const Counts* one : all) {
-      REXLOG_INFO("boot probe: {} entered {} times, {} of them on that section", one->name,
-                  one->calls.load(std::memory_order_relaxed),
-                  one->on_section.load(std::memory_order_relaxed));
+      REXLOG_INFO("boot probe: {} entered {} times, {} on that section, called from{}",
+                  one->name, one->calls.load(std::memory_order_relaxed),
+                  one->on_section.load(std::memory_order_relaxed), one->where());
     }
   }
 };
