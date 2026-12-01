@@ -116,6 +116,9 @@ llvmPackages_20.stdenv.mkDerivation {
     # 0008: a conditional branch to a known function calls it, instead of writing a
     # fatal call because no call edge was recorded at the branch (D-025, J3).
     ../patches/rexglue-sdk/0008-conditional-branch-function.patch
+    # 0009: the crash report says the guest state of the faulting thread (D-025, J3;
+    # diagnostic).
+    ../patches/rexglue-sdk/0009-crash-guest-state.patch
   ];
 
   nativeBuildInputs = [

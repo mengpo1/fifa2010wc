@@ -1,0 +1,45 @@
+fifa2010wc patch 0009 for ReXGlue v0.11.0 (a3e1d82): the crash report says the guest state of
+the thread
+
+Diagnostic only, as 0005 and 0006: three values appended to a line the report already writes,
+no change of behaviour and no new branch.
+
+Why (D-025, J3). The title now runs its whole initialisation and dies on its render thread,
+reading guest 0x170. The report names host frames of libwc2010_fifadllzf.so, and mapping those
+back to guest functions is unreliable: the host compiler inlines, folds and reorders the
+recompiled bodies, so the nearest symbol of an offset is not the body that faulted -- two
+rounds of sentinels placed from such a mapping never fired. The guest state of the faulting
+thread is unambiguous and already at hand where the report describes the address: the stack
+pointer says whether the frame still is one (0x170 is r1 + 0x58 of an epilogue reading its
+saved link register, so r1 was 0x118), the link register says where the call came from, and
+the last indirect target says which dispatch ran last.
+
+No test: the lines report values of an existing path, and reaching it in a unit test means
+faulting a guest thread. The SDK's behaviour is unchanged, and `nix build .#rexglue-sdk` still
+runs the whole suite.
+
+Provenance: written for this project against v0.11.0 (a3e1d82). Not a patch of project A.
+Touches no XEX or cryptography file (O3, D-015).
+
+diff -ruN a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+diff -ruN a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -138,6 +138,17 @@
+           KernelThread::IsInThread() ? KernelThread::GetCallingThread() : nullptr) {
+     append("{}guest thread {:08X} {}", cursor == out.data() ? "" : ", ", thread->GetThreadID(),
+            thread->GetCrashName());
++    // The host frames of the report name the recompiled bodies the host compiler kept; the
++    // guest state names the guest. The stack pointer says whether the frame still is one, the
++    // link register where the call came from, and the last indirect target which dispatch ran
++    // last. GetThreadState is not const and the report holds the thread as const: the cast
++    // reads what the thread already owns and writes nothing.
++    if (auto* state = const_cast<KernelThread*>(thread)->GetThreadState()) {
++      if (const auto* context = state->GetContext()) {
++        append(", guest r1 0x{:08X}, lr 0x{:08X}, last indirect target 0x{:08X}",
++               context->r1.u32, static_cast<u32>(context->lr), context->last_indirect_target);
++      }
++    }
+   }
+   return static_cast<u32>(cursor - out.data());
+ }
