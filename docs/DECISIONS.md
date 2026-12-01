@@ -34,7 +34,7 @@
 | D-023 | C2.1 de B2 : S-2 renforcé, mesuré seulement sur la preuve complète de la validation de chaque module | **Acceptée** (2026-11-29) ; aucune génération autorisée |
 | D-024 | C2.1 de B2 : les six messages du constructeur de code de ReXGlue v0.11.0 reconnus et comptés à part, chacun bloquant (option B) | **Acceptée** (2026-11-30) ; mise en œuvre soumise à revue ; aucune génération autorisée |
 | D-025 | Démarche expérimentale accélérée : exécution par Remote Control, diagnostics en métadonnées, contrôles de B2 en diagnostics | **Acceptée** (2026-11-30) ; fusion toujours soumise à l'accord du porteur |
-| D-026 | Dérogation G-4 à C-a : la copie de test fixe `function_table_base` à la valeur calculée, pour que la table de `default.xex` sorte de l'image de `fifadllzf.xex` | **Proposée** (2026-12-01) ; mécanisme écrit et contrôlé, application soumise à l'arbitrage du porteur |
+| D-026 | Dérogation G-4 à C-a : la copie de test fixe `function_table_base` à la valeur calculée, pour que la table de `default.xex` sorte de l'image de `fifadllzf.xex` | **Acceptée** (2026-12-01) ; appliquée par Remote Control, réversible par `table-base --restore` |
 
 ---
 
@@ -807,9 +807,9 @@
 
 ## D-026 — Dérogation G-4 à C-a : `function_table_base` au jalon J3
 
-- **Statut** : **Proposée** (2026-12-01). G-3 et M-1 sont des arbitrages du porteur
-  (D-021, D-022) ; celui-ci attend le sien. Le mécanisme est écrit, contrôlé et réversible ;
-  rien n'est appliqué sans accord.
+- **Statut** : **Acceptée** (2026-12-01). Le porteur déclare : « je valide G-4, applique et
+  relance la chaîne. » Troisième dérogation documentée à C-a, après G-3 (D-021) et M-1
+  (D-022). Le mécanisme est contrôlé et réversible (`table-base --restore`).
 - **Le constat**, au premier démarrage de l'exécutable natif (D-025, lot 2), journal au
   niveau *debug* : la table de répartition de `default.xex` occupe `0x821F0000-0x82430CF8`
   et l'image de `fifadllzf.xex` `0x82300000-0x83B50000`. Elles se recouvrent, et le
