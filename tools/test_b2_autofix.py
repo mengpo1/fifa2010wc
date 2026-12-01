@@ -420,7 +420,7 @@ class AutofixTest(unittest.TestCase):
         text = "\n".join(autofix.pin(self.private, ["0x82100A00", "0x82100400"],
                                      share_registers=True))
         self.assertIn("2 addresses, 1 seeds added, 1 already configured, "
-                      "2 marked as sharing registers", text)
+                      "2 marked (sharing registers or a chunk)", text)
         module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
         self.assertEqual(module["functions"]["0x82100A00"],
                          {"name": "sub_82100A00", "share_registers": True})
@@ -429,6 +429,15 @@ class AutofixTest(unittest.TestCase):
         self.assertEqual(project.autofix_check(
             self.read("project/config/autofix/fifadllzf.toml").encode())[0], [])
         self.assertNotRegex(text, r"0x[0-9A-Fa-f]{8}|sub_")
+
+    def test_pin_marks_a_chunk_of_another_function(self):
+        text = "\n".join(autofix.pin(self.private, ["0x82100A00"], parent="0x82100900"))
+        self.assertIn("1 marked (sharing registers or a chunk)", text)
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(module["functions"]["0x82100A00"],
+                         {"name": "sub_82100A00", "parent": 0x82100900})
+        self.assertEqual(project.autofix_check(
+            self.read("project/config/autofix/fifadllzf.toml").encode())[0], [])
 
     def test_forget_removes_the_entries_it_names(self):
         autofix.seed(self.private, RUN)

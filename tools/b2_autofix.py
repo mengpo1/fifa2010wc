@@ -30,7 +30,9 @@ in an overlay of the private test configuration:
                                find it, and only its address leaves the tool
   pin --address <0x…>          add a start seed at one address, named rather than read from a
                                log, to try a boundary. Repeatable; `forget` undoes it.
-                               --share-registers marks those entries so that the caller syncs
+                               --parent <0x…> marks them as a discontinuous chunk of that
+                               function, which is how ReXGlue names a second entry into one
+                               body. --share-registers marks those entries so that the caller syncs
                                its localized registers across the call (ReXGlue keeps CR, CTR
                                and XER in locals): a function carved out of the middle of
                                another one does not see them otherwise, and a wait loop split
@@ -564,12 +566,13 @@ def addresses_of(values):
     return found
 
 
-def pin(private, addresses, dry_run=False, share_registers=False):
+def pin(private, addresses, dry_run=False, share_registers=False, parent=None):
     """Add a start seed at each named address, in the overlay of the module whose code range
     holds it. The same entry as a seed read from a log, and `forget` undoes it. With
     `share_registers`, the entry also carries that field, on an address already configured
     as well."""
     wanted = addresses_of(addresses)
+    owner = next(iter(addresses_of([parent]))) if parent else None
     binaries, text = manifest_binaries(private)
     ranges = [code_range(private, b) for _, _, b in binaries]
     by_binary, outside = [set() for _ in binaries], 0
@@ -593,16 +596,19 @@ def pin(private, addresses, dry_run=False, share_registers=False):
             if value not in known:
                 entries[key] = {"name": f"sub_{value:08X}"}
                 added += 1
-            if share_registers:
+            if share_registers or owner is not None:
                 entry = dict(entries.get(key) or {"name": f"sub_{value:08X}"})
-                entry["share_registers"] = True
+                if share_registers:
+                    entry["share_registers"] = True
+                if owner is not None:
+                    entry["parent"] = owner
                 entries[key] = entry
                 marked += 1
         lowered = no_overlap(entries, known | values)
         plans.append((path, entries, include, bool(entries)))
         lines.append(f"{label}: {len(values)} addresses, {added} seeds added, "
                      f"{len(values) - added} already configured, "
-                     f"{marked} marked as sharing registers, "
+                     f"{marked} marked (sharing registers or a chunk), "
                      f"{lowered} ends lowered to the next start, "
                      f"{len(entries)} overlay entries")
     if dry_run:
@@ -680,6 +686,7 @@ def main(argv):
     five = sub.add_parser("pin", help="add a start seed at one address, by its address")
     five.add_argument("--address", action="append", required=True,
                       help="an address in a module's code (repeatable)")
+    five.add_argument("--parent", help="mark the entries as a chunk of that function")
     five.add_argument("--share-registers", action="store_true",
                       help="also mark the entries so the caller syncs its localized registers")
     five.add_argument("--dry-run", action="store_true")
@@ -701,7 +708,8 @@ def main(argv):
         elif args.command == "bound":
             lines = bound(args.private, args.build_log, args.dry_run)
         elif args.command == "pin":
-            lines = pin(args.private, args.address, args.dry_run, args.share_registers)
+            lines = pin(args.private, args.address, args.dry_run, args.share_registers,
+                        args.parent)
         elif args.command == "forget":
             lines = forget(args.private, args.address, args.dry_run)
         elif args.command == "normalize":
