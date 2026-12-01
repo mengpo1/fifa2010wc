@@ -75,7 +75,11 @@ rexglue_setup_host_library(wc2010_common)
 # host for a function of the entrypoint, the module library for one of the module.
 option(WC2010_BOOT_PROBE "Build the boot probe (D-025)" OFF)
 if (WC2010_BOOT_PROBE)
-  target_sources(wc2010_common PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/wc2010_boot_probe.cpp")
+  if (NOT TARGET wc2010_fifadllzf)
+    message(FATAL_ERROR "WC2010_BOOT_PROBE needs the module target of the generated code")
+  endif ()
+  # The function it hooks is of the module, so it is built in the module target.
+  target_sources(wc2010_fifadllzf PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/wc2010_boot_probe.cpp")
 endif ()
 add_executable(wc2010 "${CMAKE_CURRENT_LIST_DIR}/src/main.cpp")
 rexglue_setup_target(wc2010)
