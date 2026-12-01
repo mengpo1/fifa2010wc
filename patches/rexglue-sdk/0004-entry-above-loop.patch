@@ -1,0 +1,265 @@
+fifa2010wc patch 0004 for ReXGlue v0.11.0 (a3e1d82), on top of 0002 and 0003: a second
+entry into one body keeps the blocks it reaches below itself
+
+Need (D-025, J3): with the two modules of the game loaded, the main guest thread stays in
+a loop of the second one, entered two billion times in twenty seconds with the same
+argument registers; it never ends. The log of the generation names the shape: three
+branches of one body, two conditional and one not, reach 0x82682180, which lies below the
+entry 0x82682230 of the function that holds them. Both that entry and 0x82681D70, the one
+below the target, are slots of one table in data: two entries into one body, the second
+past the head of a loop that body runs. Project A, whose port boots, names neither the
+target nor a function there at its pinned commit.
+
+Cause: DiscoverBlocks (src/codegen/function_scanner.cpp) walks a function from its entry
+and counts a branch target as internal only when it is at or above that entry. A target
+below it is left to no function, so the branch is unresolved: it ends the title at run
+time on REXCPU_FATAL. Seeding a function at the target instead cuts the loop in two, and
+each half then runs with its own localized registers; the loop freezes, which measuring
+it shows and share_registers does not change.
+
+Change:
+- the scan keeps a start of its own, which comes down to such a target when the target is
+  inside the code region, is no known function, and no known function begins between it
+  and the entry. The blocks below the entry are then discovered and labelled, and the
+  branch becomes a goto inside the body, as every other branch of that loop;
+- the builder answers "a label of this body" for a target a block of it holds, which the
+  ranges of the nodes cannot say;
+- the body written for a function whose first block is below its entry begins with a jump
+  to that entry, which then carries a label: the blocks are written in address order, so
+  the body would otherwise start in the wrong block.
+
+Tests (tests/unit/codegen/entry_above_loop_test.cpp, run in checkPhase): on a synthetic
+image of two functions, no game data, where the second begins past the head of a loop its
+body runs, the block of that head is kept and labelled, the branch is a goto and no fatal
+call is written, the body starts with the jump to its entry, and every goto of that body
+has its label.
+
+Provenance: written for this project against v0.11.0 (a3e1d82). Not a patch of project A:
+its series holds nothing about this path. Touches no XEX or cryptography file (O3, D-015).
+
+--- a/src/codegen/function_scanner.cpp
++++ b/src/codegen/function_scanner.cpp
+@@ -580,8 +580,26 @@
+       "discoverBlocks: entry=0x{:08X} pdataSize={} funcEnd=0x{:08X} region=[0x{:08X}-0x{:08X}]",
+       entry_point, pdata_size, func_end, containing_region.start, containing_region.end);
+ 
++  // A second entry into one body (two slots of a table pointing into the same code) can sit
++  // past the head of a loop that body runs: the branches back to that head then reach below
++  // the entry. Such a target belongs to this function when no other known function begins
++  // between it and the entry, and the start of the walk comes down to it (fifa2010wc patch
++  // 0004). Without it the head is in no function, and the branch is unresolved.
++  u32 func_start = entry_point;
+   auto is_within_function = [&](u32 addr) -> bool {
+-    return addr >= entry_point && addr < func_end;
++    return addr >= func_start && addr < func_end;
++  };
++  auto no_function_between = [&](u32 from, u32 to) -> bool {
++    for (u32 known : known_functions) {
++      if (known > from && known < to) {
++        return false;
++      }
++    }
++    return true;
++  };
++  auto reaches_below_entry = [&](u32 t) -> bool {
++    return t >= containing_region.start && t < func_start &&
++           !known_functions.contains(t) && no_function_between(t, entry_point);
+   };
+ 
+   worklist.push(entry_point);
+@@ -620,7 +638,12 @@
+         auto target = GetBranchTarget(*insn);
+ 
+         auto is_internal_target = [&](u32 t) -> bool {
+-          if (t < entry_point || t >= func_end) {
++          if (t < func_start && reaches_below_entry(t)) {
++            REXCG_TRACE("discoverBlocks: 0x{:08X} reaches 0x{:08X}, below its entry",
++                        entry_point, t);
++            func_start = t;
++          }
++          if (t < func_start || t >= func_end) {
+             return false;
+           }
+           if (t != entry_point && known_functions.contains(t)) {
+--- a/src/codegen/function_graph.cpp
++++ b/src/codegen/function_graph.cpp
+@@ -423,6 +423,15 @@
+   labels.reserve(64);
+   std::unordered_set<u32> unknown_labels;
+ 
++  // A block below the entry, which a branch of this body reaches (fifa2010wc patch 0004,
++  // function_scanner): the blocks are written in address order, so the body would start in
++  // that block instead of at the entry. It starts with a jump to the entry, and the entry
++  // then needs its label.
++  const bool starts_below_entry = !GetBlocks().empty() && GetBlocks().front().base < GetBase();
++  if (starts_below_entry) {
++    labels.emplace(GetBase());
++  }
++
+   for (const auto& block : GetBlocks()) {
+     auto* block_data = reinterpret_cast<const u32*>(ctx.binary.Translate(block.base));
+     if (!block_data)
+@@ -577,6 +586,10 @@
+     bool prev_falls_through = false;
+     u32 prev_end = 0;
+ 
++    if (starts_below_entry) {
++      EmitPrintln(body, "\tgoto loc_{:X};", GetBase());
++    }
++
+     for (const auto& block : GetBlocks()) {
+       if (restart) {
+         break;
+--- a/src/codegen/builder/context.cpp
++++ b/src/codegen/builder/context.cpp
+@@ -351,20 +351,32 @@
+ 
+ TargetType BuilderContext::ClassifyForEmission(u32 target, bool is_call_instruction) const {
+   const auto type = GetGraph().ClassifyTarget(target, base, is_call_instruction);
+-  if (type != TargetType::kInternalLabel || target == fn.GetBase()) {
+-    return type;
+-  }
+-  for (const auto& block : fn.GetBlocks()) {
+-    if (block.Contains(target)) {
+-      return type;
++  const bool held = [&] {
++    if (target == fn.GetBase()) {
++      return true;
++    }
++    for (const auto& block : fn.GetBlocks()) {
++      if (block.Contains(target)) {
++        return true;
++      }
+     }
++    return false;
++  }();
++
++  // A block of this body below its entry (patch 0004): the ranges of the nodes do not hold
++  // the target, so ClassifyTarget cannot know it, but the body writes its label.
++  if (held && type == TargetType::kUnknown) {
++    return TargetType::kInternalLabel;
++  }
++  if (type != TargetType::kInternalLabel || held) {
++    return type;
+   }
+   if (GetGraph().IsEntryPoint(target)) {
+-    REXCG_WARN("branch at {:X} reaches the entry 0x{:08X}, which no block of 0x{:08X} begins at",
++    REXCG_WARN("branch at {:X} reaches the entry 0x{:08X}, which no block of 0x{:08X} holds",
+                base, target, fn.GetBase());
+     return TargetType::kFunction;
+   }
+-  REXCG_WARN("branch at {:X} reaches 0x{:08X}, which no block of 0x{:08X} begins at", base, target,
++  REXCG_WARN("branch at {:X} reaches 0x{:08X}, which no block of 0x{:08X} holds", base, target,
+              fn.GetBase());
+   return TargetType::kUnknown;
+ }
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -234,6 +234,7 @@
+   codegen/skip_lr_test.cpp
+   codegen/call_usage_test.cpp
+   codegen/ctr_branch_test.cpp
++  codegen/entry_above_loop_test.cpp
+   codegen/function_scanner_test.cpp
+   codegen/hook_scan_test.cpp
+   codegen/manifest_test.cpp
+--- /dev/null
++++ b/tests/unit/codegen/entry_above_loop_test.cpp
+@@ -0,0 +1,97 @@
++/**
++ * @file        tests/unit/codegen/entry_above_loop_test.cpp
++ * @brief       A second entry past the head of its loop keeps that head (fifa2010wc patch)
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include "code_image.h"
++#include "rex_test.h"
++#include "temp_folder.h"
++
++#include <charconv>
++#include <format>
++#include <string>
++#include <vector>
++
++namespace {
++
++using rex::i32;
++using rex::u32;
++
++constexpr u32 kBlr = 0x4E800020;
++constexpr u32 kNop = 0x60000000;
++constexpr u32 kLoopHeadIndex = 2;
++constexpr u32 kEntryIndex = 4;
++constexpr u32 kBranchIndex = 5;
++
++constexpr u32 Address(u32 index) {
++  return rex::test::kCodeImageBase + rex::test::kCodeImageCodeOffset + index * 4;
++}
++
++/** bne: bc 4,2,target, a conditional branch on the condition register. */
++constexpr u32 Bne(u32 from_index, u32 to_index) {
++  return 0x40820000 |
++         ((static_cast<i32>(to_index) - static_cast<i32>(from_index)) * 4 & 0x0000FFFC);
++}
++
++/**
++ * Two functions of a synthetic image, no game data: the second begins past the head of a
++ * loop that its own body runs, as a second table slot into one body does in a real module.
++ */
++std::string Generate() {
++  const std::vector<u32> words = {kNop,  kNop, kNop,                   kNop,
++                                  kNop,  Bne(kBranchIndex, kLoopHeadIndex), kBlr};
++  const rex::test::PDataEntry pdata[] = {{Address(0), 7}, {Address(kEntryIndex), 3}};
++  rex::test::TempFolder folder;
++  const auto result = rex::test::GenerateFromImage(
++      folder, rex::test::BuildCodeImage(words, pdata), {}, /*force=*/false);
++  INFO((result ? std::string() : result.error().message));
++  REQUIRE(result);
++  const auto tree = rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
++  const auto begin = tree.find(std::format("DEFINE_REX_FUNC(sub_{:08X})", Address(kEntryIndex)));
++  REQUIRE(begin != std::string::npos);
++  return tree.substr(begin, tree.find("\n}\n", begin) - begin);
++}
++
++std::vector<u32> GotoTargets(const std::string& body) {
++  std::vector<u32> targets;
++  for (size_t at = body.find("goto loc_"); at != std::string::npos;
++       at = body.find("goto loc_", at + 1)) {
++    u32 target = 0;
++    const char* digits = body.data() + at + 9;
++    std::from_chars(digits, body.data() + body.size(), target, 16);
++    targets.push_back(target);
++  }
++  return targets;
++}
++
++}  // namespace
++
++REX_TEST_CASE("A branch below the entry keeps its block", "[codegen][entryaboveloop]") {
++  const auto body = Generate();
++  CHECK(body.find(std::format("loc_{:X}:", Address(kLoopHeadIndex))) != std::string::npos);
++  CHECK(body.find(std::format("goto loc_{:X};", Address(kLoopHeadIndex))) != std::string::npos);
++  CHECK(body.find("REXCPU_FATAL") == std::string::npos);
++}
++
++REX_TEST_CASE("A body that holds a block below its entry starts at that entry",
++              "[codegen][entryaboveloop]") {
++  const auto body = Generate();
++  const auto prologue = body.find("REX_FUNC_PROLOGUE();");
++  REQUIRE(prologue != std::string::npos);
++  const auto jump = body.find(std::format("goto loc_{:X};", Address(kEntryIndex)));
++  REQUIRE(jump != std::string::npos);
++  CHECK(jump > prologue);
++  CHECK(jump < body.find(std::format("loc_{:X}:", Address(kLoopHeadIndex))));
++  CHECK(body.find(std::format("loc_{:X}:", Address(kEntryIndex))) != std::string::npos);
++}
++
++REX_TEST_CASE("Every goto of that body has its label", "[codegen][entryaboveloop]") {
++  const auto body = Generate();
++  for (u32 target : GotoTargets(body)) {
++    INFO(std::format("goto loc_{:X}", target));
++    CHECK(body.find(std::format("loc_{:X}:", target)) != std::string::npos);
++  }
++}
