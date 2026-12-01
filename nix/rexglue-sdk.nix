@@ -94,6 +94,9 @@ llvmPackages_20.stdenv.mkDerivation {
     # 0003 in the project A numbering: configurable function table base (J2 step A3,
     # docs/J2_A3_FUNCTION_TABLE.md).
     ../patches/rexglue-sdk/0001-function-table-base.patch
+    # 0002: a counter branch (bdz, bdnz) to a function entry is a call, not a goto to a
+    # label no block defines (D-025, lot 2; the first real builds of the host).
+    ../patches/rexglue-sdk/0002-ctr-branch-classify.patch
   ];
 
   nativeBuildInputs = [
