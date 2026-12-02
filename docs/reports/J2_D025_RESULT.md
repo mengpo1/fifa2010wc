@@ -675,11 +675,25 @@ frames: 61 in 1.00s, 61.0 a second, frame time median 16.5 ms, p95 17.4 ms, wors
 ```
 
 Tenu sur 197 secondes consécutives. **Le titre produit donc 60 images par seconde avec des temps
-de trame réguliers**, là où le porteur en estime dix à l'œil. L'écart n'est pas expliqué [D].
-Deux lectures restent ouvertes : l'animation du menu avance au rythme de la logique du jeu, et
-le fil principal passe son temps dans une attente active ; ou la présentation à l'écran ne suit
-pas. La première est cohérente avec le profil — `Job Manager` passe de 6,3 s à 12,9 s de temps
-CPU quand 0012 accélère le fil principal — mais rien ne la démontre encore.
+de trame réguliers**, là où le porteur en estime dix à l'œil.
+
+La seconde moitié de l'écart est tranchée aussi. Une trame qui a utilisé un pipeline provisoire,
+le temps que son shader compile, **n'est pas présentée du tout** : `async_shader_compilation` et
+`async_skip_incomplete_frames` sont actifs par défaut, et le message qui le dit n'est écrit
+qu'une fois par processus. Le correctif 0017 compte les deux issues :
+
+```
+presentation: 60 presented, 0 skipped for a placeholder pipeline in 1.00s
+```
+
+**Soixante trames par seconde atteignent donc l'écran, et quasiment aucune n'est jetée.** Les
+deux mesures concordent : le titre produit, l'hôte présente. Ce que le porteur estime à dix
+images par seconde n'est donc ni une production lente ni des trames perdues [V]. Il reste
+l'hypothèse du **rythme du contenu** : l'animation du menu avance au rythme de la logique du
+jeu, et le fil principal passe l'essentiel de son temps dans une attente active. Le profil y est
+cohérent — `Job Manager` passe de 6,3 s à 12,9 s de temps CPU quand 0012 accélère le fil
+principal — mais cela reste à démontrer [D], et seule une observation humaine sur le binaire
+corrigé peut dire ce qui se voit.
 
 ### 12.6 Les 12 608 (ici 28 560) constantes de texture invalides [V]/[H]
 
@@ -716,7 +730,28 @@ fois puis ignoré. L'hypothèse des fichiers AST manquants est écartée (§12.2
 mandat — la déformation dépend-elle des performances ou non — demande une écoute humaine sur le
 binaire corrigé : c'est la seconde question de la prochaine validation visuelle.
 
-### 12.8 Ce que J4 laisse ouvert
+### 12.8 Une structure de temps invitée à moitié entretenue [V]
+
+Le noyau de la console publie `KeTimeStampBundle` (ordinal 0x00AD) : trois champs — temps
+d'interruption, temps système, compteur de tops — que l'interruption d'horloge rafraîchit chaque
+milliseconde, et que les titres lisent **directement en mémoire** plutôt que d'appeler le
+noyau. La version épinglée crée la structure, démarre un minuteur à 1 ms, et ce minuteur ne met à
+jour que **le compteur de tops**. Le temps d'interruption et le temps système restent donc à
+**zéro pour toute la vie du titre**, alors que le commentaire au-dessus annonce les trois.
+
+Un titre qui mesure une durée sur ces champs voit un temps nul. Le fil principal de ce portage
+passe son temps à interroger l'heure, et son fil de rendu est dans une attente temporisée
+invitée qui lit un champ de temps en mémoire, se replie sur `db16cyc` et compare l'écart à 5000
+avant d'abandonner. Rien ne prouve encore que c'est **ce** champ qu'ils lisent [H] — mais une
+structure du noyau qui annonce qu'un titre tourne depuis zéro seconde est fausse en elle-même.
+
+Le correctif 0018 fait écrire les trois champs par le même minuteur, depuis la même horloge que
+les exports du noyau. Deux tests : tous les champs sont posés au démarrage et le temps système
+est plausible et cohérent à une seconde près avec `QueryGuestSystemTime` ; et après 120 ms
+d'attente, le temps d'interruption et le temps système ont tous deux avancé, d'au moins 500 000
+unités de 100 ns et pas absurdement plus.
+
+### 12.9 Ce que J4 laisse ouvert
 
 - [D] L'écart entre 61 images produites et dix perçues.
 - [D] Le verrou tournant invité de `sub_82724130`, 31,6 % des échantillons : le fil de rendu

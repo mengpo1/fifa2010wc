@@ -1,0 +1,91 @@
+fifa2010wc patch 0017 for ReXGlue v0.11.0 (a3e1d82): how many frames never reach the screen
+
+Need (D-025, J4-06). Patch 0015 established that the title issues 61 swap packets a second with
+a median frame time of 16.5 ms, held over 197 consecutive seconds -- while the owner estimates
+about ten frames a second by eye. One number cannot be wrong about the other, so something
+between the title's frame and the screen drops frames.
+
+There is a candidate in the Vulkan path, and both of its settings are on by default:
+`gpu.xenos.async_shader_compilation` and `async_skip_incomplete_frames`. A frame that used a
+placeholder pipeline, because the real one is still compiling, is **not presented at all** --
+`IssueSwap` ends the submission and returns. The message that says so is printed once per
+process, so the log of a six-minute run carried exactly one line and no count.
+
+Change, diagnostic only. Both outcomes of that branch are counted and reported once a second:
+frames presented, frames skipped for a placeholder pipeline, and the length of the window. That
+is what separates "the title is slow" from "the frames are produced and thrown away", and it
+costs one line a second in a profile where no logging symbol appears at all.
+
+Nothing is changed about the skipping itself. If the count turns out to be high, the choice
+between presenting an incomplete frame and dropping it is a decision for the owner, not a
+side effect of a diagnostic.
+
+No test, like the other diagnostic patches of this series.
+
+Provenance: written for this project. The skipping and its settings are upstream.
+diff -ruN a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp	2026-12-02 23:07:26.012569838 +0100
++++ b/src/gpu/xenos/vulkan/command_processor.cpp	2026-12-02 23:08:02.888466966 +0100
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <rex/chrono.h>
+ #include <array>
+ #include <bit>
+ #include <cstdint>
+@@ -56,6 +57,42 @@
+ 
+ namespace {
+ 
++/**
++ * Diagnostic (D-025, J4-06). The title issues 61 swaps a second with regular frame times, and
++ * the owner sees about ten by eye. A frame that used a placeholder pipeline while its real
++ * shader compiles is *not presented* at all -- async_shader_compilation and
++ * async_skip_incomplete_frames are both on by default -- and the message that says so is
++ * printed once, so nothing said how many frames never reach the screen. This counts both
++ * outcomes and reports once a second, which is what separates "the title is slow" from "the
++ * frames are produced and dropped".
++ */
++void CountPresentation(bool presented) {
++  static u64 presented_count = 0;
++  static u64 skipped_count = 0;
++  static u64 window_started = 0;
++  if (presented) {
++    ++presented_count;
++  } else {
++    ++skipped_count;
++  }
++  const u64 now = Clock::GetHostTickCount();
++  const u64 frequency = std::max<u64>(1, Clock::GetHostTickFrequency());
++  if (!window_started) {
++    window_started = now;
++    return;
++  }
++  if (now - window_started < frequency) {
++    return;
++  }
++  REXGPU_INFO("presentation: {} presented, {} skipped for a placeholder pipeline in {:.2f}s",
++              presented_count, skipped_count,
++              static_cast<f64>(now - window_started) / static_cast<f64>(frequency));
++  presented_count = 0;
++  skipped_count = 0;
++  window_started = now;
++}
++
++
+ constexpr TBuiltInResource kGlslangDefaultTBuiltInResource = {
+     /* .maxLights = */ 32,
+     /* .maxClipPlanes = */ 6,
+@@ -2163,9 +2200,11 @@
+           "Skipping Vulkan frame presentation due to async placeholder draw "
+           "usage in this frame");
+     }
++    CountPresentation(false);
+     EndSubmission(true);
+     return;
+   }
++  CountPresentation(true);
+ 
+   SwapPostEffect swap_post_effect = GetActualSwapPostEffect();
+ 

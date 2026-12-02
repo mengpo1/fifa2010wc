@@ -46,6 +46,14 @@ workspace's own accounting shows exactly those bytes held, and XamFree gives the
 test takes a whole replaced workspace in one block, checks the next request is refused with
 E_OUTOFMEMORY and a null pointer, and that freeing leaves nothing held.
 
+The first test has teeth, checked rather than assumed: built with the test and its access change
+but *without* the proxy, the SDK's own checkPhase reports
+
+    Test #1929: unit.XamAlloc follows a workspace that has been replaced ***Exception: SegFault
+
+so the test reproduces the production fault inside the suite, and passes once XAM is handed the
+proxy.
+
 Provenance: written for this project. The dangling reference is in upstream v0.11.0.
 diff -ruN a/src/kernel/process.cpp b/src/kernel/process.cpp
 --- a/src/kernel/process.cpp	2026-12-02 22:46:33.767735085 +0100

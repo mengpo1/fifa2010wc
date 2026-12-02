@@ -143,6 +143,12 @@ llvmPackages_20.stdenv.mkDerivation {
     # destroyed -- the storage error the owner saw, and a SIGSEGV inside the allocator
     # (D-025, J4-02).
     ../patches/rexglue-sdk/0016-workspace-not-dangling.patch
+    # 0017: how many frames are produced and then not presented because a shader was still
+    # compiling (D-025, J4-06; diagnostic).
+    ../patches/rexglue-sdk/0017-presentation-count.patch
+    # 0018: the guest timestamp bundle keeps its interrupt time and system time, not only its
+    # tick count -- they read zero for the life of the title otherwise (D-025, J4-06).
+    ../patches/rexglue-sdk/0018-timestamp-bundle.patch
   ];
 
   nativeBuildInputs = [
