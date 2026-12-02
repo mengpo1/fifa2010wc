@@ -127,6 +127,22 @@ llvmPackages_20.stdenv.mkDerivation {
     # pieces a pointer seed cuts out of one function share its frame again (D-025,
     # J3-12).
     ../patches/rexglue-sdk/0011-chunk-not-a-bound.patch
+    # 0012: a read of the guest clock takes no lock, so the title's timebase polling stops
+    # serialising every thread behind one mutex (D-025, J4-06; measured, not presumed).
+    ../patches/rexglue-sdk/0012-clock-read-without-a-lock.patch
+    # 0013: which guest site holds the title workspace when XamAlloc runs out of it, the
+    # storage error the owner saw (D-025, J4-02; diagnostic).
+    ../patches/rexglue-sdk/0013-workspace-trace.patch
+    # 0014: which fetch constant slot the "invalid type" warning is about, and one line per
+    # distinct constant instead of one per draw (D-025, J4-08; diagnostic).
+    ../patches/rexglue-sdk/0014-fetch-constant-slot.patch
+    # 0015: the frame rate and the frame times of the title, one line a second (D-025, J4-06;
+    # diagnostic -- the runtime had no frame counter at all).
+    ../patches/rexglue-sdk/0015-swap-rate.patch
+    # 0016: XAM allocates from the title workspace in force, not from the one a replacement
+    # destroyed -- the storage error the owner saw, and a SIGSEGV inside the allocator
+    # (D-025, J4-02).
+    ../patches/rexglue-sdk/0016-workspace-not-dangling.patch
   ];
 
   nativeBuildInputs = [

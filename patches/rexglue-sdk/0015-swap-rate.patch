@@ -1,0 +1,110 @@
+fifa2010wc patch 0015 for ReXGlue v0.11.0 (a3e1d82): the frame rate of the title, once a second
+
+Need (D-025, J4-06). The mandate asks for a measured frame rate and measured frame times on the
+owner's machine. The runtime had no frame counter, and the two ways to get one from outside both
+failed: the Mesa overlay layer writes its rows when the Vulkan instance is destroyed, which a
+crash never does, so six runs produced six files holding nothing but a header; and the proxy I
+fell back on -- the rate of one repeated GPU warning -- counts draw submissions, not frames.
+
+Change, diagnostic only. The swap packet handler, shared by both backends, counts the swaps the
+title issues and prints one line a second: the frames of that second, the rate, and the median,
+p95 and worst frame interval of that second. A swap packet is the title handing over a finished
+frame, so this is the frame rate of the *title*, which is what the owner sees, not the rate of
+the host presenter. The intervals are kept for the second being counted and then dropped, so
+nothing grows.
+
+It is written at info level, and the measured profile of the same build shows no logging symbol
+anywhere, so one line a second costs nothing worth measuring.
+
+No test, like the other diagnostic patches of this series.
+
+Provenance: written for this project.
+diff -ruN a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+--- a/src/gpu/xenos/command_processor.cpp	2026-12-02 22:28:04.824748523 +0100
++++ b/src/gpu/xenos/command_processor.cpp	2026-12-02 22:28:25.412279355 +0100
+@@ -16,6 +16,7 @@
+ #include <cmath>
+ #include <cstring>
+ #include <string_view>
++#include <vector>
+ 
+ #include <format>
+ 
+@@ -45,6 +46,69 @@
+ 
+ namespace {
+ 
++/**
++ * Diagnostic (D-025, J4-06). The owner estimated the title at about ten frames a second by
++ * eye, and nothing in the runtime said otherwise: there was no frame counter, and the Mesa
++ * overlay layer writes its rows only when the instance is destroyed, which a crash never does.
++ * A swap packet is the title handing over a finished frame, so counting those is the frame rate
++ * of the *title*, not of the host presenter.
++ *
++ * One line a second, with the intervals of that second, so a frame rate can be compared between
++ * two builds and a stall shows up as a tail rather than hiding in a mean.
++ */
++struct SwapRate {
++  u64 swaps = 0;             /**< Swaps since the start. */
++  u64 window_started = 0;    /**< Host ticks at the start of the second being counted. */
++  u64 last_swap = 0;         /**< Host ticks of the previous swap. */
++  std::vector<u32> intervals_us;
++};
++
++SwapRate& Swaps() {
++  static SwapRate one;
++  return one;
++}
++
++/** Counts one swap and reports once a second. */
++void ReportSwap() {
++  SwapRate& rate = Swaps();
++  const u64 now = Clock::GetHostTickCount();
++  const u64 frequency = std::max<u64>(1, Clock::GetHostTickFrequency());
++  ++rate.swaps;
++  if (rate.last_swap) {
++    rate.intervals_us.push_back(
++        static_cast<u32>(std::min<u64>((now - rate.last_swap) * 1000000 / frequency, 0xFFFFFFFF)));
++  }
++  rate.last_swap = now;
++  if (!rate.window_started) {
++    rate.window_started = now;
++    return;
++  }
++  const u64 elapsed = now - rate.window_started;
++  if (elapsed < frequency) {
++    return;
++  }
++  std::vector<u32>& intervals = rate.intervals_us;
++  const f64 seconds = static_cast<f64>(elapsed) / static_cast<f64>(frequency);
++  if (!intervals.empty()) {
++    std::sort(intervals.begin(), intervals.end());
++    const u32 median = intervals[intervals.size() / 2];
++    const u32 p95 = intervals[static_cast<size_t>(
++        static_cast<f64>(intervals.size() - 1) * 0.95)];
++    REXGPU_INFO(
++        "frames: {} in {:.2f}s, {:.1f} a second, frame time median {:.1f} ms, p95 {:.1f} ms, "
++        "worst {:.1f} ms, {} swaps so far",
++        intervals.size() + 1, seconds, static_cast<f64>(intervals.size() + 1) / seconds,
++        static_cast<f64>(median) / 1000.0, static_cast<f64>(p95) / 1000.0,
++        static_cast<f64>(intervals.back()) / 1000.0, rate.swaps);
++  }
++  intervals.clear();
++  rate.window_started = now;
++}
++
++}  // namespace
++
++namespace {
++
+ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
+   if (value == "fast") {
+     return ReadbackResolveMode::kFast;
+@@ -917,6 +981,7 @@
+   reader->AdvanceRead((count - 4) * sizeof(u32));
+ 
+   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
++  ReportSwap();
+   if (graphics_system_) {
+     graphics_system_->NotifySwap();
+   }

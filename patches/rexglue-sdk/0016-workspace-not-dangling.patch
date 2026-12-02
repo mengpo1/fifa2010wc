@@ -1,0 +1,200 @@
+fifa2010wc patch 0016 for ReXGlue v0.11.0 (a3e1d82): XAM allocates from the workspace in force
+
+Need (D-025, J4-02). The owner saw an error about storage access for the save, and the run that
+produced it died on a read of guest address 0 with r3 zero. The cause is a reference XAM holds
+to a workspace that has been destroyed, and the log of a diagnostic run says it plainly:
+
+    Workspace 0x5ad8571f9270 born at 0x2ffa1000, 0x60000 bytes
+    Workspace replaced: 0x5ad8571f9270 of 0x60000 bytes by 0x5ad857217da0 of 0x200000 bytes
+    Workspace 0x5ad8571f9270 dies, 0x0 of 0x60000 was held
+
+and then, when the title asks for 11 884 bytes:
+
+    exception: SIGSEGV at librexkernel.so+0x19bfc2, fault address 0x31343360 (read)
+    guest thread Main XThread, lr 0x831E63FC, r3 0x00000000, r4 0x00002E6C
+    [sp+0x168] librexxam.so+0x74199      <- XamAlloc
+    [sp+0x1d8] libwc2010_fifadllzf.so    <- the title
+
+The fault address is not a pointer, it is bytes of whatever took over the freed block.
+
+The order that does it. TitleState::CreateSubsystems creates a workspace at the default size,
+then CreateXAM hands XAM an `ITitleWorkspace&` to *that object*. Later InitializeProcess reads
+the title's kXEXHeaderTitleWorkspaceSize -- 2 MiB for this title -- sees a different size, and
+calls CreateWorkspace, which destroys the first workspace. object_table_ is told about the new
+one; XAM is not, and keeps the dead reference for the life of the title. Every XamAlloc with
+workspace flags, and every XamFree, then walks freed bookkeeping. Whether that returns nothing,
+returns a plausible-looking address, or faults depends on what reused the memory, which is why
+the symptom moved between runs: six "no room for 0x30 bytes" in one, one refusal of 0x2e6c in
+another, a SIGSEGV inside the allocator in a third.
+
+The allocator itself is sound. Exercised outside the runtime over 200 000 random
+allocate/free steps, BestFitRangeAllocator keeps its accounting exact, merges its free ranges
+back to one, and serves the whole range again; it refuses 0x2e6c on an empty 384 KiB workspace
+only when the object it is asked through is not alive.
+
+Change. TitleState gains a small WorkspaceProxy that implements ITitleWorkspace by forwarding to
+the workspace in force, and CreateXAM hands XAM the proxy instead of the workspace itself. A
+replacement is then invisible to XAM. CreateWorkspace also warns when it replaces a workspace
+that still holds blocks -- the title would lose memory it has pointers into; that does not happen
+in the order a title starts in, and the patch says so rather than pretending to move the blocks.
+CreateWorkspace becomes public so a test can replace a workspace the way a title's header does.
+
+Tests (tests/unit/kernel/workspace_test.cpp, run in checkPhase): after a replacement of the
+default 384 KiB workspace by one of 2 MiB, XamAlloc serves 0x80000 bytes -- a size the replaced
+workspace could not hold, so serving it proves the allocation came from the live one -- the
+workspace's own accounting shows exactly those bytes held, and XamFree gives them back. A second
+test takes a whole replaced workspace in one block, checks the next request is refused with
+E_OUTOFMEMORY and a null pointer, and that freeing leaves nothing held.
+
+Provenance: written for this project. The dangling reference is in upstream v0.11.0.
+diff -ruN a/src/kernel/process.cpp b/src/kernel/process.cpp
+--- a/src/kernel/process.cpp	2026-12-02 22:46:33.767735085 +0100
++++ b/src/kernel/process.cpp	2026-12-02 22:46:33.782908190 +0100
+@@ -162,6 +162,20 @@
+   terminate_claimed_.store(false, std::memory_order_release);
+ }
+ 
++Result<u32> kernel::TitleState::WorkspaceProxy::Allocate(u32 size, bool zero) {
++  if (!owner_.workspace_) {
++    return Err<u32>(StatusError(X_STATUS_NO_MEMORY));
++  }
++  return owner_.workspace_->Allocate(size, zero);
++}
++
++void kernel::TitleState::WorkspaceProxy::Free(u32 address) {
++  if (!owner_.workspace_) {
++    return;
++  }
++  owner_.workspace_->Free(address);
++}
++
+ void kernel::TitleState::CreateWorkspace(u32 size) {
+   Result<std::unique_ptr<WorkspaceHeap>> workspace = WorkspaceHeap::Create(*memory_, size);
+   if (!workspace) {
+@@ -174,6 +188,14 @@
+   REXSYS_INFO("Workspace replaced: {} of {:#x} bytes by {} of {:#x} bytes",
+               static_cast<const void*>(workspace_.get()), workspace_ ? workspace_->GetSize() : 0u,
+               static_cast<const void*>(workspace->get()), (*workspace)->GetSize());
++  // Replacing a workspace that holds blocks throws away memory the title is still using: the
++  // guest keeps pointers into a range that is about to be released. It does not happen in the
++  // order a title starts in -- the replacement comes before the title runs -- so this says so
++  // rather than trying to move the blocks.
++  if (workspace_ && workspace_->GetAllocated()) {
++    REXSYS_WARN("Replacing a title workspace that still holds {:#x} bytes; those blocks are lost",
++                workspace_->GetAllocated());
++  }
+   workspace_ = std::move(*workspace);
+   if (object_table_) {
+     object_table_->SetWorkspace(workspace_.get());
+diff -ruN a/src/kernel/title_state.cpp b/src/kernel/title_state.cpp
+--- a/src/kernel/title_state.cpp	2026-12-02 22:44:58.799839311 +0100
++++ b/src/kernel/title_state.cpp	2026-12-02 22:45:23.098764229 +0100
+@@ -792,7 +792,7 @@
+           .exit = *this,
+           .debug = *this,
+           .heap = *memory_,
+-          .workspace = *workspace_,
++          .workspace = workspace_proxy_,
+           .file_system = *file_system_,
+           .file_system_factory = *GetKernelServices()->file_system,
+           .membase = memory_->GetMembase(),
+diff -ruN a/src/kernel/title_state.h b/src/kernel/title_state.h
+--- a/src/kernel/title_state.h	2026-12-02 22:44:58.798552717 +0100
++++ b/src/kernel/title_state.h	2026-12-02 22:45:23.098681615 +0100
+@@ -291,6 +291,14 @@
+ 
+   kernel::WorkspaceHeap& GetWorkspace();
+ 
++  /**
++   * Creates the title workspace, replacing the one in force. Public so a test can replace a
++   * workspace the way a title's XEX header does (D-025, J4-02).
++   *
++   * @param size The size in bytes, already resolved by WorkspaceHeap::ResolveSize.
++   */
++  void CreateWorkspace(u32 size);
++
+   kernel::IModuleRegistry& GetModuleRegistry();
+ 
+   kernel::INotificationBroadcaster& GetNotificationBroadcaster();
+@@ -393,7 +401,6 @@
+   void SetProcessTLSVars(kernel::X_KPROCESS* process, u32 num_slots, u32 tls_data_size,
+                          u32 tls_raw_data_address);
+   void SetExecutableModule(X_HANDLE module);
+-  void CreateWorkspace(u32 size);
+   [[nodiscard]] Result<void> CreateXAM();
+   void BeginServing();
+   void EndServing();
+@@ -451,6 +458,22 @@
+   std::unique_ptr<TitleContext> title_context_;
+   std::unique_ptr<kernel::Dispatcher> dispatcher_;
+   std::unique_ptr<kernel::WorkspaceHeap> workspace_;
++  /**
++   * The workspace interface XAM is handed. It forwards to whichever workspace is in force, so
++   * replacing one cannot leave XAM holding a destroyed object (D-025, J4-02).
++   */
++  class WorkspaceProxy final : public kernel::ITitleWorkspace {
++   public:
++    explicit WorkspaceProxy(TitleState& owner) noexcept : owner_(owner) {}
++
++    [[nodiscard]] Result<u32> Allocate(u32 size, bool zero) override;
++    void Free(u32 address) override;
++
++   private:
++    TitleState& owner_;
++  };
++
++  WorkspaceProxy workspace_proxy_{*this};
+   u32 kernel_guest_globals_ = 0;
+   std::atomic<bool> terminating_title_{false};
+   std::atomic<bool> terminate_claimed_{false};
+diff -ruN a/tests/unit/kernel/workspace_test.cpp b/tests/unit/kernel/workspace_test.cpp
+--- a/tests/unit/kernel/workspace_test.cpp	2026-12-02 22:44:58.802316070 +0100
++++ b/tests/unit/kernel/workspace_test.cpp	2026-12-02 22:45:38.947278096 +0100
+@@ -268,3 +268,47 @@
+     FreeAll(c, again);
+   });
+ }
++
++REX_TEST_CASE("XamAlloc follows a workspace that has been replaced", "[kernel][workspace]") {
++  // A title's XEX header asks for a workspace of its own size, and InitializeProcess replaces
++  // the default one with it -- after CreateXAM has already handed XAM the first workspace. XAM
++  // must end up allocating from the workspace in force, not from the destroyed one, which is
++  // what a title asking for 2 MiB met in a measured run: XamAlloc walked freed bookkeeping and
++  // died inside it (D-025, J4-02).
++  KernelFixture fixture;
++  fixture.RunOnGuestThread([](Caller& c) {
++    auto& state = StateOf(c.GetRuntime());
++    CHECK(state.GetWorkspace().GetSize() == 0x60000);
++    state.CreateWorkspace(0x200000);
++    CHECK(state.GetWorkspace().GetSize() == 0x200000);
++    const u32 out = c.Alloc(4);
++    c.Store32(out, 0xFFFFFFFF);
++    // 0x80000 bytes cannot come from the 0x60000 workspace that was replaced, so serving it
++    // proves the allocation went to the new one.
++    CHECK(c.XAM("XamAlloc", {0x10000000, 0x80000, out}) == 0);
++    const u32 block = c.Load32(out);
++    CHECK(block != 0);
++    CHECK(state.GetWorkspace().GetAllocated() == 0x80000);
++    c.XAM("XamFree", {block});
++    CHECK(state.GetWorkspace().GetAllocated() == 0);
++  });
++}
++
++REX_TEST_CASE("A replaced workspace keeps serving the blocks of the new one", "[kernel][workspace]") {
++  // The whole new workspace can be taken in one block, and freeing it leaves nothing held.
++  KernelFixture fixture;
++  fixture.RunOnGuestThread([](Caller& c) {
++    auto& state = StateOf(c.GetRuntime());
++    state.CreateWorkspace(0x40000);
++    const u32 out = c.Alloc(4);
++    CHECK(c.XAM("XamAlloc", {0x10000000, 0x40000, out}) == 0);
++    const u32 whole = c.Load32(out);
++    CHECK(whole != 0);
++    CHECK(state.GetWorkspace().GetAllocated() == 0x40000);
++    c.Store32(out, 0xFFFFFFFF);
++    CHECK(c.XAM("XamAlloc", {0x10000000, 0x10, out}) == kOutOfMemory);
++    CHECK(c.Load32(out) == 0);
++    c.XAM("XamFree", {whole});
++    CHECK(state.GetWorkspace().GetAllocated() == 0);
++  });
++}
