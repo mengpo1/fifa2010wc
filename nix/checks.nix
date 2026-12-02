@@ -572,6 +572,26 @@ in
     ${python}/bin/python3 -I ${self}/tools/symbolize_crash.py --help > "$out/help.txt"
   '';
 
+  # The seeds of the configuration name a function at addresses that are not always one, and
+  # one such cut killed the title (report §11.7). Classifying them is what lets the chunk
+  # declaration rest on evidence rather than on a guess (D-029, J3-16): its tests synthesize
+  # a generated tree, one start per family.
+  seed-audit-selftest = pkgs.runCommand "seed-audit-selftest" { } ''
+    set -euo pipefail
+    mkdir -p "$out"
+    ${python}/bin/python3 -I ${self}/tools/test_seed_audit.py > "$out/selftest.txt" 2>&1 \
+      || { cat "$out/selftest.txt"; exit 1; }
+    tail -n 3 "$out/selftest.txt"
+    for t in test_a_body_with_a_prologue_is_a_real_function \
+             test_a_start_a_direct_call_names_is_a_multiple_entry \
+             test_a_start_the_body_before_runs_into_is_an_internal_block \
+             test_a_start_nothing_reaches_is_undetermined \
+             test_a_start_without_a_body_is_a_data_island; do
+      grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
+    done
+    ${python}/bin/python3 -I ${self}/tools/seed_audit.py --help > "$out/help.txt"
+  '';
+
   # J2 step A6 (#21, docs/J2_A6_LINUX_GAPS.md): the settings of the phase B procedure
   # (docs/J2_PHASE_B_CONTROLS.md) confine what a rexglue command writes, on a synthetic disc
   # image made by the J0 test helpers (two text files, no game data). Not root (the build
