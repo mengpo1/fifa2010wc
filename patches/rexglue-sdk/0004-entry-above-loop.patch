@@ -36,13 +36,14 @@ has its label.
 
 Two additions after an independent review (D-028, J3-10, 0004 kept under watch):
 
-- a call is not a branch. The descent of func_start was reached from the call path too, so a
-  `bl` backwards to an address that is no known function, with no known function between it
-  and the entry, counted as a target of this body: the callee was then never registered as an
-  external call, and the call ended the title on REXCPU_FATAL. The title did exactly that,
-  0x82846D70 to 0x82846CB8, on its render path. The descent now belongs to the branch paths
-  only, and a test holds the case: the same image with the branch replaced by a call writes no
-  fatal call.
+- a call is not a branch. The predicate that decides whether a target belongs to the body
+  being scanned was shared with the call path, and it starts from func_start, which a branch
+  of the same body may already have lowered: a `bl` below the declared entry then counted as a
+  target of this body, the callee was never registered as an external call, and the call ended
+  the title on REXCPU_FATAL. The title did exactly that, 0x82846D70 to 0x82846CB8, where a
+  branch had already lowered func_start past the callee. Calls now use a predicate of their
+  own, which starts from the declared entry, as the upstream one did. The test holds the shape:
+  one body whose branch reaches below its entry and whose call also goes below it.
 - the entry the body jumps to carries a label whose incoming state must be unknown. That jump
   is written before the blocks, so no join of the blocks records the edge, and the state at
   the label was taken from the absorbed block that falls into it: the flush mode of the real
@@ -161,18 +162,12 @@ diff -ruN a/src/codegen/function_scanner.cpp b/src/codegen/function_scanner.cpp
    };
  
    worklist.push(entry_point);
-@@ -619,8 +637,17 @@
-       if (IsBranch(*insn)) {
+@@ -620,7 +638,12 @@
          auto target = GetBranchTarget(*insn);
  
--        auto is_internal_target = [&](u32 t) -> bool {
+         auto is_internal_target = [&](u32 t) -> bool {
 -          if (t < entry_point || t >= func_end) {
-+        // may_descend is false for a call: a call below the entry is a call to another
-+        // function, and counting it as a target of this body loses it -- the callee is
-+        // then never registered and the call ends the title on REXCPU_FATAL, which the
-+        // render path of the title did (0x82846D70 to 0x82846CB8).
-+        auto is_internal_target = [&](u32 t, bool may_descend = true) -> bool {
-+          if (may_descend && t < func_start && reaches_below_entry(t)) {
++          if (t < func_start && reaches_below_entry(t)) {
 +            REXCG_TRACE("discoverBlocks: 0x{:08X} reaches 0x{:08X}, below its entry",
 +                        entry_point, t);
 +            func_start = t;
@@ -181,12 +176,29 @@ diff -ruN a/src/codegen/function_scanner.cpp b/src/codegen/function_scanner.cpp
              return false;
            }
            if (t != entry_point && known_functions.contains(t)) {
-@@ -633,7 +660,7 @@
+@@ -629,11 +652,24 @@
+           return true;
+         };
+ 
++        // A call is not a branch: the target of a call below the declared entry is
++        // another function, whatever a branch of this body made func_start descend to.
++        // Counting it as a target of this body loses the callee -- it is never
++        // registered as an external call -- and the call then ends the title on
++        // REXCPU_FATAL, which the render path of the title did (0x82846D70 to
++        // 0x82846CB8, where a branch had already lowered func_start past the callee).
++        auto is_internal_call_target = [&](u32 t) -> bool {
++          if (t < entry_point || t >= func_end) {
++            return false;
++          }
++          return t == entry_point || !known_functions.contains(t);
++        };
++
+         if (IsCall(*insn)) {
            if (target) {
              result.unresolved_jumps.push_back({addr, *target, true, false});
  
 -            if (!is_internal_target(*target)) {
-+            if (!is_internal_target(*target, /*may_descend=*/false)) {
++            if (!is_internal_call_target(*target)) {
                result.external_calls.push_back(*target);
              }
            }
@@ -204,7 +216,7 @@ diff -ruN a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
 diff -ruN a/tests/unit/codegen/entry_above_loop_test.cpp b/tests/unit/codegen/entry_above_loop_test.cpp
 --- /dev/null
 +++ b/tests/unit/codegen/entry_above_loop_test.cpp
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,139 @@
 +/**
 + * @file        tests/unit/codegen/entry_above_loop_test.cpp
 + * @brief       A second entry past the head of its loop keeps that head (fifa2010wc patch)
@@ -313,14 +325,16 @@ diff -ruN a/tests/unit/codegen/entry_above_loop_test.cpp b/tests/unit/codegen/en
 +namespace {
 +
 +/**
-+ * The same image, with the branch replaced by a call to the same address below the entry. A
-+ * call there is a call to another function: counting it as a target of this body would lose
-+ * the callee, and the call would end the title.
++ * The shape the title died on: one body whose branch reaches below its entry, so the scan
++ * lets its start descend, and whose call also goes below that entry. A call there is a call
++ * to another function; counting it as a target of this body loses the callee, and the call
++ * ends the title.
 + */
 +std::string GenerateWithACall() {
 +  const std::vector<u32> words = {kNop, kNop, kNop, kNop,
-+                                  kNop, Bl(kBranchIndex, kCalleeIndex), kBlr};
-+  const rex::test::PDataEntry pdata[] = {{Address(0), 7}, {Address(kEntryIndex), 3}};
++                                  kNop, Bne(kBranchIndex, kLoopHeadIndex),
++                                  Bl(6, kCalleeIndex), kBlr};
++  const rex::test::PDataEntry pdata[] = {{Address(0), 8}, {Address(kEntryIndex), 4}};
 +  rex::test::TempFolder folder;
 +  const auto result = rex::test::GenerateFromImage(
 +      folder, rex::test::BuildCodeImage(words, pdata), {}, /*force=*/false);
@@ -339,4 +353,6 @@ diff -ruN a/tests/unit/codegen/entry_above_loop_test.cpp b/tests/unit/codegen/en
 +  const auto body = GenerateWithACall();
 +  INFO(body);
 +  CHECK(body.find("REXCPU_FATAL") == std::string::npos);
++  CHECK(body.find(std::format("sub_{:08X}(ctx, base);", Address(kCalleeIndex))) !=
++        std::string::npos);
 +}
