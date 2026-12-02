@@ -304,7 +304,20 @@ trancher : ne plus couper (ReXGlue connaît la notion de *chunk* rattaché à un
 parente, que notre configuration n'emploie pas), ou garantir que chaque sortie d'un morceau
 atteigne la libération. Aucune n'est engagée : c'est une décision de structure.
 
-### 11.6 Ce qui reste ouvert [I]
+### 11.6 Une condition d'exploitation à connaître [V]
+
+Le contrôle `guard-written-outside`, désormais complet, voit **toutes** les écritures hors
+dossier privé pendant une étape B2. Une génération dure environ huit minutes, et le cache du
+navigateur du porteur y écrit : 31 à 41 trouvailles par run, toutes du navigateur, aucune du
+codegen. Une trouvaille arrête B2 — c'est sa règle, et elle n'a pas été touchée. Conséquence
+pratique : **une génération propre demande un bureau au repos** (navigateur fermé) le temps de
+l'étape. C'est ce qui a empêché de chiffrer la variante « sans les coupures » du §11.5.
+
+Second point, du même ordre : B2 **reprend** un run dont l'état est `complete` au lieu d'en
+ouvrir un neuf, et ne republie alors rien. La chaîne doit donc repartir d'un run neuf, ce que
+seule une répétition propre obtient.
+
+### 11.7 Ce qui reste ouvert [I]
 
 - Quel pointeur est nul dans `sub_836601A8`, et quelle création ne l'a pas rempli. Le global
   `0x83AE14C0` que cette fonction lit **est** renseigné avant la boucle de rendu (mesuré) : le
