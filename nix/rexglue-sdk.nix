@@ -119,6 +119,10 @@ llvmPackages_20.stdenv.mkDerivation {
     # 0009: the crash report says the guest state of the faulting thread (D-025, J3;
     # diagnostic).
     ../patches/rexglue-sdk/0009-crash-guest-state.patch
+    # 0010: a branch of a body to its own base is a jump inside that body,
+    # whatever the lookup by address names (D-025, J3; the 50 fatal calls of
+    # the module).
+    ../patches/rexglue-sdk/0010-branch-to-own-base.patch
   ];
 
   nativeBuildInputs = [
