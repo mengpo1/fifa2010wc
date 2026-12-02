@@ -633,6 +633,18 @@ machine du porteur dit, profil `perf` à 997 Hz sur l'exécution du jalon :
 | 0,35 % | Main XThread | `Clock::QueryGuestTickCount` |
 | 0,34 % | Main XThread | `LockAndUpdateGuestClock` |
 
+Après 0012, sur le binaire reconstruit : `sub_82724130` 32,3 %, et le fil principal 43 % répartis
+entre `__vdso_clock_gettime` (26,9 %), `CurrentAnchor` (10,8 %) et le reste de la lecture
+d'horloge. Le mutex a disparu du profil ; le titre interroge toujours l'heure aussi vite qu'il
+peut, parce que c'est ce que fait son attente.
+
+Ce que `sub_82724130` est, lu dans le code généré : **une attente temporisée, pas un verrou**.
+Elle baisse la priorité du fil matériel (`cctpl`), se replie sur quatre tours de huit `db16cyc`,
+la relève (`cctpm`), lit un drapeau et un champ de temps en mémoire invitée, et compare l'écart
+à **5000** avant d'appeler une routine plus lourde. Sur la console, un tour coûte environ 512
+cycles ; chez nous, `db16cyc` ne produit **aucun code**, donc le fil interroge bien plus souvent
+— sans que cela change la durée de l'attente, qui est bornée par le temps.
+
 Ce que cela établit :
 
 - **Le GPU n'est pas le goulot** : occupé 21 % du temps, médiane sur toute l'exécution.
@@ -686,7 +698,19 @@ qu'une fois par processus. Le correctif 0017 compte les deux issues :
 presentation: 60 presented, 0 skipped for a placeholder pipeline in 1.00s
 ```
 
-**Soixante trames par seconde atteignent donc l'écran, et quasiment aucune n'est jetée.** Les
+**Soixante trames par seconde atteignent donc l'écran, et quasiment aucune n'est jetée.**
+
+Le compteur d'appels graphiques, ajouté à 0015, complète la liste du mandat :
+
+```
+frames: 61 in 1.00s, 61.0 a second, frame time median 16.4 ms, p95 17.4 ms, worst 17.5 ms,
+        1680 draws (1680 a second, 27.5 a frame), 4121 swaps so far
+```
+
+**28 appels de dessin par trame, environ 1700 par seconde** — une scène très légère, ce qu'un
+menu est. Avec un GPU occupé à 22 %, ce n'est ni la charge graphique ni le nombre d'appels qui
+borne quoi que ce soit. À ce rythme, les 46 avertissements de constante invalide par seconde
+mesurés plus haut représentaient environ **un dessin sur 38**, soit moins d'un par trame. Les
 deux mesures concordent : le titre produit, l'hôte présente. Ce que le porteur estime à dix
 images par seconde n'est donc ni une production lente ni des trames perdues [V]. Il reste
 l'hypothèse du **rythme du contenu** : l'animation du menu avance au rythme de la logique du
@@ -730,7 +754,7 @@ fois puis ignoré. L'hypothèse des fichiers AST manquants est écartée (§12.2
 mandat — la déformation dépend-elle des performances ou non — demande une écoute humaine sur le
 binaire corrigé : c'est la seconde question de la prochaine validation visuelle.
 
-### 12.8 Une structure de temps invitée à moitié entretenue [V]
+### 12.8 Une structure de temps invitée à moitié entretenue [V], sans effet mesuré [V]
 
 Le noyau de la console publie `KeTimeStampBundle` (ordinal 0x00AD) : trois champs — temps
 d'interruption, temps système, compteur de tops — que l'interruption d'horloge rafraîchit chaque
@@ -746,7 +770,10 @@ avant d'abandonner. Rien ne prouve encore que c'est **ce** champ qu'ils lisent [
 structure du noyau qui annonce qu'un titre tourne depuis zéro seconde est fausse en elle-même.
 
 Le correctif 0018 fait écrire les trois champs par le même minuteur, depuis la même horloge que
-les exports du noyau. Deux tests : tous les champs sont posés au démarrage et le temps système
+les exports du noyau. **Il n'a aucun effet mesurable sur le débit** : deux essais contre deux,
+le temps CPU des fils de travail donne 11,4 s contre 11,8 s sur 150 s, dans le bruit, là où 0012
+donnait 11,8 s contre 12,9 s. C'est une correction de justesse, pas de vitesse, et la mesure le
+dit. Deux tests : tous les champs sont posés au démarrage et le temps système
 est plausible et cohérent à une seconde près avec `QueryGuestSystemTime` ; et après 120 ms
 d'attente, le temps d'interruption et le temps système ont tous deux avancé, d'au moins 500 000
 unités de 100 ns et pas absurdement plus.
