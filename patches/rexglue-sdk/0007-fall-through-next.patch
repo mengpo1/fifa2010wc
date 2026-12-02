@@ -26,9 +26,23 @@ included, is never written. 475 bodies of this module end that way, 318 of them 
 epilogue that restores a non-volatile register.
 
 Change: when a function begins at the address a body runs off into, the body enters that
-function, whichever way the scan classified the edge. The old path stays for the case where
-no function begins there, which is where resolving the call edge of that address is what is
-meant.
+function, whichever way the scan classified the edge.
+
+It enters it by a tail call where one is allowed. A body split from its own loop reaches this
+edge once per turn of that loop, and a call would spend a frame of the host stack on each of
+them, since the branch back to the first half is itself a tail call (0008): the two together
+grew the host stack without bound. An independent review named this (D-028, J3-07).
+
+Two cases are left to the old path, from the same review: a function without blocks, which is
+a stub -- entering it runs nothing and returns, and the epilogue this patch exists to reach
+would be swallowed -- and the two addresses the configuration names for longjmp and setjmp,
+which EmitFunctionCall writes specially.
+
+What the first reading of this patch said about the cause was wrong: the scan does record an
+edge for a branch out of a body, conditional ones included (function_scanner.cpp,
+phase_discover.cpp). The edge that matters here is the one recorded at the *address the body
+runs into*, which names what the first instruction of the next body calls -- not that body.
+That is what made the epilogue disappear.
 
 Tests (tests/unit/codegen/fall_through_next_test.cpp, run in checkPhase): on a synthetic
 image of four functions, no game data, one runs off its end into the next, whose own first
@@ -42,28 +56,73 @@ series holds nothing about this path. Touches no XEX or cryptography file (O3, D
 
 diff -ruN a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
 diff -ruN a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
+diff -ruN a/src/codegen/builder/builder_context.h b/src/codegen/builder/builder_context.h
+diff -ruN a/src/codegen/builder/builder_context.h b/src/codegen/builder/builder_context.h
+--- a/src/codegen/builder/builder_context.h
++++ b/src/codegen/builder/builder_context.h
+@@ -201,6 +201,9 @@
+    */
+   void EmitFunctionCall(u32 address);
+ 
++  /** Writes a tail call to a function already named, or returns false. */
++  bool EmitTailCallToFunction(const FunctionNode& target_fn);
++
+   void EmitCallToFunction(const FunctionNode& target_fn);
+ 
+   /**
+diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
+--- a/src/codegen/builder/context.cpp
++++ b/src/codegen/builder/context.cpp
+@@ -285,6 +285,17 @@
+   return true;
+ }
+ 
++bool BuilderContext::EmitTailCallToFunction(const FunctionNode& target_fn) {
++  // As EmitTailCall, but for a function already named: the fall-through edge of a body has
++  // no call edge of its own to resolve.
++  if (!CanTailCall() || target_fn.GetMillicode() || target_fn.IsRegisterSharing()) {
++    return false;
++  }
++  emit_ctx.Reference(target_fn.GetName());
++  Println("\tREX_MUSTTAIL return {}(ctx, base);", target_fn.GetName());
++  return true;
++}
++
+ void BuilderContext::EmitFunctionCall(u32 address) {
+   const auto& cfg = GetConfig();
+ 
+diff -ruN a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
 --- a/src/codegen/function_graph.cpp
 +++ b/src/codegen/function_graph.cpp
-@@ -738,12 +738,18 @@
+@@ -742,12 +742,27 @@
          BuilderContext builder_ctx{
              body, ctx, *this, insn, block_end, data, local_variables, csr_state, nullptr, &mmio};
          const FunctionNode* next = ctx.graph.GetFunction(block_end);
 -        if (has_fall_through) {
--          builder_ctx.EmitFunctionCall(block_end);
--          EmitPrintln(body, "\treturn;");
--        } else if (next && !next->IsImport()) {
 +        // A body that runs off its end into a function enters that function, whether the
-+        // scan called that a fall through or not. EmitFunctionCall resolves the call edge
-+        // recorded at the address it is given, and the scan records one there as soon as a
-+        // block of this body begins at it, so asking for the address would emit the callee
-+        // of the first instruction of the neighbour and skip everything it does -- its
-+        // register restores among it, when the neighbour is the epilogue of this body.
-+        if (next && !next->IsImport()) {
-           builder_ctx.EmitCallToFunction(*next);
-           EmitPrintln(body, "\treturn;");
++        // scan called that a fall through or not: the address it runs into is the entry
++        // of the next body, and the call edge the scan may have recorded there names
++        // what the first instruction of that body calls, not that body.
++        // Not a function without blocks: entering a stub runs nothing and returns,
++        // which would swallow the epilogue this is here to reach. Not longjmp or
++        // setjmp either: EmitFunctionCall writes what those two need.
++        const auto& cfg = ctx.config;
++        const bool special = block_end == cfg.longjmp_address ||
++                             block_end == cfg.setjmp_address;
++        if (next && !next->IsImport() && !next->GetBlocks().empty() && !special) {
++          // A jump, not a call and a return: a body split from its own loop reaches
++          // this edge once per turn, and a call would spend a frame of the host stack
++          // on each of them.
++          if (!builder_ctx.EmitTailCallToFunction(*next)) {
++            builder_ctx.EmitCallToFunction(*next);
++            EmitPrintln(body, "\treturn;");
++          }
 +        } else if (has_fall_through) {
-+          builder_ctx.EmitFunctionCall(block_end);
-+          EmitPrintln(body, "\treturn;");
+           builder_ctx.EmitFunctionCall(block_end);
+           EmitPrintln(body, "\treturn;");
+-        } else if (next && !next->IsImport()) {
+-          builder_ctx.EmitCallToFunction(*next);
+-          EmitPrintln(body, "\treturn;");
          } else if (last.opcode != rex::codegen::detail::Opcode::bl &&
                     last.opcode != rex::codegen::detail::Opcode::bla) {
            REXCG_WARN("0x{:08X} runs off its end into 0x{:08X}, which is not a function", GetBase(),

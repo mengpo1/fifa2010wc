@@ -11,10 +11,16 @@ the run of this patch), each one a path that ends the title the moment the game 
 
 Cause: writing a conditional branch the classification calls a function, the builder asks
 FindCallTarget for the branch's own address and refuses when the scan recorded no call edge
-there -- although the target it holds is a function and the graph names it. The scan records
-such an edge for an unconditional branch out of a body, not for every conditional one, so a
-seed that names a function at the target of a conditional branch turns that branch into a
-fatal call instead of a jump.
+there -- although the target it holds is a function and the graph names it.
+
+An independent review (D-028) objected that the scan does record an edge for a conditional
+branch out of a body, so the only way to reach this refusal would be a target that was
+*internal* when the body was scanned and a function only afterwards -- in which case the body
+would already carry `loc_<target>:` and a goto would be the right emission. The measurement
+says otherwise for the site that ended the title: the body of sub_831FCB70 carries no label
+for 0x831FCB20, so no goto was available there and entering the function is what the
+instruction means. The objection is recorded because it holds for any site where the body does
+carry the label; none has been observed.
 
 Change: when no edge was recorded and a function of the graph begins at the target, the branch
 enters that function. It enters it by a tail call, where a tail call is allowed: such a branch
@@ -32,9 +38,11 @@ series holds nothing about this path. Touches no XEX or cryptography file (O3, D
 diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
 diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
 diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
+diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
+diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
 --- a/src/codegen/builder/context.cpp
 +++ b/src/codegen/builder/context.cpp
-@@ -393,16 +393,34 @@
+@@ -404,16 +404,43 @@
        break;
  
      case TargetType::kFunction:
@@ -56,7 +64,14 @@ diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
 +        entered = call_target->AsFunction();
 +      } else if (!call_target) {
 +        const FunctionNode* known = GetGraph().GetFunction(target);
-+        entered = known && !known->IsImport() ? known : nullptr;
++        // Not a stub: entering a function without blocks runs nothing and returns, which
++        // turns a loud refusal into a silent wrong answer. Not longjmp or setjmp either:
++        // EmitFunctionCall writes what those two need, and this path does not.
++        const auto& cfg = GetConfig();
++        const bool special = target == cfg.longjmp_address || target == cfg.setjmp_address;
++        entered = known && !known->IsImport() && !known->GetBlocks().empty() && !special
++                      ? known
++                      : nullptr;
 +      }
 +      if (entered) {
 +        emit_ctx.Reference(entered->GetName());
@@ -67,7 +82,9 @@ diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
 +        if (CanTailCall() && !entered->GetMillicode() && !entered->IsRegisterSharing()) {
 +          Println("\t\tREX_MUSTTAIL return {}(ctx, base);", entered->GetName());
 +        } else {
-+          Println("\t\t{}(ctx, base);", entered->GetName());
++          // Through EmitCallToFunction, so a register-sharing target gets its sync and a
++          // millicode target its r11 and r12 back.
++          EmitCallToFunction(*entered);
            Println("\t\treturn;");
 -          Println("\t}}");
 -        } else if (call_target->IsImport()) {
@@ -78,7 +95,7 @@ diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
            const auto& import_target = std::get<CallTarget::ToImport>(call_target->value);
            std::string func_name = "__imp__" + import_target.name;
            std::replace(func_name.begin(), func_name.end(), '@', '_');
-@@ -420,6 +438,7 @@
+@@ -431,6 +458,7 @@
                  negate ? "!" : "", CR(insn.operands[0]), cond, base, target);
        }
        break;

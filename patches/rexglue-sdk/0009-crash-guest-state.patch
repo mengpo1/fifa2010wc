@@ -15,6 +15,16 @@ unambiguous and already at hand where the report describes the address: the stac
 whether the frame still is one, the link register where the call came from, and the last
 indirect target which dispatch ran last.
 
+Two reservations, from an independent review (D-028), which this report must be read with:
+
+- the last indirect target is written only on the slow path of the dispatch
+  (resources/templates/codegen/_indirect_call.inja), just before ResolveFunction. It is the
+  last indirect jump that *missed* the dispatch table, not the last one the dispatch ran, and
+  it can be arbitrarily old;
+- the bodies take the context by `__restrict`, so at -O2 the host compiler may keep r1 and the
+  link register in host registers and defer the writes. The values the report prints are the
+  last ones written to memory, not necessarily the state of the faulting instruction.
+
 What it then measured, which the first reading of this patch got wrong: the stack pointer at
 that fault is 0x7086F2F0, a sound one. 0x170 is not an epilogue reading its saved link
 register at r1 + 0x58; disassembling the faulting instruction of the body shows a plain load,
