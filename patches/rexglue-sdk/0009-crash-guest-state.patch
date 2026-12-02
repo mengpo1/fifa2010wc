@@ -25,6 +25,12 @@ Two reservations, from an independent review (D-028), which this report must be 
   link register in host registers and defer the writes. The values the report prints are the
   last ones written to memory, not necessarily the state of the faulting instruction.
 
+It also prints five registers a body expects to hold: r3, r4, r29, r30 and r31. A base
+register that holds nothing says that the body was entered past its own prologue, or
+that a callee did not give the register back -- which is the class 0007 was written for,
+and the first thing to rule out when a load through a register faults at a small
+address.
+
 What it then measured, which the first reading of this patch got wrong: the stack pointer at
 that fault is 0x7086F2F0, a sound one. 0x170 is not an epilogue reading its saved link
 register at r1 + 0x58; disassembling the faulting instruction of the body shows a plain load,
@@ -40,9 +46,10 @@ Touches no XEX or cryptography file (O3, D-015).
 
 diff -ruN a/src/kernel/memory.cpp b/src/kernel/memory.cpp
 diff -ruN a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+diff -ruN a/src/kernel/memory.cpp b/src/kernel/memory.cpp
 --- a/src/kernel/memory.cpp
 +++ b/src/kernel/memory.cpp
-@@ -138,6 +138,17 @@
+@@ -138,6 +138,23 @@
            KernelThread::IsInThread() ? KernelThread::GetCallingThread() : nullptr) {
      append("{}guest thread {:08X} {}", cursor == out.data() ? "" : ", ", thread->GetThreadID(),
             thread->GetCrashName());
@@ -55,6 +62,12 @@ diff -ruN a/src/kernel/memory.cpp b/src/kernel/memory.cpp
 +      if (const auto* context = state->GetContext()) {
 +        append(", guest r1 0x{:08X}, lr 0x{:08X}, last indirect target 0x{:08X}",
 +               context->r1.u32, static_cast<u32>(context->lr), context->last_indirect_target);
++        // The registers a body expects its own prologue to have set, and that a callee must
++        // give back: a body entered past its prologue, or a callee that does not restore,
++        // shows here as a base register holding nothing.
++        append(", r3 0x{:08X}, r4 0x{:08X}, r29 0x{:08X}, r30 0x{:08X}, r31 0x{:08X}",
++               context->r3.u32, context->r4.u32, context->r29.u32, context->r30.u32,
++               context->r31.u32);
 +      }
 +    }
    }

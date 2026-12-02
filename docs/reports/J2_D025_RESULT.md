@@ -248,6 +248,9 @@ code engendré, ce qui rend la comparaison directe.
 | **G-5** (D-027) | `ctr`, `xer`, `cr` quittent les variables locales : une chute traverse une frontière de fonction, et ce qu'une locale garde ne la traverse pas | les **5595** constructeurs tournent ; `DllMain` rend `TRUE` |
 | **0008** | un branchement conditionnel vers une fonction connue **y entre**, par un saut en queue, au lieu d'écrire un appel fatal faute d'arête enregistrée | sites fatals du module : **215 → 1** ; messages du constructeur 269 → 26 |
 | amorces | 4083 pointeurs de code de l'image, moissonnés dans le module chargé, qui désignent le milieu d'une fonction (86 574 valeurs distinctes relevées, dont 82 491 déjà des fonctions : la moisson est fiable à 96 %) | l'appel invalide à `0x82A30110` disparaît ; le jeu atteint son fil de rendu |
+| **0004** révisé | un appel n'est pas un branchement : la cible d'un appel sous l'entrée déclarée reste une autre fonction, quoi qu'un branchement ait fait descendre le début du corps | la frontière « appel non résolu » disparaît |
+| **0010** | un branchement d'un corps vers **sa propre base** est un saut interne, quelle que soit la fonction que la recherche par adresse désigne | sites fatals : **50 → 2** ; messages du constructeur : 52 → **4** |
+| amorces, 2e passe | les 33 amorces que codegen refusait (des îlots de données, générées en souches vides) retirées ; 141 cibles réellement signalées ajoutées | diagnostics d'entrée **479 185 → 25** ; souches vides **33 → 0** |
 | **0009** | diagnostic : le rapport de plantage dit l'état invité du fil (`r1`, `lr`, dernière cible indirecte) | les plantages suivants sont lisibles |
 
 `nix build .#rexglue-sdk` passe toute la suite à chaque étape, les nouveaux cas compris.
@@ -268,7 +271,40 @@ Deux pièges de méthode, corrigés et notés pour la suite :
   des entrées atteintes indirectement (la liste des constructeurs) sont fiables ; celles posées
   sur un appel direct du même voisinage peuvent rester muettes.
 
-### 11.4 Ce qui reste ouvert [I]
+### 11.5 Le pointeur nul du fil de rendu, remonté niveau par niveau [V]
+
+L'arbitrage J3-05 demandait la provenance réelle, le cycle de vie et l'état du pointeur. La
+chaîne est désormais établie par mesure, du haut vers le bas :
+
+1. **l'instruction fautive** : `tools/symbolize_crash.py` la nomme et la désassemble —
+   `lwz rA,5312(r31)` puis `lwz rB,368(rA)` dans `sub_836601A8`. Le décalage de `0x1000`
+   entre l'offset du rapport et l'adresse virtuelle est déduit des en-têtes de l'ELF ;
+2. **l'état** : le rapport étendu dit `r31 = 0x3F7FFFF9` — un motif flottant — là où le
+   prologue du corps avait posé `0x83AE0000`. Le corps lit donc `[0x3F8014B9]`, qui vaut zéro,
+   puis `[0 + 368]` : d'où la faute à `0x170` ;
+3. **l'appel fautif** : en instrumentant localement chaque appel indirect du module, l'appel
+   vers `sub_836D68E8` reçoit `r31 = 0x83AE0000` et le rend abîmé ;
+4. **pourquoi** : l'épilogue de `sub_836D68E8` est complet (`__restgprlr_24`), donc la zone où
+   la millicode avait sauvé `r24-r31` a été écrasée ;
+5. **par qui** : son appelé `sub_836D3C88` rend la main avec le **pointeur de pile déplacé de
+   `0x190`** (400 octets) ;
+6. **jusqu'où** : la même mesure, portée sur le pointeur de pile, descend jusqu'à
+   `sub_8365B530` — qui alloue exactement `stwu r1,-400(r1)` ;
+7. **la cause de fond** : la zone `0x8365B530-0x8365B700` est découpée en **dix fonctions** par
+   des amorces de pointeurs. Huit de ces neuf coupures viennent de la configuration du projet A
+   (C-a), une de la moisson de J3. Les morceaux s'appellent en queue les uns les autres, et
+   **deux** d'entre eux seulement portent l'épilogue qui libère le cadre (`addi r1,r1,400`).
+   Le chemin réellement emprunté quitte la zone par un autre morceau : le cadre reste ouvert,
+   l'appelant rend la main 400 octets plus bas, la zone de sauvegarde de *son* appelant est
+   écrasée, et `r31` y perd la base des données du module.
+
+**Lecture** : une fonction coupée en morceaux partage un seul cadre de pile, et chacune de ses
+sorties doit atteindre une libération. Ce n'est pas garanti aujourd'hui. Deux voies restent à
+trancher : ne plus couper (ReXGlue connaît la notion de *chunk* rattaché à une fonction
+parente, que notre configuration n'emploie pas), ou garantir que chaque sortie d'un morceau
+atteigne la libération. Aucune n'est engagée : c'est une décision de structure.
+
+### 11.6 Ce qui reste ouvert [I]
 
 - Quel pointeur est nul dans `sub_836601A8`, et quelle création ne l'a pas rempli. Le global
   `0x83AE14C0` que cette fonction lit **est** renseigné avant la boucle de rendu (mesuré) : le
