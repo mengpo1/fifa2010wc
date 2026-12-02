@@ -362,7 +362,75 @@ ni `goto` ni appel en queue ne sont possibles. Le seul remède fidèle est que l
 redeviennent **une** fonction — ce qui est exactement la voie 1, et ce qui la rend nécessaire
 plutôt que préférable.
 
-### 11.8 Ce qui reste ouvert
+### 11.8 La voie 1, éprouvée sur deux zones [V]
+
+**Ce que le correctif 0011 fait.** Un chunk ne borne plus la marche de son parent : les blocs du
+parent traversent les morceaux, un branchement vers l'un d'eux devient une étiquette du parent,
+et le cadre que le prologue du parent a alloué est celui que chaque chemin libère. Le nœud du
+chunk subsiste, donc une entrée atteinte indirectement reste résoluble — aucune entrée n'est
+retirée, ce qu'exige J3-14.
+
+**Zone 1, `0x8365B530-0x8365B7F8`** (G-6). Déclarée : le parent sur son étendue réelle, ses
+quatorze débuts intérieurs marqués chunks. Mesuré après génération :
+
+| | Avant | Après |
+|---|---|---|
+| corps du parent | 61 lignes, 1 saut en queue sortant | **455 lignes**, 6 étiquettes internes, 0 sortant |
+| `bdnz 0x8365b740` | `/* branch outside function */ return;` | **`goto loc_8365B740;`** |
+| retours muets du module | 49 | **48** |
+| morceaux encore enregistrés | 15 | **15** (aucune entrée perdue) |
+
+**La preuve exigée par J3-14** : cinq sentinelles sur la chaîne du plantage
+(`sub_8365B530`, `sub_8365A7E0`, `sub_836D3C88`, `sub_836D68E8`, `sub_836601A8`) pendant une
+exécution complète. **Aucune** n'a vu `r1` changer, **aucune** n'a vu `r31` changer. Le cadre
+est donc libéré par l'épilogue du jeu lui-même, et non compensé : le succès n'est pas la seule
+disparition du plantage.
+
+**Ce que cela a débloqué** : le jeu passe de **1,3 s à 34-36 s** d'exécution, charge sa
+localisation (`fre_fr_upd.db`) et un `BigFile_CheckpointA`, et meurt ailleurs.
+
+**Zone 2, `0x8369CA50-0x8369CBE0`**, choisie par l'outil de classification et non à la main.
+L'audit y a nommé le propriétaire, six blocs internes à rattacher, et **deux voisins qu'un
+appel direct nomme** — laissés fonctions, conformément à J3-14. Après génération : le corps
+unifié fait 223 lignes avec **14 étiquettes internes**. Le point de mort n'a pas bougé pour
+autant, ce qui est en soi un résultat : cette zone-là n'était pas la cause.
+
+**La variante B n'a pas été exercée** : la variante C a réussi, et elle est strictement
+meilleure — elle ne retire aucune entrée. Elle reste le repli si une zone résiste.
+
+### 11.9 La méthode de classification des amorces [V]
+
+`tools/seed_audit.py` répond, pour chaque début de fonction de la configuration, par une des six
+familles de J3-16, avec sa preuve en une phrase : **îlot de données** (aucun corps engendré),
+**vraie fonction** (son corps commence par un prologue), **épilogue partagé** (son corps ne fait
+que restaurer et revenir), **entrée multiple** (un appel direct ou un mot des données la
+nomme), **bloc interne** (rien ne l'appelle, et soit un branchement l'atteint, soit le corps
+d'avant y court, à l'intérieur de l'étendue d'un début qui a un prologue), **indéterminé** —
+signalé et laissé tel quel.
+
+Elle reproduit depuis le seul code engendré l'analyse que la zone 1 avait demandée à la main :
+une vraie fonction et quinze morceaux. 11 tests sur des arbres synthétiques, câblés dans
+`nix flake check`.
+
+**Ce que l'outil ne dit pas** [D] : il lit la configuration *courante*. Une fois une zone
+rattachée, ses morceaux deviennent « indéterminés » parce que plus rien ne les atteint — l'audit
+d'une zone doit donc être fait avant son rattachement. Et « rien ne l'appelle » repose sur les
+appels directs et sur une moisson de pointeurs partielle : ce n'est pas une preuve d'absence.
+
+### 11.10 Où le jeu s'arrête maintenant [V]
+
+Fil principal, lecture à l'adresse invitée `0x1A`, dans `sub_8369CA50 +0x59` — à l'intérieur du
+corps unifié, donc **pas** une fuite de cadre. Registres au défaut : `r3 = 0x0E`, `r4 = 0x11`,
+`r29 = 0x11`, `r30 = 0x04`, `r31 = 0xFFFFFFFF`, `r1` sain. L'instruction est un `lwz` à travers
+un registre qui porte `0x0E` au lieu d'une adresse.
+
+Le `lr` du rapport (`0x836BE1AC`) nomme l'appelant : `sub_836BDF50`, qui appelle
+`sub_8369CA50(r3, r4, r5)` avec `r5` **la valeur de retour de `sub_8369C860`**. Cette fonction
+calcule son retour par `add r3,r9,r3` : la valeur fausse vient donc d'une de ses entrées, un
+niveau plus bas. Ni retour muet ni fuite de cadre dans ces corps : c'est un défaut de flot de
+données, d'une autre nature que celui du §11.7, et il reste à instruire [D].
+
+### 11.11 Ce qui reste ouvert
 
 Les trois colonnes sont tenues distinctes : **[V]** mesuré, **[H]** hypothèse, **[D]** reste à
 démontrer.
@@ -370,8 +438,9 @@ démontrer.
 | | État |
 |---|---|
 | Le pointeur nul de `sub_836601A8` et sa provenance | **[V]** : §11.4 et §11.7. La première rédaction de cette liste disait « le nul est un autre » et renvoyait au global `0x83AE14C0` ; c'était faux. Le nul vient de `r31` abîmé, et `r31` est abîmé parce qu'un cadre de pile de 400 octets n'est pas libéré |
-| Que le rattachement des morceaux à leur parent supprime ce point de mort | **[D]** : la cause est mesurée, le remède ne l'est pas encore |
-| Que les 49 retours muets du module soient tous de la même forme | **[H]** : la forme est établie sur un site, les 48 autres ne sont pas instruits un par un |
+| Que le rattachement des morceaux à leur parent supprime ce point de mort | **[V]** : §11.8. Il l'a supprimé, et le cadre est libéré par le code d'origine, mesuré sur cinq fonctions |
+| Que les 48 retours muets restants soient tous de la même forme | **[H]** : la forme est établie sur un site, corrigé ; les 48 autres ne sont pas instruits un par un |
+| La valeur fausse du §11.10 | **[D]** : la chaîne est nommée jusqu'à `sub_8369C860`, l'entrée fausse de son calcul ne l'est pas |
 | L'innocuité du correctif **0004** | **[D]** : son utilité reste démontrée (il a supprimé la boucle du démarrage), son innocuité non. Deux effets de bord lui sont imputés, dont un observé en exécution et corrigé |
 | Les **anomalies d'ordonnancement** | **[D]** : non exclues, même si ce point de mort est déterministe à 3 essais sur 3 |
 | Le coût en vitesse de G-5 | **[D]** : non mesuré |
