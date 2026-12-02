@@ -592,6 +592,26 @@ in
     ${python}/bin/python3 -I ${self}/tools/seed_audit.py --help > "$out/help.txt"
   '';
 
+  # A milestone the owner validated by looking at the screen is not reproducible from the
+  # repository alone: the generated code comes from a B2 run over the game's own files. This
+  # tool keeps that state and puts it back (D-031, J4-01), and its tests check that it never
+  # copies a file of the game.
+  milestone-selftest = pkgs.runCommand "milestone-selftest" { } ''
+    set -euo pipefail
+    mkdir -p "$out"
+    ${python}/bin/python3 -I ${self}/tools/test_milestone.py > "$out/selftest.txt" 2>&1 \
+      || { cat "$out/selftest.txt"; exit 1; }
+    tail -n 3 "$out/selftest.txt"
+    for t in test_a_save_copies_the_trees_and_the_binaries \
+             test_it_copies_no_file_of_the_game \
+             test_a_changed_binary_shows_up \
+             test_a_restore_puts_the_state_back_and_keeps_the_previous_one \
+             test_restoring_needs_the_confirmation; do
+      grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
+    done
+    ${python}/bin/python3 -I ${self}/tools/milestone.py --help > "$out/help.txt"
+  '';
+
   # J2 step A6 (#21, docs/J2_A6_LINUX_GAPS.md): the settings of the phase B procedure
   # (docs/J2_PHASE_B_CONTROLS.md) confine what a rexglue command writes, on a synthetic disc
   # image made by the J0 test helpers (two text files, no game data). Not root (the build
