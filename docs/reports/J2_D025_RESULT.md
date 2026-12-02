@@ -255,7 +255,7 @@ code engendré, ce qui rend la comparaison directe.
 
 `nix build .#rexglue-sdk` passe toute la suite à chaque étape, les nouveaux cas compris.
 
-### 11.3 Où le jeu s'arrête maintenant [V]
+### 11.3 Deux pièges de méthode, relevés en route [V]
 
 Le fil `RenderThread` lit à travers un pointeur nul, champ `+0x170`, dans `sub_836601A8`
 (chaîne `sub_8365FC78 → sub_82F70A78 → sub_82F6DEA8 → sub_82F6A908 → sub_82F6A880 →
@@ -417,7 +417,7 @@ rattachée, ses morceaux deviennent « indéterminés » parce que plus rien ne 
 d'une zone doit donc être fait avant son rattachement. Et « rien ne l'appelle » repose sur les
 appels directs et sur une moisson de pointeurs partielle : ce n'est pas une preuve d'absence.
 
-### 11.10 Où le jeu s'arrête maintenant [V]
+### 11.10 La frontière d'alors, et ce qu'elle a appris [V]
 
 Fil principal, lecture à l'adresse invitée `0x1A`, dans `sub_8369CA50 +0x59` — à l'intérieur du
 corps unifié, donc **pas** une fuite de cadre. Registres au défaut : `r3 = 0x0E`, `r4 = 0x11`,
@@ -440,18 +440,100 @@ atteint maintenant qu'il tourne trente fois plus longtemps, ou une anomalie d'or
 que D-025 n'a jamais exclue. La méthode doit en tenir compte : à ce stade une mesure vaut sur
 plusieurs essais, pas sur un.
 
-### 11.11 Ce qui reste ouvert
+### 11.11 Une référence expérimentale, et une correction de ma part [V]
 
-Les trois colonnes sont tenues distinctes : **[V]** mesuré, **[H]** hypothèse, **[D]** reste à
-démontrer.
+J3-23 demandait dix exécutions comparables du binaire courant. Faites, enregistrées dans le
+dossier privé (`baseline.json`, plus le binaire de référence lui-même) par
+`scratchpad/baseline.py`, qui relève pour chaque essai la durée, le dernier jalon, le fil
+fautif, l'offset de l'instruction, l'adresse invitée, les registres, la signature et l'empreinte
+du binaire.
+
+**Résultat : 10 essais sur 10 dans une seule famille**, signature identique, durées 35,0 à
+37,1 s, jalon « archive de point de reprise » à chaque fois.
+
+**Je corrige ce que j'avais écrit** : j'avais annoncé un point de mort « non déterministe » sur
+la base de trois essais, dont un donnait une lecture à `0x04` sur un autre fil. Cet essai-là
+portait une **sonde liée au binaire**. Avec le binaire de référence, aucune variation en dix
+essais. La lecture à `0x04` est un effet de la sonde, pas une seconde frontière — et
+l'enseignement de méthode vaut : une mesure se fait sur le binaire de référence, pas sur un
+binaire instrumenté.
+
+### 11.12 La corruption de r31, remontée jusqu'à sa cause [V]
+
+J3-24 donnait la priorité à `sub_836BDF50`. Sa chaîne, mesurée :
+
+1. son `r31` vient de son **premier argument**, écrit une fois (`mr r31,r3`) ;
+2. une sentinelle dit que l'argument est **sain** (`0xBBCE61A0`) et que l'appelé
+   `sub_8369C860` le reçoit en `r31` et le rend à **`0x0E`** ;
+3. `sub_8369C860` sauvegarde `r30` et `r31` dans la zone rouge de son appelant, **n'appelle
+   rien**, et restaure à sa seule sortie émise — la sauvegarde et la restauration sont bien
+   écrites, et le créneau mémoire est **intact** après l'appel (sonde : `[r1-8]` garde
+   `0xBBCE61A0`) ;
+4. donc la restauration n'a pas été exécutée. Le corps a une **seconde sortie**, en son
+   milieu : `REX_MUSTTAIL return sub_8369C978(...)`. Le chemin emprunté quitte le corps par
+   là, passe dans `sub_8369C990` — qui porte un **retour muet** — et revient sans restaurer.
+
+**Même classe que le §11.7**, troisième occurrence : une fonction réelle coupée en morceaux,
+dont un morceau rend la main sans l'épilogue. Les deux morceaux ont été rattachés à
+`sub_8369C860` (G-6, étendue déclarée jusqu'à `0x8369CA50`). Le corps unifié fait 280 lignes,
+15 étiquettes internes, **zéro saut sortant, zéro retour muet**.
+
+**Et le jeu ne meurt plus.** Trois essais sur trois : **152 s sans aucun plantage**, c'est-à-dire
+jusqu'au bout du minuteur. 4824 constantes de texture poussées au GPU sur **2 min 28 de rendu
+continu**, une seule erreur GPU — à la terminaison que provoque le minuteur —, aucune ligne
+critique, aucun `E cpu`.
+
+**Ce que cela ne dit pas** [D] : ce que l'écran montre. Le jeu signale 4824 fois une constante
+de texture de « type invalide », toujours la même : l'image peut être incomplète ou noire. Je ne
+peux pas en juger — regarder l'image du jeu, même localement, reviendrait à faire entrer une
+donnée propriétaire dans le modèle (D-007). **C'est au porteur de regarder la fenêtre.**
+
+### 11.13 Les 49 retours muets, classés [V]
+
+J3-25. Les 49 occurrences vivent dans 35 corps distincts, et **49 sur 49 visent une adresse
+*intérieure* à un autre corps** — jamais une entrée de fonction. Aucune n'est donc corrigible
+par une émission locale : la conclusion structurelle du §11.7 vaut pour tout le module.
+
+| Corps qui porte le retour muet | Nombre | Lecture |
+|---|---|---|
+| bloc interne | 27 | dans un corps dupliqué, que le rattachement de sa zone rend mort |
+| indéterminé | 18 | à instruire avant toute action, par l'audit |
+| **vraie fonction** | 4 (un seul corps, `sub_82A360A8` → `0x82A36218`) | le cas à risque : une vraie fonction peut y perdre son cadre sur un chemin vivant |
+
+Aucune transformation massive n'est engagée. La pertinence de `sub_82A360A8` dans un chemin
+réellement exécuté n'est pas mesurée [D].
+
+### 11.14 Ordonnancement, et Xenia comme référence [V]
+
+**Ordonnancement** (J3-26) : la frontière franchie ici n'y touche pas. Les dix essais de
+référence donnent le même fil (`Main`), le même offset et la même adresse ; le défaut était un
+cadre de pile perdu, pas une course. Les mécanismes de synchronisation du SDK restent tracés
+par le correctif 0005 (sections critiques avec leur compteur, attentes d'objet, événements,
+sémaphores) et n'ont rien signalé sur ce chemin. Ce qui reste ouvert de ce côté [D] : les fils
+du gestionnaire de travaux, inertes au §7, et la variation sous sonde du §11.11.
+
+**Xenia** (J3-27) : **praticable**. `nixpkgs#xenia-canary` existe pour Linux et se **télécharge**
+(271 chemins, 261 Mio, aucune compilation). Le périmètre juridique est celui déjà validé : les
+données du porteur restent locales, l'original n'est pas modifié, rien n'est publié. Deux
+réserves à poser avant de s'en servir : il faudrait l'exécuter avec les dossiers de
+configuration et de cache redirigés dans le dossier privé, sinon `guard-written-outside` le
+signalera à juste titre ; et c'est un émulateur à traduction dynamique, donc une **référence de
+comportement**, pas un oracle — l'ordre des initialisations y est comparable, les durées non.
+Il n'a pas été employé : la frontière a cédé sans lui.
+
+### 11.15 Ce qui reste ouvert
+
+**[V]** mesuré, **[H]** hypothèse, **[D]** reste à démontrer.
 
 | | État |
 |---|---|
-| Le pointeur nul de `sub_836601A8` et sa provenance | **[V]** : §11.4 et §11.7. La première rédaction de cette liste disait « le nul est un autre » et renvoyait au global `0x83AE14C0` ; c'était faux. Le nul vient de `r31` abîmé, et `r31` est abîmé parce qu'un cadre de pile de 400 octets n'est pas libéré |
-| Que le rattachement des morceaux à leur parent supprime ce point de mort | **[V]** : §11.8. Il l'a supprimé, et le cadre est libéré par le code d'origine, mesuré sur cinq fonctions |
-| Que les 48 retours muets restants soient tous de la même forme | **[H]** : la forme est établie sur un site, corrigé ; les 48 autres ne sont pas instruits un par un |
-| La valeur fausse du §11.10 | **[D]** : la chaîne est nommée jusqu'à `sub_8369C860`, l'entrée fausse de son calcul ne l'est pas |
-| L'innocuité du correctif **0004** | **[D]** : son utilité reste démontrée (il a supprimé la boucle du démarrage), son innocuité non. Deux effets de bord lui sont imputés, dont un observé en exécution et corrigé |
-| Les **anomalies d'ordonnancement** | **[D]** : non exclues, même si ce point de mort est déterministe à 3 essais sur 3 |
+| Ce que l'écran affiche | **[D]**, et c'est le jalon attendu. Le jeu rend en continu ; la constante de texture « de type invalide », toujours la même, peut rendre l'image incomplète. Je ne dois pas regarder l'image (D-007) : au porteur de le dire |
+| Le jeu passe-t-il au-delà de 152 s | **[D]** : tous les essais s'arrêtent sur le minuteur, pas sur un défaut |
+| `sub_82A360A8`, seule vraie fonction portant un retour muet | **[D]** : sa présence sur un chemin exécuté n'est pas mesurée |
+| Les 18 retours muets de corps indéterminés | **[D]** : à instruire par l'audit, un par un, avant toute action |
+| Le correctif 0011 et G-6 | **expérimentaux**, conservés comme tels (J3-19). Le risque de la première version — un chunk cessant de borner *toutes* les fonctions — est levé : l'exclusion est désormais par parent déclaré |
+| Les tests des correctifs | **[H]** sur l'exécution : le harnais du SDK vérifie le texte émis et ne peut pas le compiler-exécuter (`recompile-tests` exige un assembleur PowerPC). La preuve d'exécution reste la mesure sur le module |
+| L'innocuité du correctif **0004** | **[D]**, inchangé |
+| Les anomalies d'ordonnancement | **[D]** : hors cause sur cette frontière (§11.14), ouvertes ailleurs |
 | Le coût en vitesse de G-5 | **[D]** : non mesuré |
-| Les sites fatals restants | **[V]** : **2** dans le code du module, et **4** messages du constructeur. La valeur « 1 site et 25 messages » d'une rédaction précédente était celle d'une génération antérieure à l'affinage des amorces |
+| Xenia comme référence | **praticable, non employée** (§11.14) |

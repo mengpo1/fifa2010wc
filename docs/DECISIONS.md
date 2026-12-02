@@ -942,3 +942,31 @@ remède fidèle est que les morceaux redeviennent une fonction.
   `config/original/` n'est jamais touché, et la configuration du projet A n'est pas modifiée.
 - **Ce qui ne change pas** : C-a pour tout le reste, D-007, D-015 (O3), G-3, G-4 (D-026),
   G-5 (D-027), M-1 (D-022). Aucune donnée propriétaire modifiée ni publiée.
+
+## D-030 — Arbitrages J3-19 à J3-28
+
+**Statut** : validés par le porteur le 2026-12-02, dans le cadre de D-025. Numérotation de
+l'assistant, dérivée du mandat.
+
+| N° | Arbitrage | État |
+|---|---|---|
+| J3-19 | Conserver **0011 et G-6 à titre expérimental** | tenu : marqués tels quels, réversibles |
+| J3-20 | Vérifier les quatre constats de la revue indépendante et traiter les risques **avérés** | **fait** : les quatre sont réels. (1) exclusion globale des chunks → corrigée, l'exclusion est par **parent déclaré** ; (2) les tests portaient sur le texte émis → dit franchement, le harnais ne peut pas compiler-exécuter sa sortie ; (3) et (4) fenêtre de 64 entrées et chute non prouvée → remplacées par une **contiguïté mesurée** |
+| J3-21 | Tests synthétiques : plusieurs parents indépendants, recouvrements, appels indirects vers les chunks, conservation du cadre | **fait** : cinq cas pour 0011 (dont « un chunk d'une autre fonction borne toujours celle-ci » et « deux parents gardent leurs chunks séparés »), plus la libération du cadre dans le même corps et la survivance du corps et de l'enregistrement du chunk |
+| J3-22 | Aucune transformation massive des amorces | tenu : trois zones traitées, chacune sur preuve |
+| J3-23 | Dix exécutions comparables, relevé complet, classement par famille, conservé en privé | **fait** : 10/10 une seule famille ; `baseline.json` et le binaire de référence conservés. **Correction** : mon affirmation de « non déterminisme » venait d'un binaire **instrumenté** |
+| J3-24 | Diagnostic de la corruption de `r31` dans `sub_836BDF50` ; analyser aussi la lecture à `0x04` ; ne pas présumer une cause commune | **fait** : chaîne remontée jusqu'à `sub_8369C860`, dont une seconde sortie en milieu de corps saute dans un morceau qui rend la main sans épilogue. La lecture à `0x04` n'existe que sous sonde : causes **distinctes**, comme le mandat le supposait |
+| J3-25 | Classifier les 48 retours muets restants, familles, portée, pertinence | **fait** : 49 occurrences, 35 corps ; **49/49 visent une adresse intérieure à un autre corps** ; 27 en blocs internes (morts après rattachement), 18 indéterminés, 4 dans une seule vraie fonction |
+| J3-26 | Étudier les mécanismes de synchronisation pertinents | **fait** : hors cause sur cette frontière (dix essais, même fil, même offset) ; le traçage de 0005 reste en place |
+| J3-27 | Vérifier la faisabilité de Xenia comme référence | **fait** : praticable (`nixpkgs#xenia-canary`, téléchargé, 261 Mio), périmètre juridique déjà validé, deux réserves posées ; non employée — la frontière a cédé sans elle |
+| J3-28 | Poursuite autonome, plusieurs essais par correction, ne pas bloquer sur une dette sans rapport, relectures indépendantes, branche et PR en brouillon, aucune fusion | tenu : chaque correction validée sur trois essais au moins |
+
+### Ce que ce cycle a produit
+
+Le jeu passait de 1,3 s à 35 s au cycle précédent ; il **ne meurt plus** dans la fenêtre
+observée : trois essais sur trois tournent 152 s jusqu'au minuteur, avec 2 min 28 de rendu
+continu, une seule erreur GPU — à la terminaison — et aucune ligne critique.
+
+Ce qui reste à établir est **ce que l'écran montre**. Je ne dois pas regarder l'image du jeu,
+même localement : ce serait faire entrer une donnée propriétaire dans le modèle (D-007). Cette
+observation revient au porteur.
