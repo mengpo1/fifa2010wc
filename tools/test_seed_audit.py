@@ -109,13 +109,28 @@ class ClassifyTest(AuditCase):
         self.assertIn("sub_82000000", got[0x82000100][1])
 
     def test_a_start_the_body_before_runs_into_is_an_internal_block(self):
-        # The body before it ends on an instruction that is not a terminator: the flow of the
-        # original function runs into this start, which is how a pointer seed cuts a function.
-        starts = {0x82000000: "sub_82000000", 0x82000100: "sub_82000100"}
+        # The body before it ends on an instruction that is not a terminator and covers its
+        # whole extent -- three instructions over twelve bytes -- so the flow of the original
+        # function runs into this start, which is how a pointer seed cuts a function.
+        starts = {0x82000000: "sub_82000000", 0x8200000C: "sub_8200000C",
+                  0x82000018: "sub_82000018"}
         got = self.families(starts, {
             "sub_82000000": ["mflr r12", "stwu r1,-96(r1)", "addi r3,r3,1"],
-            "sub_82000100": ["nop", "nop", "nop"]})
-        self.assertEqual(got[0x82000100][0], "internal block")
+            "sub_8200000C": ["nop", "nop", "nop"],
+            "sub_82000018": ["blr"]})
+        self.assertEqual(got[0x8200000C][0], "internal block")
+        self.assertIn("contiguous chain", got[0x8200000C][1])
+
+    def test_a_gap_before_a_start_leaves_it_undetermined(self):
+        # The same shape with a gap: the body before it holds three instructions but its extent
+        # is sixteen bytes, so nothing proves the flow runs into this start.
+        starts = {0x82000000: "sub_82000000", 0x82000010: "sub_82000010",
+                  0x8200001C: "sub_8200001C"}
+        got = self.families(starts, {
+            "sub_82000000": ["mflr r12", "stwu r1,-96(r1)", "addi r3,r3,1"],
+            "sub_82000010": ["nop", "nop", "nop"],
+            "sub_8200001C": ["blr"]})
+        self.assertEqual(got[0x82000010][0], "undetermined")
 
     def test_a_start_nothing_reaches_is_undetermined(self):
         starts = {0x82000000: "sub_82000000", 0x82000100: "sub_82000100"}

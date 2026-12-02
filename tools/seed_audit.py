@@ -17,9 +17,15 @@ Families, in the order they are decided:
   shared epilogue  its body only restores and returns
   multiple entry   no prologue, but something calls it: a direct bl, or a word of the data
                    that is also the target of an indirect call site
-  internal block   no prologue, nothing calls it, a branch of the module reaches it, and it
-                   lies inside the extent of a start that has one
+  internal block   no prologue, nothing calls it, a branch of the module reaches it or the
+                   body before it runs into it, and a chain of bodies that each cover their
+                   whole extent leads back to a start that has a prologue
   undetermined     anything else, which is reported and left alone
+
+Contiguity is proved, not assumed: a body covers its extent when the number of instructions it
+holds times four equals the distance to the next start. A chain of such bodies is what makes an
+owner demonstrable; where the chain breaks, the start is reported undetermined rather than
+attached to a guess.
 
 What it reads: the generated code of the private folder (the instruction comments only), the
 registration table codegen writes, and the optional harvest of code pointers that
@@ -121,6 +127,33 @@ def only_restores(head):
 TERMINATOR = re.compile(r"^(?:blr|blrl|b|ba|bctr)(?: |$)")
 
 
+def covers_extent(name, address, starts, bodies, index):
+    """True when the body holds exactly as many instructions as its extent has words.
+
+    A body whose blocks do not reach the next start leaves a gap, and a gap breaks any claim
+    that the flow of one body runs into the next: contiguity is measured here, never assumed."""
+    if index + 1 >= len(starts):
+        return False
+    extent = starts[index + 1] - address
+    return extent > 0 and bodies.get(name, 0) * 4 == extent
+
+
+def owner_of(address, index, starts, registered, bodies, prologues):
+    """The start with a prologue a contiguous chain of bodies leads back to, or None.
+
+    Walks back one start at a time and stops as soon as a body does not cover its extent: the
+    chain is then broken and nothing can be demonstrated about an owner."""
+    at = index
+    while at:
+        at -= 1
+        candidate = starts[at]
+        if candidate in prologues:
+            return candidate
+        if not covers_extent(registered.get(candidate, ""), candidate, starts, bodies, at):
+            return None
+    return None
+
+
 def classify(address, name, bodies, head, calls, branches, pointers, starts,
              prologues, last, registered):
     """The family of one start, and the reason in one phrase."""
@@ -139,17 +172,21 @@ def classify(address, name, bodies, head, calls, branches, pointers, starts,
     reached_by_branch = address in branches
     reached_by_fall = False
     if index:
-        previous = registered.get(starts[index - 1], "")
+        previous_start = starts[index - 1]
+        previous = registered.get(previous_start, "")
         tail = last.get(previous, "")
-        reached_by_fall = bool(tail) and not TERMINATOR.match(tail)
+        reached_by_fall = (bool(tail) and not TERMINATOR.match(tail)
+                           and covers_extent(previous, previous_start, starts, bodies,
+                                             index - 1))
     if reached_by_branch or reached_by_fall:
-        how = "a branch reaches it" if reached_by_branch else "the body before it runs into it"
-        for candidate in reversed(starts[max(0, index - 64):index]):
-            if candidate in prologues:
-                return "internal block", f"{how}, inside the extent of sub_{candidate:08X}"
-        return "undetermined", f"{how}, but no owner with a prologue was found"
+        how = ("a branch reaches it" if reached_by_branch
+               else "the body before it covers its extent and runs into it")
+        owner = owner_of(address, index, starts, registered, bodies, prologues)
+        if owner is not None:
+            return "internal block", f"{how}, under sub_{owner:08X} by a contiguous chain"
+        return "undetermined", f"{how}, but no contiguous chain leads to a prologue"
     return "undetermined", "no prologue, nothing calls it, nothing branches to it and the body "\
-                           "before it ends"
+                           "before it does not run into it"
 
 
 def main(argv):
