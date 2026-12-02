@@ -425,10 +425,20 @@ corps unifié, donc **pas** une fuite de cadre. Registres au défaut : `r3 = 0x0
 un registre qui porte `0x0E` au lieu d'une adresse.
 
 Le `lr` du rapport (`0x836BE1AC`) nomme l'appelant : `sub_836BDF50`, qui appelle
-`sub_8369CA50(r3, r4, r5)` avec `r5` **la valeur de retour de `sub_8369C860`**. Cette fonction
-calcule son retour par `add r3,r9,r3` : la valeur fausse vient donc d'une de ses entrées, un
-niveau plus bas. Ni retour muet ni fuite de cadre dans ces corps : c'est un défaut de flot de
-données, d'une autre nature que celui du §11.7, et il reste à instruire [D].
+`sub_8369CA50(r3 = son r31, r4, r5)`. La première instruction du corps appelé est
+`lwz r11,12(r8)` avec `r8 = r3` : **c'est le premier argument qui vaut `0x0E`**, donc le `r31`
+de l'appelant. La fonction appelée juste avant, `sub_8369C860`, rend en `r3` un **compte**
+accumulé par une boucle (`add r3,r9,r3`, puis `stw r10,52(r8)`), pas une adresse : `0x0E` est
+une valeur plausible pour ce compte, et ce n'est donc pas elle qui est en cause.
+
+**Ce point de mort n'est pas déterministe**, et c'est un fait neuf : sur trois essais, deux
+donnent cette lecture à `0x1A` sur le fil principal (journal de 179 lignes), le troisième une
+lecture à `0x04` sur un autre fil invité, plus tôt (123 lignes). Quatre sentinelles posées sur
+la chaîne n'ont rien vu dans le run qui a pris la seconde route : ces fonctions n'y sont pas
+entrées. Deux lectures possibles, non tranchées [D] : plusieurs défauts latents que le jeu
+atteint maintenant qu'il tourne trente fois plus longtemps, ou une anomalie d'ordonnancement
+que D-025 n'a jamais exclue. La méthode doit en tenir compte : à ce stade une mesure vaut sur
+plusieurs essais, pas sur un.
 
 ### 11.11 Ce qui reste ouvert
 
