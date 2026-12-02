@@ -81,7 +81,7 @@ diff -ruN a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
 diff -ruN a/tests/unit/codegen/fall_through_next_test.cpp b/tests/unit/codegen/fall_through_next_test.cpp
 --- /dev/null
 +++ b/tests/unit/codegen/fall_through_next_test.cpp
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,150 @@
 +/**
 + * @file        tests/unit/codegen/fall_through_next_test.cpp
 + * @brief       A body that runs off its end enters the function there (fifa2010wc patch)
@@ -104,10 +104,14 @@ diff -ruN a/tests/unit/codegen/fall_through_next_test.cpp b/tests/unit/codegen/f
 +
 +constexpr u32 kBlr = 0x4E800020;
 +constexpr u32 kNop = 0x60000000;
-+constexpr u32 kEntryIndex = 0;  // the first function of an image is its entry point
-+constexpr u32 kFirstIndex = 1;
-+constexpr u32 kNextIndex = 4;
-+constexpr u32 kCalleeIndex = 6;
++constexpr u32 kMflrR12 = 0x7D8802A6;
++constexpr u32 kStwR12Lr = 0x9181FFF8;   // stw r12,-8(r1)
++constexpr u32 kStdR31 = 0xFBE1FFF0;     // std r31,-16(r1)
++constexpr u32 kStwuR1 = 0x9421FFA0;     // stwu r1,-96(r1)
++constexpr u32 kAddiR1 = 0x38210060;     // addi r1,r1,96
++constexpr u32 kLwzR12Lr = 0x8181FFF8;   // lwz r12,-8(r1)
++constexpr u32 kMtlrR12 = 0x7D8803A6;
++constexpr u32 kLdR31 = 0xEBE1FFF0;      // ld r31,-16(r1)
 +
 +constexpr u32 Address(u32 index) {
 +  return rex::test::kCodeImageBase + rex::test::kCodeImageCodeOffset + index * 4;
@@ -118,12 +122,29 @@ diff -ruN a/tests/unit/codegen/fall_through_next_test.cpp b/tests/unit/codegen/f
 +  return 0x48000001 | ((to_index - from_index) * 4 & 0x03FFFFFC);
 +}
 +
++std::string BodyOf(const std::string& tree, const std::string& name) {
++  const auto begin = tree.find(std::format("DEFINE_REX_FUNC({})", name));
++  if (begin == std::string::npos) {
++    return {};
++  }
++  return tree.substr(begin, tree.find("\n}\n", begin) - begin);
++}
++
++std::string Tree(const rex::test::TempFolder& folder) {
++  return rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
++}
++
++constexpr u32 kEntryIndex = 0;  // the first function of an image is its entry point
++
 +/**
 + * Four functions of a synthetic image, no game data: after the entry point, one runs off its
 + * end into the next, whose own first instruction calls a third. That is the shape of a body
 + * cut from its epilogue, which a pointer of the data can name a function of its own.
 + */
-+std::string Generate() {
++std::string RunsIntoACaller() {
++  constexpr u32 kFirstIndex = 1;
++  constexpr u32 kNextIndex = 4;
++  constexpr u32 kCalleeIndex = 6;
 +  const std::vector<u32> words = {kBlr,
 +                                  kNop, kNop, kNop,
 +                                  Bl(kNextIndex, kCalleeIndex), kBlr,
@@ -137,24 +158,77 @@ diff -ruN a/tests/unit/codegen/fall_through_next_test.cpp b/tests/unit/codegen/f
 +      folder, rex::test::BuildCodeImage(words, pdata), {}, /*force=*/false);
 +  INFO((result ? std::string() : result.error().message));
 +  REQUIRE(result);
-+  const auto tree = rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
-+  const auto begin = tree.find(std::format("DEFINE_REX_FUNC(sub_{:08X})", Address(kFirstIndex)));
-+  REQUIRE(begin != std::string::npos);
-+  return tree.substr(begin, tree.find("\n}\n", begin) - begin);
++  const auto body = BodyOf(Tree(folder), std::format("sub_{:08X}", Address(kFirstIndex)));
++  REQUIRE_FALSE(body.empty());
++  return body;
++}
++
++constexpr u32 kFramedIndex = 1;
++constexpr u32 kEpilogueIndex = 6;
++
++/**
++ * One framed body whose epilogue a seed of the configuration names a function of its own, as
++ * a pointer of the game's data does in the module: the body saves r31 on entry and the
++ * epilogue restores it. Nothing of the game is read; the seed is written in the manifest.
++ */
++std::string RunsIntoItsEpilogue(std::string* tree_out) {
++  const std::vector<u32> words = {kBlr,
++                                  kMflrR12, kStwR12Lr, kStdR31, kStwuR1, kNop,
++                                  kAddiR1, kLwzR12Lr, kMtlrR12, kLdR31, kBlr};
++  const rex::test::PDataEntry pdata[] = {{Address(kEntryIndex), 1}, {Address(kFramedIndex), 10}};
++  const auto seed =
++      std::format("[functions]\n0x{:08X} = {{ name = \"epi_fn\" }}\n", Address(kEpilogueIndex));
++  rex::test::TempFolder folder;
++  const auto result = rex::test::GenerateFromImage(
++      folder, rex::test::BuildCodeImage(words, pdata), seed, /*force=*/false);
++  INFO((result ? std::string() : result.error().message));
++  REQUIRE(result);
++  const auto tree = Tree(folder);
++  if (tree_out) {
++    *tree_out = tree;
++  }
++  const auto body = BodyOf(tree, std::format("sub_{:08X}", Address(kFramedIndex)));
++  REQUIRE_FALSE(body.empty());
++  return body;
 +}
 +
 +}  // namespace
 +
 +REX_TEST_CASE("A body that runs off its end calls the function there",
 +              "[codegen][fallthroughnext]") {
-+  const auto body = Generate();
-+  CHECK(body.find(std::format("sub_{:08X}(ctx, base);", Address(kNextIndex))) !=
-+        std::string::npos);
++  const auto body = RunsIntoACaller();
++  CHECK(body.find(std::format("sub_{:08X}(ctx, base);", Address(4))) != std::string::npos);
 +}
 +
 +REX_TEST_CASE("It does not call what the neighbour calls instead",
 +              "[codegen][fallthroughnext]") {
-+  const auto body = Generate();
-+  CHECK(body.find(std::format("sub_{:08X}(ctx, base);", Address(kCalleeIndex))) ==
-+        std::string::npos);
++  const auto body = RunsIntoACaller();
++  CHECK(body.find(std::format("sub_{:08X}(ctx, base);", Address(6))) == std::string::npos);
++}
++
++REX_TEST_CASE("A body cut from its epilogue by a seed enters that epilogue",
++              "[codegen][fallthroughnext]") {
++  const auto body = RunsIntoItsEpilogue(nullptr);
++  CHECK(body.find("epi_fn(ctx, base);") != std::string::npos);
++}
++
++REX_TEST_CASE("The epilogue it enters is the one that gives the register back",
++              "[codegen][fallthroughnext]") {
++  std::string tree;
++  const auto body = RunsIntoItsEpilogue(&tree);
++  const auto epilogue = BodyOf(tree, "epi_fn");
++  REQUIRE_FALSE(epilogue.empty());
++  INFO(epilogue);
++  CHECK(epilogue.find("r31") != std::string::npos);
++  CHECK(epilogue.find("ld r31,-16(r1)") != std::string::npos);
++}
++
++REX_TEST_CASE("The body cut from its epilogue does not end on a bare return",
++              "[codegen][fallthroughnext]") {
++  const auto body = RunsIntoItsEpilogue(nullptr);
++  const auto call = body.find("epi_fn(ctx, base);");
++  REQUIRE(call != std::string::npos);
++  // What the defect wrote instead: the last instruction, then a return, with the epilogue and
++  // its restore never written. The call must come before the return that ends the body.
++  CHECK(body.rfind("return;") > call);
 +}

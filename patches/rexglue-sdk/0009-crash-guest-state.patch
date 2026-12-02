@@ -8,11 +8,18 @@ Why (D-025, J3). The title now runs its whole initialisation and dies on its ren
 reading guest 0x170. The report names host frames of libwc2010_fifadllzf.so, and mapping those
 back to guest functions is unreliable: the host compiler inlines, folds and reorders the
 recompiled bodies, so the nearest symbol of an offset is not the body that faulted -- two
-rounds of sentinels placed from such a mapping never fired. The guest state of the faulting
-thread is unambiguous and already at hand where the report describes the address: the stack
-pointer says whether the frame still is one (0x170 is r1 + 0x58 of an epilogue reading its
-saved link register, so r1 was 0x118), the link register says where the call came from, and
-the last indirect target says which dispatch ran last.
+rounds of sentinels placed from such a mapping never fired, and the offsets of the report are
+shifted from the virtual addresses of the symbols by the gap between the file offset and the
+virtual address of the executable segment. The guest state of the faulting thread is
+unambiguous and already at hand where the report describes the address: the stack pointer says
+whether the frame still is one, the link register where the call came from, and the last
+indirect target which dispatch ran last.
+
+What it then measured, which the first reading of this patch got wrong: the stack pointer at
+that fault is 0x7086F2F0, a sound one. 0x170 is not an epilogue reading its saved link
+register at r1 + 0x58; disassembling the faulting instruction of the body shows a plain load,
+`lwz rA,368(rB)` with rB zero, followed by `lbz rC,108(rA)`. The fault is a null pointer of
+the game, not a broken frame.
 
 No test: the lines report values of an existing path, and reaching it in a unit test means
 faulting a guest thread. The SDK's behaviour is unchanged, and `nix build .#rexglue-sdk` still

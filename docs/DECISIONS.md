@@ -875,3 +875,28 @@
 - **Réversible** : remettre `true` aux trois lignes de
   `$WC2010_PRIVATE_DIR/project/config/codegen_options.toml`. L'original de `config/original/`
   n'est jamais touché.
+
+## D-028 — Arbitrages J3-01 à J3-11
+
+**Statut** : validés par le porteur le 2026-12-02, dans le cadre de D-025.
+
+La numérotation est de l'assistant : le porteur a validé « les arbitrages J3-01 à J3-11 » sur
+la base de l'état des lieux du 2026-12-02 et de son mandat de reprise. Les onze arbitrages
+sont ceux-ci, dans l'ordre du mandat, chacun avec son état à l'ouverture.
+
+| N° | Arbitrage | État à l'ouverture |
+|---|---|---|
+| J3-01 | Reprise du portage sous D-025. Objectif prioritaire : **premier affichage significatif, puis les menus**. J3 n'est **pas** tenu pour franchi sur la seule initialisation | ouvert |
+| J3-02 | Compléter `guard-written-outside` **sans réduire sa couverture ni ses exigences** | fait : les systèmes de fichiers montés sous une place surveillée deviennent des places surveillées (`submounts`, option `--no-submounts` pour s'en passer). 31 « vérifications incomplètes » → 0, 36 places ajoutées, exigences inchangées |
+| J3-03 | Fiabiliser et automatiser la symbolisation des plantages : segments exécutables, inlining, correspondance exacte rapport ↔ binaire exécuté | fait : `tools/symbolize_crash.py` lit les en-têtes de programme de l'ELF (le décalage est **déduit**, jamais supposé), nomme le symbole dont l'**étendue** contient l'adresse et refuse de nommer quand aucune ne la contient, et exige l'empreinte du binaire enregistrée au lancement |
+| J3-04 | Corriger la documentation erronée du correctif 0009 sur le pointeur de pile | fait : l'en-tête disait « 0x170 est `r1 + 0x58` d'un épilogue, donc `r1` valait 0x118 ». La mesure dit `r1 = 0x7086F2F0`, sain ; l'instruction fautive est `lwz rA,368(rB)` avec `rB` nul. L'en-tête porte la mesure et dit que la première lecture était fausse |
+| J3-05 | Reprendre le diagnostic du pointeur nul de `sub_836601A8` : provenance, cycle de vie, conditions d'initialisation, état au plantage. **Causes racines, sans contourner l'initialisation du jeu** | ouvert |
+| J3-06 | Enchaîner les cycles sans s'arrêter à chaque obstacle franchi, sauf décision structurante | ouvert, permanent |
+| J3-07 | Renforcer les tests de 0007 et 0008 : branchements arrière, arêtes absentes, conservation des registres, accumulation de cadres de pile | fait : 0007 passe à 5 cas (dont un corps **coupé de son épilogue par une amorce du manifeste**, et la vérification que l'épilogue qui rend `r31` est bien atteint) ; 0008 à 6 cas (dont un **branchement arrière** qui doit être un saut en queue, une amorce **au milieu d'un autre corps**, et le refus maintenu quand aucune fonction ne commence à la cible) |
+| J3-08 | Auditer progressivement les 4083 amorces supplémentaires | ouvert |
+| J3-09 | Classifier les 479 185 diagnostics d'entrée **par famille et par gravité**, sans les résoudre un par un | ouvert |
+| J3-10 | Examiner le dernier site fatal et les 25 messages restants **sans présumer qu'ils bloquent** ; maintenir 0004 sous surveillance ; **reporter** les optimisations de performance | ouvert |
+| J3-11 | Gouvernance : harnais conservé, aucune donnée propriétaire modifiée, aucune donnée privée publiée, **aucun contrôle neutralisé**, hypothèses et mesures documentées, agents spécialisés et relectures indépendantes, commits publiés régulièrement, **PR 43 en brouillon**, **aucune fusion sur `main`** | ouvert, permanent |
+
+**Ce que ces arbitrages ne changent pas** : D-007, D-015 (O3), C-a hors G-5, G-3, G-4 (D-026),
+G-5 (D-027), M-1 (D-022). Aucune donnée propriétaire n'est modifiée ni publiée.

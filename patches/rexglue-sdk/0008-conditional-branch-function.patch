@@ -100,7 +100,7 @@ diff -ruN a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
 diff -ruN a/tests/unit/codegen/conditional_branch_function_test.cpp b/tests/unit/codegen/conditional_branch_function_test.cpp
 --- /dev/null
 +++ b/tests/unit/codegen/conditional_branch_function_test.cpp
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,161 @@
 +/**
 + * @file        tests/unit/codegen/conditional_branch_function_test.cpp
 + * @brief       A conditional branch to a known function enters it (fifa2010wc patch)
@@ -123,11 +123,9 @@ diff -ruN a/tests/unit/codegen/conditional_branch_function_test.cpp b/tests/unit
 +using rex::u32;
 +
 +constexpr u32 kBlr = 0x4E800020;
++constexpr u32 kNop = 0x60000000;
 +constexpr u32 kCmplwi = 0x280B0000;  // cmplwi cr0,r11,0
 +constexpr u32 kEntryIndex = 0;       // the first function of an image is its entry point
-+constexpr u32 kFromIndex = 1;
-+constexpr u32 kBranchIndex = 2;
-+constexpr u32 kTargetIndex = 4;
 +
 +constexpr u32 Address(u32 index) {
 +  return rex::test::kCodeImageBase + rex::test::kCodeImageCodeOffset + index * 4;
@@ -139,44 +137,128 @@ diff -ruN a/tests/unit/codegen/conditional_branch_function_test.cpp b/tests/unit
 +         ((static_cast<i32>(to_index) - static_cast<i32>(from_index)) * 4 & 0x0000FFFC);
 +}
 +
++std::string BodyOf(const rex::test::TempFolder& folder, u32 index) {
++  const auto tree = rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
++  const auto begin = tree.find(std::format("DEFINE_REX_FUNC(sub_{:08X})", Address(index)));
++  if (begin == std::string::npos) {
++    return {};
++  }
++  return tree.substr(begin, tree.find("\n}\n", begin) - begin);
++}
++
++/** Generates one image and returns the body of the function at from_index. */
++std::string Generate(const std::vector<u32>& words,
++                     const std::vector<rex::test::PDataEntry>& pdata, u32 from_index,
++                     std::string_view extra_manifest = {}) {
++  rex::test::TempFolder folder;
++  const auto result = rex::test::GenerateFromImage(
++      folder, rex::test::BuildCodeImage(words, pdata), extra_manifest, /*force=*/false);
++  INFO((result ? std::string() : result.error().message));
++  REQUIRE(result);
++  const auto body = BodyOf(folder, from_index);
++  REQUIRE_FALSE(body.empty());
++  return body;
++}
++
++constexpr u32 kFromIndex = 1;
++constexpr u32 kBranchIndex = 2;
++constexpr u32 kTargetIndex = 4;
++
 +/**
 + * Three functions of a synthetic image, no game data: one branches on a condition to another,
 + * which is where a jump into a neighbour's code lands once a seed names a function there.
 + */
-+std::string Generate() {
-+  const std::vector<u32> words = {kBlr,
-+                                  kCmplwi, Bne(kBranchIndex, kTargetIndex), kBlr,
-+                                  kBlr};
-+  const rex::test::PDataEntry pdata[] = {
++std::string Forwards() {
++  const std::vector<u32> words = {kBlr, kCmplwi, Bne(kBranchIndex, kTargetIndex), kBlr, kBlr};
++  const std::vector<rex::test::PDataEntry> pdata = {
 +      {Address(kEntryIndex), 1}, {Address(kFromIndex), 3}, {Address(kTargetIndex), 1}};
-+  rex::test::TempFolder folder;
-+  const auto result = rex::test::GenerateFromImage(
-+      folder, rex::test::BuildCodeImage(words, pdata), {}, /*force=*/false);
-+  INFO((result ? std::string() : result.error().message));
-+  REQUIRE(result);
-+  const auto tree = rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
-+  const auto begin = tree.find(std::format("DEFINE_REX_FUNC(sub_{:08X})", Address(kFromIndex)));
-+  REQUIRE(begin != std::string::npos);
-+  return tree.substr(begin, tree.find("\n}\n", begin) - begin);
++  return Generate(words, pdata, kFromIndex);
++}
++
++/**
++ * The same, backwards: the head of a loop the branch runs again. A call and a return would
++ * spend a frame of the host stack on every turn, so this one must be a tail call.
++ */
++std::string Backwards() {
++  constexpr u32 kHeadIndex = 1;
++  constexpr u32 kBodyIndex = 2;
++  const std::vector<u32> words = {kBlr, kNop, kCmplwi, Bne(3, kHeadIndex), kBlr};
++  const std::vector<rex::test::PDataEntry> pdata = {
++      {Address(kEntryIndex), 1}, {Address(kHeadIndex), 1}, {Address(kBodyIndex), 3}};
++  return Generate(words, pdata, kBodyIndex);
++}
++
++/**
++ * A conditional branch to an address no function begins at: still unresolved, and the fatal
++ * call stays. This holds the change to the case it is for.
++ */
++std::string ToNoFunction() {
++  const std::vector<u32> words = {kBlr, kCmplwi, Bne(2, 6), kBlr, kNop, kNop, kNop, kBlr};
++  const std::vector<rex::test::PDataEntry> pdata = {{Address(kEntryIndex), 1},
++                                                    {Address(kFromIndex), 3}};
++  return Generate(words, pdata, kFromIndex);
++}
++
++/**
++ * A seed of the configuration names a function inside the body of another, and a conditional
++ * branch of a third one goes there: the shape of the 215 fatal calls the module held.
++ */
++std::string ToASeedInsideABody() {
++  constexpr u32 kHostIndex = 1;    // a body of four instructions
++  constexpr u32 kSeedIndex = 3;    // named a function by the manifest, inside that body
++  constexpr u32 kBrancherIndex = 5;
++  const std::vector<u32> words = {kBlr,
++                                  kNop, kNop, kNop, kBlr,
++                                  kCmplwi, Bne(6, kSeedIndex), kBlr};
++  const std::vector<rex::test::PDataEntry> pdata = {{Address(kEntryIndex), 1},
++                                                    {Address(kHostIndex), 4},
++                                                    {Address(kBrancherIndex), 3}};
++  const auto seed = std::format("[functions]\n0x{:08X} = {{ name = \"seed_fn\" }}\n",
++                                Address(kSeedIndex));
++  return Generate(words, pdata, kBrancherIndex, seed);
 +}
 +
 +}  // namespace
 +
 +REX_TEST_CASE("A conditional branch to a known function enters it",
 +              "[codegen][conditionalbranchfunction]") {
-+  const auto body = Generate();
++  const auto body = Forwards();
 +  CHECK(body.find(std::format("sub_{:08X}(ctx, base);", Address(kTargetIndex))) !=
 +        std::string::npos);
 +}
 +
 +REX_TEST_CASE("It spends no frame of the host stack on it",
 +              "[codegen][conditionalbranchfunction]") {
-+  const auto body = Generate();
++  const auto body = Forwards();
 +  CHECK(body.find(std::format("REX_MUSTTAIL return sub_{:08X}(ctx, base);",
 +                              Address(kTargetIndex))) != std::string::npos);
 +}
 +
 +REX_TEST_CASE("It writes no fatal call for that branch", "[codegen][conditionalbranchfunction]") {
-+  const auto body = Generate();
++  const auto body = Forwards();
++  CHECK(body.find("REXCPU_FATAL") == std::string::npos);
++}
++
++REX_TEST_CASE("A branch backwards to the head of a loop is a tail call too",
++              "[codegen][conditionalbranchfunction]") {
++  const auto body = Backwards();
++  INFO(body);
++  CHECK(body.find(std::format("REX_MUSTTAIL return sub_{:08X}(ctx, base);", Address(1))) !=
++        std::string::npos);
++  CHECK(body.find("REXCPU_FATAL") == std::string::npos);
++}
++
++REX_TEST_CASE("A branch to an address no function begins at still refuses",
++              "[codegen][conditionalbranchfunction]") {
++  const auto body = ToNoFunction();
++  INFO(body);
++  CHECK(body.find("REXCPU_FATAL") != std::string::npos);
++}
++
++REX_TEST_CASE("A branch to a seed inside another body enters that seed",
++              "[codegen][conditionalbranchfunction]") {
++  const auto body = ToASeedInsideABody();
++  INFO(body);
++  CHECK(body.find("seed_fn(ctx, base);") != std::string::npos);
 +  CHECK(body.find("REXCPU_FATAL") == std::string::npos);
 +}

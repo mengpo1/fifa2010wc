@@ -543,10 +543,33 @@ in
              test_unprivileged_real_unreadable_own_folder_is_a_finding \
              test_new_link_into_the_private_folder_is_found \
              test_eperm_is_a_finding \
-             test_folder_on_another_file_system_is_a_finding; do
+             test_folder_on_another_file_system_is_a_finding \
+             test_finds_a_mount_under_the_place \
+             test_the_place_of_a_submount_is_searched_when_it_is_watched; do
       grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
     done
     ${private-guard}/bin/fifa2010wc-private-guard --help > "$out/help.txt"
+  '';
+
+  # The crash reports of the host name host addresses; naming the guest functions behind them
+  # needs the program headers of the ELF (a segment's virtual address is not its file offset)
+  # and the extents of the symbols (the host compiler folds and inlines the recompiled
+  # bodies). Both were got wrong by hand during J3, which is why the tool exists and why its
+  # tests synthesize ELF files rather than read a build (D-025).
+  symbolize-crash-selftest = pkgs.runCommand "symbolize-crash-selftest" { } ''
+    set -euo pipefail
+    mkdir -p "$out"
+    ${python}/bin/python3 -I ${self}/tools/test_symbolize_crash.py > "$out/selftest.txt" 2>&1 \
+      || { cat "$out/selftest.txt"; exit 1; }
+    tail -n 3 "$out/selftest.txt"
+    for t in test_an_offset_of_the_executable_segment_is_shifted \
+             test_reading_a_report_offset_as_an_address_names_the_wrong_symbol \
+             test_an_address_past_a_symbol_belongs_to_no_symbol \
+             test_mismatch_after_a_rebuild \
+             test_a_frame_inside_no_extent_says_so_instead_of_guessing; do
+      grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
+    done
+    ${python}/bin/python3 -I ${self}/tools/symbolize_crash.py --help > "$out/help.txt"
   '';
 
   # J2 step A6 (#21, docs/J2_A6_LINUX_GAPS.md): the settings of the phase B procedure

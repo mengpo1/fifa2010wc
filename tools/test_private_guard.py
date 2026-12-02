@@ -910,5 +910,82 @@ class CommandLineTest(Base):
         self.assertIn("leak.log", post.stdout)
 
 
+class SubmountsTest(unittest.TestCase):
+    """The mount points under a watched place, which complete the search (R-31-1)."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.top = os.path.realpath(self.dir)
+        self.mountinfo = os.path.join(self.dir, "mountinfo")
+
+    def write(self, points):
+        lines = []
+        for index, point in enumerate(points):
+            lines.append(f"{20 + index} 20 0:{20 + index} / {point} rw - tmpfs tmpfs rw")
+        with open(self.mountinfo, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+
+    def test_finds_a_mount_under_the_place(self):
+        self.write([self.top, f"{self.top}/sub"])
+        self.assertEqual(guard.submounts([self.dir], mountinfo=self.mountinfo),
+                         [f"{self.top}/sub"])
+
+    def test_leaves_out_the_place_itself(self):
+        self.write([self.top])
+        self.assertEqual(guard.submounts([self.dir], mountinfo=self.mountinfo), [])
+
+    def test_leaves_out_a_mount_elsewhere(self):
+        self.write([self.top, "/elsewhere"])
+        self.assertEqual(guard.submounts([self.dir], mountinfo=self.mountinfo), [])
+
+    def test_reads_the_escapes_of_the_mount_table(self):
+        self.write([f"{self.top}/with\\040space"])
+        self.assertEqual(guard.submounts([self.dir], mountinfo=self.mountinfo),
+                         [f"{self.top}/with space"])
+
+    def test_an_unreadable_table_adds_nothing(self):
+        self.assertEqual(guard.submounts([self.dir], mountinfo=os.path.join(self.dir, "none")),
+                         [])
+
+    def test_a_short_line_is_skipped(self):
+        with open(self.mountinfo, "w", encoding="utf-8") as handle:
+            handle.write("broken\n")
+            handle.write(f"21 20 0:21 / {self.top}/sub rw - tmpfs tmpfs rw\n")
+        self.assertEqual(guard.submounts([self.dir], mountinfo=self.mountinfo),
+                         [f"{self.top}/sub"])
+
+    def test_several_places_are_searched(self):
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
+        other_real = os.path.realpath(other)
+        self.write([f"{self.top}/one", f"{other_real}/two"])
+        self.assertEqual(guard.submounts([self.dir, other], mountinfo=self.mountinfo),
+                         sorted([f"{self.top}/one", f"{other_real}/two"]))
+
+
+class SubmountPostflightTest(unittest.TestCase):
+    """A file on a file system mounted under a watched place is found, not merely reported."""
+
+    def test_the_place_of_a_submount_is_searched_when_it_is_watched(self):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as private:
+            marker = os.path.join(private, "marker")
+            with open(marker, "w", encoding="utf-8") as handle:
+                handle.write("x")
+            marker_ns = os.stat(marker).st_mtime_ns
+            sub = os.path.join(home, "sub")
+            os.makedirs(sub)
+            time.sleep(0.05)
+            with open(os.path.join(sub, "leak.log"), "w", encoding="utf-8") as handle:
+                handle.write("x")
+            # Without the device of `sub` differing there is nothing to exempt, so this checks
+            # the plumbing: the place is watched, and what is written under it is found.
+            findings, _ = guard.postflight(private, marker, watch=[home, sub],
+                                           shm_dir=os.path.join(private, "shm"))
+            self.assertTrue(any("leak.log" in finding for finding in findings), findings)
+            self.assertFalse(any("not searched" in finding for finding in findings), findings)
+            self.assertEqual(marker_ns, os.stat(marker).st_mtime_ns)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

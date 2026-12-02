@@ -338,6 +338,41 @@ def systemd_private_tmp(path, first):
                        "unprivileged check cannot read it and does not search it")
 
 
+MOUNTINFO_ESCAPES = (("\\040", " "), ("\\011", "\t"), ("\\012", "\n"),
+                     ("\\134", "\\"))
+
+
+def submounts(tops, mountinfo="/proc/self/mountinfo"):
+    """The mount points strictly inside one of `tops`, from the kernel's mount table.
+
+    changed_since does not cross a file system: a folder under a watched place that is on
+    another one is not searched with that place, which makes the check incomplete unless the
+    folder is itself a watched place (review R-31-1). Reading the mount table finds them all,
+    so that they are searched rather than reported as not searched. The requirement does not
+    move: each one becomes a watched place, and one that cannot be read is still a finding.
+
+    Returns the canonical paths, sorted, without the tops themselves. An unreadable mount
+    table yields nothing, and the places then report themselves as not searched, as before."""
+    wanted = [canonical(top) for top in tops]
+    found = set()
+    try:
+        with open(mountinfo, encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        fields = line.split(" ")
+        if len(fields) < 5:
+            continue
+        point = fields[4]
+        for escape, character in MOUNTINFO_ESCAPES:
+            point = point.replace(escape, character)
+        point = canonical(point)
+        if any(point != top and within(point, top) for top in wanted):
+            found.add(point)
+    return sorted(found)
+
+
 def changed_since(top, marker_ns, private, searched_elsewhere=()):
     """Files and symbolic links under `top`, on the same file system, outside the private
     folder, whose modification or status change time is after the marker. Links are never
@@ -523,6 +558,9 @@ def main(argv):
                       help="a folder searched if it exists; its absence is only a note")
     post.add_argument("--sdk", help="SDK store path to check with nix store verify")
     post.add_argument("--nix", default="nix", help="nix command (default: nix)")
+    post.add_argument("--no-submounts", action="store_true",
+                      help="do not watch the file systems mounted under a watched place; "
+                           "each one is then reported as not searched")
     post.add_argument("--shm-dir", default="/dev/shm", help=argparse.SUPPRESS)
 
     try:
@@ -553,9 +591,24 @@ def main(argv):
     watch = args.watch or [os.path.expanduser("~"), "/tmp"]
     if args.repo:
         watch = [args.repo] + watch
+    submount_note = None
+    if not args.no_submounts:
+        # Complete the search rather than report it incomplete: every file system mounted
+        # under a watched place becomes a watched place of its own. The private folder and
+        # what lies under it stay out, as everywhere else in this control.
+        known = {canonical(place) for place in watch}
+        extra = [place for place in submounts(watch + args.optional_watch)
+                 if not within(place, args.private_dir) and place not in known]
+        if extra:
+            watch = list(watch) + extra
+            submount_note = (f"{len(extra)} place(s) of the mount table watched as well, so "
+                             "that another file system under a watched place is searched "
+                             "instead of reported as not searched")
     findings, notes = postflight(args.private_dir, args.marker, watch=watch,
                                  shm_dir=args.shm_dir, sdk=args.sdk, nix=args.nix,
                                  repo=args.repo, git=args.git, optional=args.optional_watch)
+    if submount_note:
+        notes.insert(0, submount_note)
     excluded = sum(1 for note in notes if note.startswith(EXCLUDED))
     ok_message = "no file written outside the private folder in the watched places"
     if excluded:
