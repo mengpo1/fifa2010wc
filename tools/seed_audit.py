@@ -49,6 +49,9 @@ DEFINE = re.compile(r"^DEFINE_REX_FUNC\((\w+)\)")
 COMMENT = re.compile(r"^\t// (.+)$")
 REGISTERED = re.compile(r"\{ 0x([0-9A-F]{8}), (sub_[0-9A-F]{8}|xstart|__[a-z0-9_]+) \}")
 CALL = re.compile(r"^\t// bl 0x([0-9a-f]+)$")
+# The generator writes a tail call only for a jump -- a branch out of a body, or a body that
+# runs into the next one. A call keeps its own form, so these targets are jumps, not calls.
+TAIL = re.compile(r"^\tREX_MUSTTAIL return (?:sub_([0-9A-F]{8})|\w+)\(ctx, base\);$")
 BRANCH = re.compile(r"^\t// (?:b|ba|bc|bca|bne|beq|blt|bgt|ble|bge|bdnz|bdz|bdnzf|bdzf|bdnzt|"
                     r"bdzt)[a-z+-]* (?:cr\d,)?0x([0-9a-f]+)$")
 
@@ -59,9 +62,10 @@ RELEASE = re.compile(r"^addi r1,r1,\d+$")
 
 
 def read_module(folder):
-    """(bodies, head, calls, branches, last): the instruction comments of each body, its first
-    ten and its last, the direct call targets and the branch targets of the module."""
-    bodies, head, calls, branches, last = {}, {}, set(), set(), {}
+    """(bodies, head, calls, branches, last, tails): the instruction comments of each body, its
+    first ten and its last, the direct call targets, the branch targets, and the targets the
+    generator entered by a tail call -- which it writes for a jump, never for a call."""
+    bodies, head, calls, branches, last, tails = {}, {}, set(), set(), {}, set()
     for path in sorted(glob.glob(os.path.join(folder, "wc2010_recomp.*.cpp"))):
         current = None
         with open(path, encoding="utf-8", errors="replace") as handle:
@@ -88,7 +92,11 @@ def read_module(folder):
                 branch = BRANCH.match(line)
                 if branch:
                     branches.add(int(branch.group(1), 16))
-    return bodies, head, calls, branches, last
+                    continue
+                tail = TAIL.match(line)
+                if tail and tail.group(1):
+                    tails.add(int(tail.group(1), 16))
+    return bodies, head, calls, branches, last, tails
 
 
 def read_registered(folder):
@@ -128,14 +136,18 @@ TERMINATOR = re.compile(r"^(?:blr|blrl|b|ba|bctr)(?: |$)")
 
 
 def covers_extent(name, address, starts, bodies, index):
-    """True when the body holds exactly as many instructions as its extent has words.
+    """True when the body holds at least as many instructions as its extent has words.
 
     A body whose blocks do not reach the next start leaves a gap, and a gap breaks any claim
-    that the flow of one body runs into the next: contiguity is measured here, never assumed."""
+    that the flow of one body runs into the next: contiguity is measured here, never assumed.
+    A body that holds *more* than its extent is contiguous too, and then some: its blocks reach
+    past the next start, so that start is already inside it. Requiring equality missed exactly
+    that case on the module, where one body of 102 instructions over an extent of 70 words
+    ran into the piece that held the silent return (report §11.12)."""
     if index + 1 >= len(starts):
         return False
     extent = starts[index + 1] - address
-    return extent > 0 and bodies.get(name, 0) * 4 == extent
+    return extent > 0 and bodies.get(name, 0) * 4 >= extent
 
 
 def owner_of(address, index, starts, registered, bodies, prologues):
@@ -155,7 +167,7 @@ def owner_of(address, index, starts, registered, bodies, prologues):
 
 
 def classify(address, name, bodies, head, calls, branches, pointers, starts,
-             prologues, last, registered):
+             prologues, last, registered, tails=frozenset()):
     """The family of one start, and the reason in one phrase."""
     if name not in bodies or bodies[name] == 0:
         return "data island", "no body in the generated code"
@@ -169,6 +181,7 @@ def classify(address, name, bodies, head, calls, branches, pointers, starts,
     if address in pointers:
         return "multiple entry", f"{len(pointers[address])} word(s) of the data hold it"
     index = bisect.bisect_left(starts, address)
+    reached_by_tail = address in tails
     reached_by_branch = address in branches
     reached_by_fall = False
     if index:
@@ -178,8 +191,9 @@ def classify(address, name, bodies, head, calls, branches, pointers, starts,
         reached_by_fall = (bool(tail) and not TERMINATOR.match(tail)
                            and covers_extent(previous, previous_start, starts, bodies,
                                              index - 1))
-    if reached_by_branch or reached_by_fall:
-        how = ("a branch reaches it" if reached_by_branch
+    if reached_by_tail or reached_by_branch or reached_by_fall:
+        how = ("a body enters it by a jump" if reached_by_tail
+               else "a branch reaches it" if reached_by_branch
                else "the body before it covers its extent and runs into it")
         owner = owner_of(address, index, starts, registered, bodies, prologues)
         if owner is not None:
@@ -210,7 +224,7 @@ def main(argv):
         print(f"no generated module at {folder}", file=sys.stderr)
         return 2
 
-    bodies, head, calls, branches, last = read_module(folder)
+    bodies, head, calls, branches, last, tails = read_module(folder)
     registered = read_registered(folder)
     pointers = read_pointers(args.pointers)
     starts = sorted(registered)
@@ -228,7 +242,7 @@ def main(argv):
         if name.startswith("__"):
             continue
         family, reason = classify(address, name, bodies, head, calls, branches,
-                                  pointers, starts, prologues, last, registered)
+                                  pointers, starts, prologues, last, registered, tails)
         counts[family] += 1
         if not args.family or family in args.family:
             rows.append((address, name, family, reason))

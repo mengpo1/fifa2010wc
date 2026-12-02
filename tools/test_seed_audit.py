@@ -67,7 +67,8 @@ class AuditCase(unittest.TestCase):
         for address in ordered:
             name = registered[address]
             family, reason = audit.classify(address, name, read[0], read[1], read[2], read[3],
-                                            harvest, ordered, prologues, read[4], registered)
+                                            harvest, ordered, prologues, read[4], registered,
+                                            read[5])
             out[address] = (family, reason)
         return out
 
@@ -121,6 +122,17 @@ class ClassifyTest(AuditCase):
         self.assertEqual(got[0x8200000C][0], "internal block")
         self.assertIn("contiguous chain", got[0x8200000C][1])
 
+    def test_a_body_that_reaches_past_the_next_start_runs_into_it(self):
+        # Five instructions over an extent of three words: the blocks reach past the next
+        # start, so that start is already inside the body. Requiring equality missed this.
+        starts = {0x82000000: "sub_82000000", 0x8200000C: "sub_8200000C",
+                  0x82000018: "sub_82000018"}
+        got = self.families(starts, {
+            "sub_82000000": ["mflr r12", "stwu r1,-96(r1)", "addi r3,r3,1", "nop", "nop"],
+            "sub_8200000C": ["nop", "nop", "nop"],
+            "sub_82000018": ["blr"]})
+        self.assertEqual(got[0x8200000C][0], "internal block")
+
     def test_a_gap_before_a_start_leaves_it_undetermined(self):
         # The same shape with a gap: the body before it holds three instructions but its extent
         # is sixteen bytes, so nothing proves the flow runs into this start.
@@ -154,7 +166,8 @@ class ClassifyTest(AuditCase):
         registered = audit.read_registered(self.folder)
         ordered = sorted(registered)
         family, _reason = audit.classify(0x82000100, "sub_82000100", read[0], read[1], read[2],
-                                         read[3], {}, ordered, set(), read[4], registered)
+                                         read[3], {}, ordered, set(), read[4], registered,
+                                         read[5])
         self.assertEqual(family, "data island")
 
     def test_the_millicode_helpers_are_left_out_of_the_summary(self):
