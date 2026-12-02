@@ -30,6 +30,8 @@ in an overlay of the private test configuration:
                                find it, and only its address leaves the tool
   pin --address <0x…>          add a start seed at one address, named rather than read from a
                                log, to try a boundary. Repeatable; `forget` undoes it.
+                               --end <0x…> gives the entry that exclusive end, for a
+                               parent declared over its chunks (D-029, G-6).
                                --parent <0x…> marks them as a discontinuous chunk of that
                                function, which is how ReXGlue names a second entry into one
                                body. --share-registers marks those entries so that the caller syncs
@@ -413,7 +415,16 @@ def no_overlap(entries, starts):
         end = entry.get("end")
         if end is None:
             continue
-        index = bisect.bisect_right(ordered, int(key, 16))
+        address = int(key, 16)
+        # A start the overlay declares a chunk of this very entry is not an overlap: ReXGlue
+        # leaves a chunk out of that check on purpose, a chunk being part of its parent
+        # (config.cpp, IsChunk). Stepping over those is what lets a parent be declared over
+        # the pieces a pointer seed cut out of it (D-029, G-6).
+        mine = {int(other, 16) for other, value in entries.items()
+                if isinstance(value, dict) and value.get("parent") == address}
+        index = bisect.bisect_right(ordered, address)
+        while index < len(ordered) and ordered[index] in mine:
+            index += 1
         if index < len(ordered) and ordered[index] < end:
             entries[key] = dict(entry, end=ordered[index])
             lowered += 1
@@ -566,13 +577,15 @@ def addresses_of(values):
     return found
 
 
-def pin(private, addresses, dry_run=False, share_registers=False, parent=None):
+def pin(private, addresses, dry_run=False, share_registers=False, parent=None,
+        end=None):
     """Add a start seed at each named address, in the overlay of the module whose code range
     holds it. The same entry as a seed read from a log, and `forget` undoes it. With
     `share_registers`, the entry also carries that field, on an address already configured
     as well."""
     wanted = addresses_of(addresses)
     owner = next(iter(addresses_of([parent]))) if parent else None
+    stop = next(iter(addresses_of([end]))) if end else None
     binaries, text = manifest_binaries(private)
     ranges = [code_range(private, b) for _, _, b in binaries]
     by_binary, outside = [set() for _ in binaries], 0
@@ -596,12 +609,15 @@ def pin(private, addresses, dry_run=False, share_registers=False, parent=None):
             if value not in known:
                 entries[key] = {"name": f"sub_{value:08X}"}
                 added += 1
-            if share_registers or owner is not None:
+            if share_registers or owner is not None or stop is not None:
                 entry = dict(entries.get(key) or {"name": f"sub_{value:08X}"})
                 if share_registers:
                     entry["share_registers"] = True
                 if owner is not None:
                     entry["parent"] = owner
+                if stop is not None:
+                    entry.pop("size", None)
+                    entry["end"] = stop
                 entries[key] = entry
                 marked += 1
         lowered = no_overlap(entries, known | values)
@@ -687,6 +703,8 @@ def main(argv):
     five.add_argument("--address", action="append", required=True,
                       help="an address in a module's code (repeatable)")
     five.add_argument("--parent", help="mark the entries as a chunk of that function")
+    five.add_argument("--end", help="exclusive end of the entry, for a parent declared over "
+                                    "its chunks")
     five.add_argument("--share-registers", action="store_true",
                       help="also mark the entries so the caller syncs its localized registers")
     five.add_argument("--dry-run", action="store_true")
@@ -709,7 +727,7 @@ def main(argv):
             lines = bound(args.private, args.build_log, args.dry_run)
         elif args.command == "pin":
             lines = pin(args.private, args.address, args.dry_run, args.share_registers,
-                        args.parent)
+                        args.parent, args.end)
         elif args.command == "forget":
             lines = forget(args.private, args.address, args.dry_run)
         elif args.command == "normalize":

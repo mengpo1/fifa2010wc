@@ -478,5 +478,45 @@ class AutofixTest(unittest.TestCase):
                 autofix.seed(self.private, run)
 
 
+
+class ParentOverItsChunksTest(AutofixTest):
+    """A parent declared over the pieces a pointer seed cut out of it (D-029, G-6)."""
+
+    def test_an_end_that_spans_a_chunk_of_the_same_entry_is_kept(self):
+        entries = {"0x82001000": {"name": "parent_fn", "end": 0x82001040},
+                   "0x82001010": {"name": "piece_fn", "parent": 0x82001000}}
+        lowered = autofix.no_overlap(entries, {0x82001000, 0x82001010})
+        self.assertEqual(lowered, 0)
+        self.assertEqual(entries["0x82001000"]["end"], 0x82001040)
+
+    def test_an_end_that_spans_another_start_is_still_lowered(self):
+        entries = {"0x82001000": {"name": "parent_fn", "end": 0x82001040},
+                   "0x82001010": {"name": "other_fn"}}
+        lowered = autofix.no_overlap(entries, {0x82001000, 0x82001010})
+        self.assertEqual(lowered, 1)
+        self.assertEqual(entries["0x82001000"]["end"], 0x82001010)
+
+    def test_an_end_that_spans_a_chunk_of_someone_else_is_lowered(self):
+        entries = {"0x82001000": {"name": "parent_fn", "end": 0x82001040},
+                   "0x82001010": {"name": "piece_fn", "parent": 0x82000800}}
+        lowered = autofix.no_overlap(entries, {0x82001000, 0x82001010})
+        self.assertEqual(lowered, 1)
+
+    def test_pin_writes_the_end_and_the_parent(self):
+        autofix.pin(self.private, ["0x82100500"], end="0x82100560")
+        autofix.pin(self.private, ["0x82100520"], parent="0x82100500")
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        entries = module["functions"]
+        self.assertEqual(entries["0x82100500"]["end"], 0x82100560)
+        self.assertEqual(entries["0x82100520"]["parent"], 0x82100500)
+        self.assertNotIn("size", entries["0x82100500"])
+
+    def test_the_end_of_a_parent_survives_a_later_seed_of_its_chunk(self):
+        autofix.pin(self.private, ["0x82100500"], end="0x82100560")
+        autofix.pin(self.private, ["0x82100520"], parent="0x82100500")
+        module = tomllib.loads(self.read("project/config/autofix/fifadllzf.toml"))
+        self.assertEqual(module["functions"]["0x82100500"]["end"], 0x82100560)
+
+
 if __name__ == "__main__":
     unittest.main()

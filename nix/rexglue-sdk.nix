@@ -123,6 +123,10 @@ llvmPackages_20.stdenv.mkDerivation {
     # whatever the lookup by address names (D-025, J3; the 50 fatal calls of
     # the module).
     ../patches/rexglue-sdk/0010-branch-to-own-base.patch
+    # 0011: a chunk of a parent function does not bound that parent's walk, so the
+    # pieces a pointer seed cuts out of one function share its frame again (D-025,
+    # J3-12).
+    ../patches/rexglue-sdk/0011-chunk-not-a-bound.patch
   ];
 
   nativeBuildInputs = [
