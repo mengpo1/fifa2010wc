@@ -271,7 +271,7 @@ Deux pièges de méthode, corrigés et notés pour la suite :
   des entrées atteintes indirectement (la liste des constructeurs) sont fiables ; celles posées
   sur un appel direct du même voisinage peuvent rester muettes.
 
-### 11.5 Le pointeur nul du fil de rendu, remonté niveau par niveau [V]
+### 11.4 Le pointeur nul du fil de rendu, remonté niveau par niveau [V]
 
 L'arbitrage J3-05 demandait la provenance réelle, le cycle de vie et l'état du pointeur. La
 chaîne est désormais établie par mesure, du haut vers le bas :
@@ -304,7 +304,7 @@ trancher : ne plus couper (ReXGlue connaît la notion de *chunk* rattaché à un
 parente, que notre configuration n'emploie pas), ou garantir que chaque sortie d'un morceau
 atteigne la libération. Aucune n'est engagée : c'est une décision de structure.
 
-### 11.6 Une condition d'exploitation à connaître [V]
+### 11.5 Une condition d'exploitation à connaître [V]
 
 Le contrôle `guard-written-outside`, désormais complet, voit **toutes** les écritures hors
 dossier privé pendant une étape B2. Une génération dure environ huit minutes, et le cache du
@@ -317,14 +317,62 @@ Second point, du même ordre : B2 **reprend** un run dont l'état est `complete`
 ouvrir un neuf, et ne republie alors rien. La chaîne doit donc repartir d'un run neuf, ce que
 seule une répétition propre obtient.
 
-### 11.7 Ce qui reste ouvert [I]
+### 11.6 Ce que le mécanisme de *chunks* fait réellement dans la version épinglée [V]
 
-- Quel pointeur est nul dans `sub_836601A8`, et quelle création ne l'a pas rempli. Le global
-  `0x83AE14C0` que cette fonction lit **est** renseigné avant la boucle de rendu (mesuré) : le
-  nul est un autre.
-- Le correctif **0004 n'est pas exonéré** : son utilité reste démontrée (il a supprimé la
-  boucle du démarrage), son innocuité ne l'est pas.
-- Les **anomalies d'ordonnancement ne sont pas exclues**, même si ce point de mort est
-  déterministe.
-- Le coût en vitesse de G-5 n'est pas mesuré.
-- 1 site fatal subsiste dans le code du module, et 25 messages du constructeur.
+L'arbitrage J3-13 demandait de l'établir avant toute expérimentation. Lecture de
+`rexglue-src` au commit épinglé (`a3e1d82`) :
+
+| Point vérifié | Ce que fait v0.11.0 |
+|---|---|
+| Rattachement au parent | **aucun**. `phase_register.cpp` appelle `graph.AddFunction(adresse, taille, kConfig, true)` pour **chaque** entrée de `[functions]`, chunk ou non : un chunk devient une fonction à part entière |
+| Bornage de la marche du parent | **il borne**. `BuildKnownFunctions` (`known_function.h`) retient tout nœud dont l'autorité n'est pas `kHelper` ; un chunk est `kConfig`, donc il est dans `known_functions`, donc `DiscoverBlocks` arrête la marche du parent dessus |
+| `chunks_by_parent` | rempli par `phase_register.cpp`, **jamais relu** ailleurs : inerte |
+| Cadre de pile commun | **non traité**. Rien dans le mécanisme ne partage un cadre ; chaque corps émis a le sien |
+| Branchements internes | **non traités**. Un branchement d'un morceau vers un autre reste un branchement entre deux fonctions |
+| Conservation des registres | seulement par `share_registers`, qui est une **autre** clé : elle garde les non volatils dans le contexte et fait synchroniser l'appelant. Sans effet ici, puisque notre configuration ne localise déjà ni `r1` ni `r14-r31` |
+| Entrées indirectes | le nœud du chunk existe, donc une adresse de chunk reste résoluble par la table de répartition |
+| Ce que `parent` apporte vraiment | trois choses, toutes de validation : l'entrée échappe au contrôle de **recouvrement** (`config.cpp`), à l'avertissement « n'est pas une entrée de fonction » (`phase_validate.cpp`), et sa plage est déclarée **non vacante** pour la fusion (`IsVacant`) |
+| Interaction avec 0002-0010 | aucune des dix n'y touche. 0002 (branchements de compteur), 0003 et 0010 (classification à l'émission), 0004 (entrée au-dessus d'une boucle), 0007 et 0008 (chute et branchement conditionnel) opèrent toutes sur des nœuds de fonction, que le chunk soit marqué ou non |
+| Harnais et invariants | `b2_autofix` écrit déjà `parent` (champ accepté par `private_project.autofix_check`), et l'exemption du contrôle de recouvrement est ce qui permet de déclarer un parent couvrant ses chunks sans que le manifeste soit refusé |
+
+**Conséquence** : la voie 1 **n'est pas disponible telle quelle**. Marquer `parent` ne
+rattache rien ; il faut en plus que le chunk cesse de borner la marche de son parent, et que
+le parent soit déclaré sur toute l'étendue réelle. C'est un correctif de SDK, pas un réglage.
+
+### 11.7 La fuite de cadre, nommée [V]
+
+La zone que J3-14 délimite contient **une seule fonction réelle** : `0x8365B530-0x8365B7F8`,
+0x2C8 octets, un seul prologue (`stwu r1,-400(r1)`), et **trois** points de libération
+(`addi r1,r1,400`, en `0x8365B530`, `0x8365B660` et `0x8365B7B8`). Les amorces de pointeurs la
+découpent en **seize** morceaux, qui s'appellent en queue les uns les autres.
+
+Le morceau `0x8365B7B8` porte un `bdnz 0x8365b740`. `0x8365B740` n'est **pas** une entrée de
+fonction : c'est une adresse intérieure du morceau voisin. Le générateur juge donc la cible
+« hors fonction » et émet :
+
+    if (ctx.ctr.u32 != 0) { /* branch to 0x8365B740 outside function */ return; }
+
+**un retour muet**, sans l'épilogue et donc sans libérer les 400 octets. C'est la fuite
+mesurée au §11.4. Le module en porte **49** de cette forme, dont cinq dans les deux familles
+de la chaîne du plantage.
+
+Ce constat ferme une porte : **aucune émission locale ne peut corriger ce site**. On ne saute
+pas au milieu d'une autre fonction en C++, et la cible n'est pas une entrée de fonction, donc
+ni `goto` ni appel en queue ne sont possibles. Le seul remède fidèle est que les morceaux
+redeviennent **une** fonction — ce qui est exactement la voie 1, et ce qui la rend nécessaire
+plutôt que préférable.
+
+### 11.8 Ce qui reste ouvert
+
+Les trois colonnes sont tenues distinctes : **[V]** mesuré, **[H]** hypothèse, **[D]** reste à
+démontrer.
+
+| | État |
+|---|---|
+| Le pointeur nul de `sub_836601A8` et sa provenance | **[V]** : §11.4 et §11.7. La première rédaction de cette liste disait « le nul est un autre » et renvoyait au global `0x83AE14C0` ; c'était faux. Le nul vient de `r31` abîmé, et `r31` est abîmé parce qu'un cadre de pile de 400 octets n'est pas libéré |
+| Que le rattachement des morceaux à leur parent supprime ce point de mort | **[D]** : la cause est mesurée, le remède ne l'est pas encore |
+| Que les 49 retours muets du module soient tous de la même forme | **[H]** : la forme est établie sur un site, les 48 autres ne sont pas instruits un par un |
+| L'innocuité du correctif **0004** | **[D]** : son utilité reste démontrée (il a supprimé la boucle du démarrage), son innocuité non. Deux effets de bord lui sont imputés, dont un observé en exécution et corrigé |
+| Les **anomalies d'ordonnancement** | **[D]** : non exclues, même si ce point de mort est déterministe à 3 essais sur 3 |
+| Le coût en vitesse de G-5 | **[D]** : non mesuré |
+| Les sites fatals restants | **[V]** : **2** dans le code du module, et **4** messages du constructeur. La valeur « 1 site et 25 messages » d'une rédaction précédente était celle d'une génération antérieure à l'affinage des amorces |

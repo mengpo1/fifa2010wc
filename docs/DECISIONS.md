@@ -900,3 +900,45 @@ sont ceux-ci, dans l'ordre du mandat, chacun avec son état à l'ouverture.
 
 **Ce que ces arbitrages ne changent pas** : D-007, D-015 (O3), C-a hors G-5, G-3, G-4 (D-026),
 G-5 (D-027), M-1 (D-022). Aucune donnée propriétaire n'est modifiée ni publiée.
+
+## D-029 — Arbitrages J3-12 à J3-18, et dérogation locale G-6 à C-a
+
+**Statut** : validés par le porteur le 2026-12-02, dans le cadre de D-025. Numérotation de
+l'assistant, dérivée du mandat de reprise.
+
+| N° | Arbitrage | État |
+|---|---|---|
+| J3-12 | **Voie 1 retenue en priorité** : rattacher les blocs de code à leur fonction parente par le mécanisme de *chunks* de ReXGlue. Dérogation locale à C-a autorisée, **contrôlée, documentée, réversible** (G-6 ci-dessous) | ouvert |
+| J3-13 | Étudier l'implémentation réelle des chunks et du paramètre `parent` dans la version épinglée : cadre commun, branchements internes, registres, entrées indirectes, interactions 0002-0010, compatibilité harnais et invariants | **fait** : rapport §11.6. Verdict : `parent` ne rattache rien dans v0.11.0 |
+| J3-14 | Expérimentation bornée à `0x8365B530-0x8365B700`, état de référence reproductible, variantes A (actuelle), B (retrait ciblé des coupures injustifiées), C (rattachement au parent). Pas de retrait aveugle d'entrées nécessaires aux appels indirects. Vérification **dynamique** de `r1` et des non volatils, `r31` en particulier. Succès = chemin valide retrouvé **et** cadre libéré par le code d'origine | en cours ; §11.7 nomme la fuite |
+| J3-15 | Nouveau run B2 par le mécanisme existant, **sans réutilisation accidentelle** d'un run terminé ; aucun contrôle neutralisé ; prévenir le porteur quand le bureau doit être au repos | ouvert |
+| J3-16 | Généralisation **sur preuve seulement**, avec une méthode de classification des amorces : vraies fonctions, entrées multiples, blocs internes, épilogues partagés, îlots de données, cas indéterminés | ouvert |
+| J3-17 | Voie 2 en repli : elle doit **restaurer la sémantique du flot de contrôle d'origine**, non compenser une corruption de pile | ouvert |
+| J3-18 | Corriger les conclusions périmées du §11.7 et les incohérences numériques ; distinguer mesuré, hypothèse et à démontrer ; conserver la branche, la PR en brouillon et toutes les protections ; aucune fusion | **fait** : §11.8 et §11.9 du rapport, numérotation 11.4-11.8 remise continue |
+
+### Ce que l'étude a établi, et ce qu'elle impose
+
+Dans ReXGlue v0.11.0, `parent` **ne rattache rien** : chaque entrée de `[functions]` devient un
+nœud de fonction, un chunk est dans `known_functions`, donc il borne la marche de son parent,
+et `chunks_by_parent` n'est jamais relu. `parent` n'apporte que trois exemptions de validation,
+dont celle du contrôle de recouvrement — c'est elle qui rend la voie 1 *déclarable*.
+
+La voie 1 demande donc **un correctif de SDK** : qu'un chunk cesse de borner son parent, et que
+le parent soit déclaré sur son étendue réelle. Ce n'est pas un réglage de configuration.
+
+Et elle n'est pas une préférence : la fuite nommée au §11.7 est un `bdnz` vers une adresse
+**intérieure** d'un morceau voisin, qui n'est pas une entrée de fonction. Aucune émission
+locale ne peut la corriger — on ne saute pas au milieu d'une autre fonction en C++. Le seul
+remède fidèle est que les morceaux redeviennent une fonction.
+
+### G-6 — dérogation locale à C-a
+
+- **Objet** : dans la copie de test, déclarer `0x8365B530` sur son étendue réelle
+  (`end = 0x8365B7F8`) et marquer les quinze amorces intérieures `parent = 0x8365B530`.
+- **Portée** : cette seule zone, le temps de l'expérimentation J3-14.
+- **Ce qui n'est pas fait** : aucune amorce n'est supprimée — les entrées restent résolubles
+  pour un appel indirect, conformément à J3-14.
+- **Réversible** : `b2_autofix forget` sur les entrées ajoutées ; l'original de
+  `config/original/` n'est jamais touché, et la configuration du projet A n'est pas modifiée.
+- **Ce qui ne change pas** : C-a pour tout le reste, D-007, D-015 (O3), G-3, G-4 (D-026),
+  G-5 (D-027), M-1 (D-022). Aucune donnée propriétaire modifiée ni publiée.
