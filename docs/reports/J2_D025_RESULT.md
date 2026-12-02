@@ -537,3 +537,194 @@ Il n'a pas été employé : la frontière a cédé sans lui.
 | Les anomalies d'ordonnancement | **[D]** : hors cause sur cette frontière (§11.14), ouvertes ailleurs |
 | Le coût en vitesse de G-5 | **[D]** : non mesuré |
 | Xenia comme référence | **praticable, non employée** (§11.14) |
+
+## 12. Extension J4 — le jeu affiche ses menus, et ce que la mesure dit de l'état réel
+
+Mandat J4-01 à J4-10 (D-031). Les marques `[V]` (vérifié), `[H]` (hypothèse) et `[D]` (à
+démontrer) ont le même sens qu'en §11.
+
+### 12.1 Le jalon validé, et ce qu'il est [V]
+
+Le porteur a vu, sur son écran : **menu principal visible, commandes apparemment
+fonctionnelles, audio déformé, fluidité estimée à environ 10 images par seconde, message
+d'erreur concernant l'accès au stockage pour la sauvegarde**. C'est le premier affichage
+identifiable du jeu d'origine. Je n'ai pas regardé l'image et ne dois pas le faire : l'y faire
+entrer serait une donnée propriétaire (D-007).
+
+L'état exact est conservé avant toute modification, comme J4-01 l'exige : `tools/milestone.py`,
+jalon `j3-menu-2026-12-02` — commit `630d4c8`, le SDK épinglé avec ses onze correctifs et leurs
+empreintes, les deux binaires octet pour octet, les 740 fichiers générés, la configuration
+privée, et la course B2 d'origine. `verify` dit ce qui diffère, `restore` remet l'état en place
+en mettant le précédent de côté. 15 tests, dont un qui vérifie qu'aucun fichier du jeu n'est
+jamais copié.
+
+### 12.2 Trois sondes de fichiers qui ne sont pas des défauts [V]
+
+Le journal du jalon porte 23 `NtCreateFile failed`, dont sept fichiers audio
+`d:\audiodata\aemsdata\*.ast` et `crowdstreams.big`. L'hypothèse « fichiers AST manquants » du
+mandat §4 est **écartée** : aucun de ces chemins n'existe dans l'image extraite, pas plus que
+`d:\data9.big`, `d:\user.ini`, `d:\test.ini` ou `d:\BigFile_CheckpointA`. L'image porte
+`data0.big` à `data8.big` et leurs en-têtes ; le jeu sonde d'abord un fichier libre qui
+surchargerait l'archive, ne le trouve pas, et lit l'archive. Les codes le confirment :
+`0xc000003a` (chemin absent) pour le dossier `audiodata` qui n'existe pas, `0xc0000034` (nom
+absent) pour les fichiers dans un dossier qui existe.
+
+### 12.3 L'erreur de stockage : une zone de travail détruite que XAM garde [V]
+
+C'est une **utilisation après libération dans le SDK**, et c'est la cause racine du message vu
+par le porteur.
+
+`TitleState::CreateSubsystems` crée la zone de travail du titre à la taille par défaut
+(384 KiB), puis `CreateXAM` remet à XAM une **référence sur cet objet**. Plus tard,
+`InitializeProcess` lit l'en-tête `kXEXHeaderTitleWorkspaceSize` du titre — **2 MiB** ici —,
+constate une taille différente et appelle `CreateWorkspace`, qui **détruit** la première zone.
+`object_table_` est averti du changement ; XAM ne l'est pas, et conserve la référence morte pour
+toute la vie du titre.
+
+La trace ajoutée par 0013 le dit mot pour mot :
+
+```
+Workspace 0x5ad8571f9270 born at 0x2ffa1000, 0x60000 bytes
+Workspace replaced: 0x5ad8571f9270 of 0x60000 bytes by 0x5ad857217da0 of 0x200000 bytes
+Workspace 0x5ad8571f9270 dies, 0x0 of 0x60000 was held
+```
+
+puis, quand le titre demande 11 884 octets :
+
+```
+exception: SIGSEGV at librexkernel.so+0x19bfc2, fault address 0x31343360 (read)
+guest thread Main XThread, lr 0x831E63FC, r3 0x00000000, r4 0x00002E6C
+[sp+0x168] librexxam.so+0x74199        <- XamAlloc
+[sp+0x1d8] libwc2010_fifadllzf.so      <- le titre
+```
+
+L'adresse fautive n'est pas un pointeur : ce sont les octets de ce qui a repris le bloc libéré.
+
+**Ce que cela explique.** Le symptôme changeait d'une exécution à l'autre — six « no room for
+0x30 bytes » dans l'exécution validée, un refus de `0x2e6c` dans une autre, un `SIGSEGV` dans
+l'allocateur lui-même dans une troisième — parce que ce qui réoccupe la mémoire libérée diffère
+à chaque fois. Les hypothèses que j'avais formées avant de mesurer — zone trop petite, fuite de
+blocs, `XamFree` manquant — étaient **toutes fausses** : `XamFree` est implémenté,
+`XAMState::FreeHeap` est indexé sur l'adresse exacte donc ne peut pas avaler un bloc de la zone
+par erreur, et seuls `XamAlloc` et `XamAllocEx` prélèvent sur cette zone, donc tout bloc vivant
+appartient au titre.
+
+**L'allocateur est sain** [V]. `BestFitRangeAllocator`, éprouvé hors du moteur sur 200 000 pas
+d'allocation et de libération aléatoires, tient sa comptabilité exacte à chaque pas, refusionne
+ses plages libres en une seule et ressert la plage entière. Il ne refuse `0x2e6c` sur une zone
+de 384 KiB vide que lorsque l'objet interrogé n'est plus vivant.
+
+**Le correctif** (0016) donne à XAM un relais qui transmet à la zone *en vigueur*, de sorte
+qu'un remplacement lui est invisible ; et `CreateWorkspace` avertit désormais s'il remplace une
+zone qui porte encore des blocs — le titre y aurait des pointeurs. Deux tests le tiennent.
+Après correction, une exécution de 219 s : aucun refus, aucun plantage, arrêt par le minuteur.
+
+### 12.4 La performance, mesurée avant toute optimisation [V]
+
+Le mandat interdit d'optimiser sans mesurer et de présumer que G-5 est en cause. Voici ce que la
+machine du porteur dit, profil `perf` à 997 Hz sur l'exécution du jalon :
+
+| part des échantillons | fil | symbole |
+|---|---|---|
+| 31,60 % | RenderThread | `sub_82724130` — attente active invitée, huit `db16cyc` et `bdnz` |
+| 17,00 % | Main XThread | `pthread_mutex_unlock` |
+| 16,76 % | Main XThread | `pthread_mutex_trylock` |
+| 6,79 % | Main XThread | `__vdso_clock_gettime` |
+| 0,35 % | Main XThread | `Clock::QueryGuestTickCount` |
+| 0,34 % | Main XThread | `LockAndUpdateGuestClock` |
+
+Ce que cela établit :
+
+- **Le GPU n'est pas le goulot** : occupé 21 % du temps, médiane sur toute l'exécution.
+- **La journalisation répétitive ne coûte rien de mesurable** : aucun symbole de journalisation
+  n'apparaît dans le profil, alors que 28 560 des 28 739 lignes du journal sont un seul message.
+  C'était l'une des pistes du mandat ; elle est écartée par la mesure.
+- **G-5 n'est pas nommée** : son coût reste non mesuré, mais il n'est pas dominant. Les deux
+  postes dominants sont une fonction invitée et un verrou de l'hôte.
+- **41 % de tous les échantillons** étaient un seul mutex global pris et rendu autour d'une
+  lecture d'horloge, parce que le chemin de lecture **accumulait un état** : chaque lecteur
+  calculait les tops hôte écoulés depuis le lecteur précédent et réécrivait deux variables
+  globales. Le titre interroge sa base de temps par `KeQueryInterruptTime`, qui lit le compteur
+  *et* la fréquence : deux prises par appel, ce qui explique que la colonne `unlock` soit la plus
+  haute.
+
+**Le correctif** (0012) publie un instantané immuable — tops hôte, tops invité, rapport,
+fréquence, base, échelle — par un pointeur atomique ; une lecture devient un chargement et de
+l'arithmétique. Le mutex quitte le profil. **Trois essais contre trois**, mêmes conditions,
+même fenêtre de 80 s :
+
+| | essai 1 | essai 2 | essai 3 | médiane |
+|---|---|---|---|---|
+| sans 0012 | 44,6/s | 45,9/s | 47,7/s | **45,9/s** |
+| avec 0012 | 51,9/s | 51,9/s | 52,7/s | **51,9/s** |
+
+**+13 %**, sans recouvrement entre les deux groupes. La métrique est le débit de soumission de
+dessins, faute de mieux à ce moment-là. Un premier essai isolé avait suggéré +125 % : il était
+un artefact de la variance (une exécution sans correctif à 23,2/s). **Un seul essai ne prouve
+rien** ; c'est ce que la campagne a corrigé.
+
+### 12.5 Le jeu produit 61 images par seconde [V]
+
+La mesure manquait, et les deux voies externes ont échoué : la couche `VK_LAYER_MESA_overlay`
+n'écrit ses lignes qu'à la destruction de l'instance Vulkan, ce qu'un plantage ne fait jamais —
+six exécutions, six fichiers ne portant qu'un en-tête. Le correctif 0015 compte donc les paquets
+*swap* du titre, c'est-à-dire les images qu'il remet, et imprime une ligne par seconde :
+
+```
+frames: 61 in 1.00s, 61.0 a second, frame time median 16.5 ms, p95 17.4 ms, worst 17.6 ms
+```
+
+Tenu sur 197 secondes consécutives. **Le titre produit donc 60 images par seconde avec des temps
+de trame réguliers**, là où le porteur en estime dix à l'œil. L'écart n'est pas expliqué [D].
+Deux lectures restent ouvertes : l'animation du menu avance au rythme de la logique du jeu, et
+le fil principal passe son temps dans une attente active ; ou la présentation à l'écran ne suit
+pas. La première est cohérente avec le profil — `Job Manager` passe de 6,3 s à 12,9 s de temps
+CPU quand 0012 accélère le fil principal — mais rien ne la démontre encore.
+
+### 12.6 Les 12 608 (ici 28 560) constantes de texture invalides [V]/[H]
+
+Deux constantes expliquent la totalité du volume, et décodées champ par champ elles sont
+**cohérentes partout sauf sur leurs deux bits de type** :
+
+| dwords | contenu décodé |
+|---|---|
+| `0802D800 0F0D9086 001FE3FF 00A80C14 00000003 00000A01` | 2D linéaire 1024×256, `k_8_8_8_8`, pas 1024, base `0x0F0D9000`, clamp bordure |
+| `0800D800 1331F052 003FE3FF 00A80D10 00000003 00000A01` | 2D linéaire 1024×512, `k_DXT1`, pas 1024, base `0x13318000` |
+
+Un pas qui égale la largeur, deux fois, n'est pas ce à quoi ressemble un registre périmé ou à
+moitié écrit : ces mots ont été écrits exprès. L'hypothèse « notre écriture de registre perd les
+bits de type » est d'ailleurs réfutée par le fait que le menu s'affiche, donc que d'autres
+constantes sont valides.
+
+Le correctif 0014 nomme le **créneau**, que le message taisait, et garde une ligne par couple
+(créneau, constante) au lieu d'une par dessin — la première, puis à 64, à 4096 et toutes les
+65 536, chaque ligne portant le compte courant. Aucun fait n'est perdu et rien n'est masqué : ce
+n'est pas le réglage `allow_invalid_fetch_constants`, qui supprimerait le contrôle, et ce n'est
+pas fait pour la vitesse, puisque la mesure dit que ces lignes ne coûtent rien. Premier
+résultat : la constante `k_DXT1` est au **créneau 0**, et le second site d'appel — celui qui
+interroge le créneau 0 hors de la boucle de liaison — la voit aussi.
+
+Conséquence sur le rendu : la clé reste invalide, la liaison est remise à zéro, la texture n'est
+donc **pas liée** ; le dessin a lieu sans elle. Si cela se voit à l'écran, seul le porteur peut
+le dire — c'est une des questions de la prochaine validation visuelle.
+
+### 12.7 L'audio [H]
+
+Le fil `RwAudioCore Dac` consomme 4 % d'un cœur, `SDLAudioP15` 0,2 %. Un seul avertissement
+XMA sur toute l'exécution : `XMA: Write to unknown register (0601) value 00000002`, écrit une
+fois puis ignoré. L'hypothèse des fichiers AST manquants est écartée (§12.2). La question du
+mandat — la déformation dépend-elle des performances ou non — demande une écoute humaine sur le
+binaire corrigé : c'est la seconde question de la prochaine validation visuelle.
+
+### 12.8 Ce que J4 laisse ouvert
+
+- [D] L'écart entre 61 images produites et dix perçues.
+- [D] Le verrou tournant invité de `sub_82724130`, 31,6 % des échantillons : le fil de rendu
+  attend un verrou, et le repli `db16cyc` ne produit aucun code hôte, donc il interroge ce
+  verrou bien plus souvent que la console. Correction possible, non engagée : traduire
+  `db16cyc` par une pause réelle. Elle exige une régénération du code.
+- [D] Le coût de G-5, toujours non mesuré.
+- [H] La cause de la déformation audio.
+- [D] Ce que valent à l'écran les dessins sans texture liée.
+- Le chemin vers le premier match jouable n'est pas encore exploré : ni sélection d'équipes, ni
+  chargement, ni moteur.
