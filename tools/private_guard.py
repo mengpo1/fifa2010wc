@@ -343,13 +343,17 @@ MOUNTINFO_ESCAPES = (("\\040", " "), ("\\011", "\t"), ("\\012", "\n"),
 
 
 def submounts(tops, mountinfo="/proc/self/mountinfo"):
-    """The mount points strictly inside one of `tops`, from the kernel's mount table.
+    """The folders mounted strictly inside one of `tops`, from the kernel's mount table.
 
     changed_since does not cross a file system: a folder under a watched place that is on
     another one is not searched with that place, which makes the check incomplete unless the
     folder is itself a watched place (review R-31-1). Reading the mount table finds them all,
     so that they are searched rather than reported as not searched. The requirement does not
     move: each one becomes a watched place, and one that cannot be read is still a finding.
+
+    Only folders: a file of its own file system, which a home folder built from a store has
+    plenty of, is walked with its parent whatever its device, so it needs no watched place of
+    its own -- and the postflight asks a watched place to be a folder.
 
     Returns the canonical paths, sorted, without the tops themselves. An unreadable mount
     table yields nothing, and the places then report themselves as not searched, as before."""
@@ -368,7 +372,7 @@ def submounts(tops, mountinfo="/proc/self/mountinfo"):
         for escape, character in MOUNTINFO_ESCAPES:
             point = point.replace(escape, character)
         point = canonical(point)
-        if any(point != top and within(point, top) for top in wanted):
+        if any(point != top and within(point, top) for top in wanted) and os.path.isdir(point):
             found.add(point)
     return sorted(found)
 
