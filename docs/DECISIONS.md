@@ -970,3 +970,47 @@ continu, une seule erreur GPU — à la terminaison — et aucune ligne critique
 Ce qui reste à établir est **ce que l'écran montre**. Je ne dois pas regarder l'image du jeu,
 même localement : ce serait faire entrer une donnée propriétaire dans le modèle (D-007). Cette
 observation revient au porteur.
+
+## D-031 — Validation humaine du jalon J3, et arbitrages J4-01 à J4-10
+
+**Statut** : jalon **J3 validé par le porteur** le 2026-12-02, sur observation directe de
+l'écran. Arbitrages validés le même jour, dans le cadre de D-025. Numérotation de l'assistant,
+dérivée du mandat.
+
+### La validation, telle que le porteur l'a rapportée
+
+- **Menu principal visible.**
+- **Commandes apparemment fonctionnelles.**
+- Audio **déformé**.
+- Fluidité estimée à **environ 10 images par seconde**.
+- **Message d'erreur** concernant l'accès au stockage pour la sauvegarde.
+
+C'est la première observation visuelle du jeu d'origine depuis le début du portage. Elle est
+rapportée telle quelle : l'assistant n'a pas regardé l'image et ne doit pas la regarder — faire
+entrer l'image du jeu dans le modèle serait une donnée propriétaire (D-007).
+
+**Ce que la validation ne clôt pas** : les défauts de stockage, d'audio et de performance ne
+sont **pas** tenus pour résolus (J4-01).
+
+### Ce que l'essai validé a aussi montré, mesuré après coup
+
+L'exécution a duré **6 min 23 s** puis s'est arrêtée sur un `SIGSEGV` : lecture à l'adresse
+invitée `0`, fil principal, `r3 = 0`, dans `sub_83036F90 +0x78`. Dans la minute qui précède,
+**six** avertissements `XamAlloc: the title workspace has no room for 0x30 bytes`. Hypothèse de
+travail, à démontrer : la zone de travail du titre s'épuise, `XamAlloc` rend un pointeur nul, le
+jeu ne le vérifie pas — et c'est le même épuisement qui produit le message de stockage que le
+porteur a vu. `XamFree` est implémenté et libère bien cette zone, donc la cause n'est pas une
+libération absente du SDK.
+
+| N° | Arbitrage | État |
+|---|---|---|
+| J4-01 | **Préserver** le binaire fonctionnel, son empreinte, sa configuration, sa version du SDK et les sorties B2 ; point de référence **reproductible et réversible** avant toute modification ; défauts non tenus pour résolus | **fait** : `tools/milestone.py`, jalon `j3-menu-2026-12-02` (commit `630d4c8`, SDK épinglé, 11 correctifs, binaires `fb99a4fc…`, 740 fichiers générés, configuration privée), 15 tests, `restore` met l'état précédent de côté au lieu de l'écraser |
+| J4-02 | Diagnostiquer le message de stockage : services XAM, profils, sélection de périphérique, volumes virtuels, chemins de sauvegarde, droits, fonctions non ou partiellement implémentées | en cours |
+| J4-03 | **Ne jamais simuler** une réussite de sauvegarde ; les sauvegardes restent dans le dossier privé, indépendantes des données d'origine | tenu |
+| J4-04 | Aller jusqu'au **premier match jouable** : choisir deux équipes, charger, jouer ; relever les obstacles des menus, des chargements et du moteur ; prévoir des validations humaines intermédiaires | ouvert |
+| J4-05 | Trouver la cause réelle de la **déformation audio** : décodage XMA, fréquences, canaux, tampons, synchronisation, fichiers AST manquants ; dire si elle dépend des performances ou non | ouvert |
+| J4-06 | **Référence de performance mesurée** sur la machine du porteur : images par seconde et temps de trame, CPU par fil, GPU, attentes, appels graphiques, coût de la journalisation répétitive, coût éventuel de G-5, points chauds | ouvert |
+| J4-07 | **Ne pas présumer** que G-5 est responsable ; aucune optimisation architecturale majeure sans mesure | tenu |
+| J4-08 | Analyser les **12 608 signalements** de constante de texture invalide : origine, fréquence réelle, conséquences ; **ne pas masquer** les avertissements pour gagner de la vitesse | ouvert |
+| J4-09 | Poursuivre chunks, retours muets et corruptions de registres **quand ils affectent des chemins exécutés** ; relectures contradictoires et tests de non-régression | ouvert, permanent |
+| J4-10 | Gouvernance : harnais, données d'origine intactes, données privées hors du dépôt, périmètre juridique, commits publiés, PR 43 en brouillon, **aucune fusion sur `main`** | tenu, permanent |

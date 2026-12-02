@@ -22,15 +22,15 @@
 
 ## 2. Jalons
 
-| Jalon | Objectif | Dépend de | Données du jeu requises |
-|---|---|---|---|
-| **J0** | Décisions préalables et identification de l'ISO | — | Lecture des en-têtes en clair et empreintes uniquement |
-| **J1** | Chaîne de compilation Linux et NixOS (SDK, outils, tests), sans le jeu | D-009, D-011 | Aucune |
-| **J2** | Projet portable : génération de code et édition de liens de l'exécutable Linux | J0, J1, **D-008** | XEX |
-| **J3** | Démarrage jusqu'à l'écran-titre sous Vulkan | J2 | Jeu complet |
-| **J4** | **Premier match jouable** (critères §4) | J3 | Jeu complet |
-| **J5** | Stabilisation Linux : tous les modes, 60 i/s, sauvegardes, paquet Nix | J4 | Jeu complet |
-| **J6** | macOS ARM64 (plateforme secondaire) | J5 | Jeu complet |
+| Jalon | Objectif | Dépend de | Données du jeu requises | État |
+|---|---|---|---|---|
+| **J0** | Décisions préalables et identification de l'ISO | — | Lecture des en-têtes en clair et empreintes uniquement | atteint le 2026-11-22 |
+| **J1** | Chaîne de compilation Linux et NixOS (SDK, outils, tests), sans le jeu | D-009, D-011 | Aucune | atteint |
+| **J2** | Projet portable : génération de code et édition de liens de l'exécutable Linux | J0, J1, **D-008** | XEX | atteint |
+| **J3** | Démarrage jusqu'à l'écran-titre sous Vulkan | J2 | Jeu complet | **atteint le 2026-12-02**, validé par le porteur à l'écran (D-031) : menu principal visible, commandes fonctionnelles. Réserves ouvertes : audio déformé, ~10 i/s, erreur de stockage |
+| **J4** | **Premier match jouable** (critères §4) | J3 | Jeu complet | **en cours depuis le 2026-12-02**, objectif prioritaire (D-031) |
+| **J5** | Stabilisation Linux : tous les modes, 60 i/s, sauvegardes, paquet Nix | J4 | Jeu complet | — |
+| **J6** | macOS ARM64 (plateforme secondaire) | J5 | Jeu complet | — |
 
 ### J0 — Décisions préalables et identification de l'ISO (aucun code)
 
