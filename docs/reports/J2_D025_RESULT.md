@@ -790,3 +790,177 @@ unités de 100 ns et pas absurdement plus.
 - [D] Ce que valent à l'écran les dessins sans texture liée.
 - Le chemin vers le premier match jouable n'est pas encore exploré : ni sélection d'équipes, ni
   chargement, ni moteur.
+
+## 13. Le stockage, établi appel par appel (D-032, B)
+
+### 13.1 L'ordre réel, mesuré à la milliseconde [V]
+
+La trace d'entrée des appels de contenu (0019 amendé) lève l'ambiguïté que la trace de sortie
+laissait : la sortie est écrite par le fil différé, l'entrée par le fil du titre. Neuvième
+fenêtre d'essai, correctifs 0019 et 0020 actifs :
+
+| instant | fil | fait |
+|---|---|---|
+| `.225` | titre | `no mount covers 'rmcsave:'` puis `NtCreateFile 'rmcsave:\' -> 0xc0000034` |
+| `.244` | titre | **entrée** dans `XamContentCreateEx`, racine `rmcsave`, drapeaux `0x33`, conteneur `WCSettings0 20261202205141`, type `0x1`, **avec** structure overlapped |
+| `.244` | différé | `content root 'rmcsave:' linked to \Device\Content\1\` |
+| `.244` | différé | sortie : disposition **2 (ouverture)**, résultat **`0x00000000`** |
+| `.325` | titre | `XamContentClose('rmcsave')` → `0x00000000` |
+| ~`.33`–`.41` | titre | `SIGSEGV`, lecture de l'adresse invitée 0 dans `sub_83036F90 +0x78` |
+
+**Trois conclusions que cet ordre impose :**
+
+1. **L'échec d'ouverture n'est pas la cause.** Il précède de 19 ms la *demande* du titre : à cet
+   instant, rien ne pouvait être monté, et aucune implémentation ne le pouvait. C'est une
+   **sonde** : le titre regarde si le volume est déjà là. Son échec est le comportement attendu.
+2. **La chaîne de stockage du SDK fonctionne.** `XamContentCreateEx` ouvre le conteneur que le
+   jeu a écrit la veille, monte le volume et rend **succès**. Avec 0020, le montage tombe dans
+   **la même milliseconde** que l'entrée de l'appel ; sans lui, 115 ms plus tard.
+3. **Le plantage survient après une création *et* une fermeture réussies.** Il n'est donc pas
+   expliqué par le stockage, et 0020 ne pouvait pas le corriger — ce que le porteur avait
+   anticipé.
+
+### 13.2 Codes de retour, structure overlapped, événements [V] pour le SDK, [D] pour le titre
+
+- **Retour immédiat** : `CreateAndMountContent` rend `X_ERROR_IO_PENDING` (`0x000003E5`) dès
+  qu'une structure overlapped est fournie — c'est le cas ici (« overlapped yes »).
+- **Retour différé** : `0x00000000`, écrit par le fil différé.
+- **Structure overlapped** : `CompleteDeferred` écrit `result = IO_PENDING` **avant** de mettre
+  le travail en file, et pose le `context` sur le fil appelant. À la complétion,
+  `CompleteOverlappedEx` écrit `extended_error`, puis `length`, puis **`result` en dernier** —
+  l'ordre correct pour un titre qui scrute `result`, et sous barrière de publication.
+- **Événement** : si le titre a posé un handle d'événement dans la structure, il est **signalé**
+  après l'écriture des champs. **Si** le titre en a posé un : la trace actuelle ne dit pas encore
+  ce que contenaient ces champs. [D]
+- **Routine de complétion** : si elle est présente, une APC est déposée sur le fil qui a fait la
+  demande. Même réserve : non observé ici. [D]
+
+### 13.3 Les trois comportements, distingués
+
+| | Xbox 360 | SDK ReXGlue v0.11.0 | Titre recompilé, observé |
+|---|---|---|---|
+| Sonde d'un volume non monté | échoue | échoue (`0xc0000034`) | échoue, et le titre continue — attendu |
+| `XamContentCreateEx` avec overlapped | rend `ERROR_IO_PENDING`, opération en arrière-plan, achèvement en quelques ms | rend `IO_PENDING`, travail différé ; **dormait 100 ms** avant de travailler, désormais 0 par défaut | demande, puis ferme 81 ms plus tard |
+| Montage de la racine | le volume devient ouvrable à l'achèvement | idem, `Link("rmcsave:")` ; tracé | tracé, **même milliseconde** |
+| `XamContentOpenFile` | ouvre un fichier **dans** un paquet de contenu et rend un handle | **non implémenté** : rend `FILE_NOT_FOUND` quoi qu'on lui demande | **jamais appelé** — aucune ligne de trace sur les deux fenêtres où la trace était active |
+| Fermeture | démonte la racine, invalide les handles ouverts | idem (`CloseOpenedFilesFromContent`, `Unlink`) | appelée, rend succès |
+
+**Conséquence pour `XamContentOpenFile`** : son implémentation n'est **pas** sur le chemin
+critique de ce titre. Elle reste une lacune réelle du SDK, à combler le jour où un titre
+l'appelle, et ce n'est pas celui-ci.
+
+### 13.4 Le pointeur nul, et ce qu'il n'est pas [V]/[H]
+
+Le site d'appel, lu dans le code généré, est `sub_83038050` :
+
+```
+bl 0x828334c8        ; sauvegarde r28-r31 et lr
+stwu r1,-128(r1)
+mr  r28,r3           ; r28 = argument
+addi r30,r28,4 ; addi r29,r28,20
+... bl 0x82ffa5e0 (deux fois) ... bl 0x83035c50 ...
+mr r4,r31 ; mr r3,r29 ; bl 0x83036f90   ; retour en 0x830380A8
+```
+
+Donc l'appelé reçoit `r3 = r28 + 20`. Au plantage : **`r3 = 0`, `r29 = 0`, `r30 = 0`**, et
+`r31 = r4 = 0x7018D884` (une adresse de pile, cohérente avec l'argument attendu). Un `r3` nul
+exige `r28 + 20 == 0` : **r28/r29/r30 ont été perdus entre la sauvegarde du prologue et
+l'appel**, c'est-à-dire par un appelé qui ne restaure pas un registre non volatil. C'est la
+**famille de défauts de J3**, non le stockage. [H] quant au site exact.
+
+Un indice dans cette direction, trouvé statiquement : `sub_82FFA5E0` — appelée deux fois sur ce
+chemin — est une **fonction coupée en deux** par une amorce. Ses douze instructions couvrent
+exactement son étendue et courent dans `sub_82FFA610`, qui porte la libération du cadre, la
+restauration de `lr` et celle de `r31`. Le correctif 0007 rattrape cette coupure par un saut en
+queue, donc l'épilogue s'exécute ; mais c'est exactement la forme qui, ailleurs, a fait perdre
+des registres. Les deux autres appelés (`sub_83035C50`, `sub_83036F90`) ont un prologue et
+n'écrivent ni `r28` ni `r29` dans leur propre corps — un appelé transitif reste possible.
+
+**Ce qui manque pour conclure** : une exécution instrumentée relevant `r28`/`r29` autour des
+trois appels de `sub_83038050`, et les champs de la structure overlapped que le titre fournit.
+Cette instrumentation est écrite mais **non construite** : l'essai utilisateur en cours interdit
+toute reconstruction.
+
+### 13.5 Ce que la résolution devra démontrer
+
+Le porteur l'a fixé : un **test de régression**, et la **création, la lecture et la persistance
+effective** d'une sauvegarde. État actuel : deux conteneurs existent sur le disque, écrits par le
+jeu les 2026-12-02 à 20:27:36 et 20:51:41, dans le dossier privé — **la persistance côté disque
+est donc observée** ; la **lecture par le jeu n'est pas validée**, et aucun conteneur neuf n'a
+été écrit pendant les essais du 2026-12-03.
+
+## 14. Les quatre réserves de la relecture indépendante (D-032, C)
+
+Verdict, preuve, correctif. Les correctifs R1 à R3 touchent des **tests** ; ils sont écrits mais
+**pas encore compilés** : l'essai utilisateur en cours interdit toute reconstruction, et une
+assertion non exécutée n'est pas une assertion vérifiée.
+
+### R1 — 0020, seuil de 60 ms dans le test [fondée]
+
+**Verdict : fondée.** Le test affirmait `durée < 60 ms` sur le cas sans attente. Rien ne borne
+l'ordonnancement du fil de dépêche sur une machine chargée : la mesure échouerait pour une raison
+étrangère au changement. C'est un seuil absolu là où le réglage ne contrôle qu'une **différence**.
+
+**Preuve** : par construction. La durée mesurée comprend la mise en file, le réveil du fil de
+dépêche, l'exécution du travail et la boucle d'attente du test ; aucune de ces étapes n'est bornée
+par le réglage. Les mesures de l'essai le montrent d'ailleurs du côté du jeu : le montage tombe à
+1 ms dans une fenêtre et dans la même milliseconde dans une autre — le même code, deux durées.
+
+**Correctif minimal** : n'affirmer que ce que le réglage contrôle. Une attente de 150 ms ne peut
+pas s'achever en moins de 100 ms (`slow >= 100`), et le défaut la bat d'au moins 100 ms
+(`fast + 100 <= slow`). Les deux mesures portent le même bruit d'ordonnancement, ce qui rend la
+différence sûre. Le seuil absolu disparaît.
+
+### R2 — 0020, course entre la complétion et l'assertion `IO_PENDING` [fondée]
+
+**Verdict : fondée.** Sans attente, le fil de dépêche peut achever le travail entre le retour de
+`CompleteDeferred` et la ligne suivante du test. L'assertion `result == IO_PENDING` était donc
+chanceuse, et d'autant plus fragile que 0020 supprime précisément le délai qui la protégeait.
+
+**Preuve** : par construction, et c'est le même raisonnement que celui qui a fait tomber le test
+de 0012 — une fenêtre de quelques microsecondes entre deux instructions du fil de test, qu'aucune
+synchronisation ne fermait.
+
+**Correctif minimal** : rendre l'observation déterministe plutôt que rapide. Le travail différé
+est retenu dans une **barrière que le test ouvre lui-même** : le test attend que le travail soit
+*entré*, vérifie alors `IO_PENDING`, puis libère. La propriété affirmée est exactement celle dont
+un titre dépend — le résultat reste `IO_PENDING` jusqu'à ce que le travail ait tourné.
+
+### R3 — 0012, le chevauchement n'était pas démontré [fondée]
+
+**Verdict : fondée.** Le protocole corrigé garantissait au moins une lecture par fil, donc
+l'absence d'exécution vide, mais pas que la moindre lecture ait eu lieu **pendant** une
+reconfiguration : un lecteur pouvait lire une fois avant la première écriture et une fois après la
+dernière.
+
+**Preuve** : par construction, et la trajectoire de ce test la rend crédible — sa première version
+passait en ne testant presque rien (un tour descendu à quatre lectures).
+
+**Correctif minimal** : le rédacteur ne s'arrête plus à un nombre d'écritures. Il reconfigure
+jusqu'à ce que **chaque lecteur ait lu au moins deux fois** *et* que les lecteurs aient **vu la
+fréquence changer sous eux**, avec une échéance de 5 s. Le test affirme les deux. Le chevauchement
+devient un fait de l'exécution.
+
+### R4 — 0012, croissance du nombre de `ClockAnchor` [fondée, bornée, documentée]
+
+**Verdict : fondée comme devoir de documentation ; la consigne de ne pas introduire de libération
+est juste** — libérer un ancrage qu'un lecteur détient encore rétablirait exactement
+l'utilisation après libération que ce fichier évite.
+
+**Preuve, comptée et vérifiable** (`grep` sur les quatre mutateurs dans tout le SDK) :
+
+- un ancrage à la première lecture de l'horloge ;
+- un par appel à l'un des quatre mutateurs ;
+- les **seuls** appelants de ces mutateurs dans le SDK sont trois lignes de
+  `TitleState::CreateSubsystems`, exécutées **une fois par lancement de titre** ;
+- `Clock::SetGuestSystemTime` n'a **aucun appelant** ;
+- `NtSetSystemTime`, le seul export par lequel un titre pourrait atteindre l'horloge, est une
+  **souche**.
+
+Donc **quatre ancrages, environ 224 octets, par lancement de titre**, trois de plus par relance
+dans le même processus, et **rien de ce que fait l'invité n'en ajoute**. Le seul endroit où le
+nombre croît est le binaire de test du SDK, où le test de concurrence reconfigure l'horloge
+quelques milliers de fois : environ 290 Ko pour la vie de ce processus. C'est le pire cas mesuré,
+et c'est un test.
+
+**Correctif : aucun.** La borne est documentée dans le code et ici. Aucune libération introduite.
