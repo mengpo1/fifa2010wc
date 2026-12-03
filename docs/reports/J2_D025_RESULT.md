@@ -2913,3 +2913,26 @@ Aucune donnée originale n'est touchée, aucune régénération n'a eu lieu, et 
 restaurables. Revenir à l'état validé G-8 se fait par
 `python3 -I tools/milestone.py restore --name j4-g8-match-2026-12-03 --confirm`, qui remet la
 configuration, l'arbre généré et les binaires validés, sans reconstruction.
+
+### 34.4 La donnée non initialisée, examinée statiquement
+
+`GetRuntimeSettings().scribble_heap` vaut **`false`** par défaut
+(`include/rex/kernel/runtime_settings.h:29`) et n'est pas activé par notre configuration. La
+mémoire invitée fraîche est donc ce que donne une page anonyme sous Linux, c'est-à-dire **zéro**,
+ce qui est aussi ce que donne un noyau de console qui efface. Aucune divergence.
+
+Et même activé, le motif de remplissage est `0xCD` : `0xCDCDCDCD` lu comme un flottant vaut
+**−4,31×10⁸**, un nombre **fini**. Aucun remplissage du SDK ne produit un NaN. Aucun `memset` à
+`0xFF` n'existe dans le noyau ni dans la base.
+
+**Conséquence logique, qui déplace la question.** Une donnée non écrite vaut zéro ici comme
+là-bas ; un vecteur de longueur nulle donne `vrsqrtefp(0) = +∞` sur les deux machines, et
+`0 × ∞ = NaN` sur les deux. **La production du NaN est donc probablement de l'arithmétique
+fidèle.** Ce qui diffère n'est pas le calcul : c'est qu'une étape antérieure n'a pas produit la
+donnée. Le défaut à chercher est en amont du calcul flottant — un chemin de contrôle qui ne
+s'exécute pas, ou un registre qui ne porte pas ce qu'il devrait — et non dans la recompilation des
+instructions, que le §32 a par ailleurs lavée de tout soupçon sur ce point.
+
+C'est la raison pour laquelle le correctif 0031 ne cherche pas seulement *si* les valeurs sont
+déjà invalides, mais **quelles plages** les portent et **quand** elles le deviennent pour la
+première fois : c'est l'instant de la première apparition qui désignera l'étape manquante.
