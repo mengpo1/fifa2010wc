@@ -1910,3 +1910,139 @@ deux correctifs ajoutés ne mesurent. La mesure demande un essai du porteur qui 
 match, puisque l'injection clavier n'atteint pas le titre (une manette physique occupe
 l'utilisateur 0) et que chaque reconstruction coûte un retour au match : c'est pourquoi les deux
 instruments sont dans **une seule** construction.
+
+## 23. Les joueurs absents : ce que 0022 et 0023 ont mesuré dans le match (mandat du 3 décembre)
+
+Essai du porteur du 3 décembre, run `j407-census-153209Z`, match atteint vers 16:40 et laissé
+tourner sans intervention. Mesures lues sur le processus vivant.
+
+### 23.1 Tout ce que le titre émet atteint le GPU
+
+| Sortie de `IssueDraw` | Dans le match stable | Ailleurs dans la session |
+|---|---|---|
+| **soumis** | **41 228/s, soit 675 par trame** | — |
+| pas de surface (`surface_pitch == 0`) | 0 | 0 |
+| rastérisation non faite | 0 | 24 dessins, une fois, à 16:32:30 |
+| rastérisation retirée | 0 | 0 |
+| zéro sommet après primitives | 0 | 0 |
+| pipeline provisoire | 0 | 18 fenêtres entre 16:32:30 et **16:39:17**, de 1 à 122 dessins |
+| échec bruyant | 0 | 0 |
+
+Mon correctif n'imprime que les sorties non nulles ; seule `submitted` apparaît pendant le match.
+Les abandons sur pipeline provisoire sont tous **antérieurs à 16:39:17**, pendant le chargement,
+quand les shaders se compilent encore. **Dans le match, aucun dessin n'est abandonné.**
+
+*Précision que je dois à l'exactitude* : j'ai d'abord écrit « les cinq sorties sont à zéro » sans
+réserve. C'est vrai du match ; ce n'est pas vrai de la session entière, où 24 + 335 dessins
+sortent par deux de ces chemins pendant le démarrage et le chargement.
+
+### 23.2 La géométrie est là, à l'échelle d'un personnage
+
+Les 675 dessins d'une trame, par compte d'index invité :
+
+| Index par dessin | 0 | 1-15 | 16-63 | 64-255 | 256-1k | 1k-4k | 4k-16k | 16k+ |
+|---|---|---|---|---|---|---|---|---|
+| Dessins par trame | 0 | 134 | 10 | 20 | **247** | **179** | **77** | 10 |
+
+Et par couple de shaders, des familles de **25, 36, 46 et 54 dessins** portant de 540 à 4 334
+index chacun. Ce ne sont pas des dessins d'interface : c'est de la géométrie de la taille d'un
+maillage de personnage, et elle est soumise.
+
+Je ne dis pas pour autant que ce sont les joueurs. Ces familles peuvent être des pans de
+tribunes, des panneaux publicitaires ou du décor. Le recensement compte, il ne nomme pas.
+
+### 23.3 Les données de sommet sont lues correctement
+
+Une constante de sommet de type invalide fait **refuser** le dessin par `IssueDraw`, avec un
+avertissement. Le journal n'en contient **aucun** sur toute la session. La perte des deux bits de
+type, bien réelle sur les constantes de **texture**, n'atteint donc pas les constantes de
+**sommet** : les sommets sont lus où il faut.
+
+Volume exact des constantes de texture invalides dans ce run, calculé sur les compteurs cumulés
+et leur durée : **environ 23 lectures de texture non liée par trame** (en dédoublonnant les deux
+sites d'appel qui rapportent le même événement sous les slots 0 et -1), sur 675 dessins.
+
+### 23.4 L'état de transformation ne change pas, et il y en a très peu
+
+| Mesure | Menus | Match |
+|---|---|---|
+| Jeux de constantes distincts par trame (c0 à c15) | 1 à 2 | **exactement 20** |
+| Trames dont le jeu dominant est identique à la précédente | 59/60 | **60/61** |
+| Quatre premiers flottants du jeu dominant | 1 0 0 0 | **178,71567  4343,3467  -10348,042  0** |
+| Dessins partageant ce jeu dominant | 31 sur 31 | 250 sur 688 |
+
+Le jeu dominant est **inchangé d'une trame à l'autre** pendant des minutes, et ses valeurs sont
+identiques à la septième décimale. Ce que cela établit : la caméra et l'état de passe ne bougent
+pas. Ce que cela n'établit pas : où est la caméra. Je ne sais pas quelle constante ce titre
+emploie pour sa matrice de vue, et je ne vais pas le deviner.
+
+**Vingt** jeux distincts pour 675 dessins est peu. Une scène où vingt-deux joueurs portent chacun
+leur transformation propre dans les premières constantes en montrerait davantage. L'explication
+la plus simple est que ces soixante-quatre constantes portent l'état de *passe* (ombres, reflets,
+passe principale) et non la transformation par objet — auquel cas 20 passes est tout à fait
+normal, et **l'instrument regarde au mauvais endroit**.
+
+### 23.5 La fonction la plus chaude du match a un seul appelant, et un compte fixe
+
+| Mesure | Valeur |
+|---|---|
+| Appels de `sub_826C09F0` | 507 780 par seconde, **répétés à l'identique** seconde après seconde |
+| Appelants distincts | **un seul**, `0x826c1518` |
+| Par trame | 8 463 exactement |
+
+`0x826c1518` tombe dans `sub_826C13E8 +304`. Le corps généré de cette fonction construit un plan
+normalisé à partir de trois points : deux soustractions de vecteurs, un produit vectoriel par
+permutations, puis une racine carrée inverse affinée deux fois par Newton.
+
+**Lecture** : un compte parfaitement fixe, trame après trame, est la signature du parcours d'une
+structure *statique* — une géométrie de collision, par exemple — et non d'une simulation dont
+l'état évolue. Ces 511 000 appels par seconde ne démontrent donc **pas** la présence des joueurs
+dans la simulation. C'est une correction de ma propre lecture du §21 : j'y présentais ce débit
+comme « la simulation du match ».
+
+### 23.6 Les dessins par trame, régime par régime, sur deux runs
+
+| Phase | Run `g8-input-144635Z` | Run `j407-census-153209Z` |
+|---|---|---|
+| Menus | 28 à 57 | 28 à 57 |
+| Chargement | jusqu'à 2 368 | jusqu'à ~2 400 |
+| Match, tenu | **703,5** pendant 24 min | **687,5 à 687,7** pendant 30 min |
+
+Deux runs indépendants, même signature : un compte invariant à la décimale. Le titre soumet la
+même liste de dessins à chaque trame.
+
+### 23.7 Ce qui reste, et l'instrument qui le tranche
+
+Les deux lectures encore debout :
+
+- **les joueurs ne sont pas dans le flux de dessin** (pas d'instanciation, entités non
+  initialisées, ou engagement bloqué) ;
+- **les joueurs y sont et ne produisent rien de visible**.
+
+Ce qui n'a pas encore été regardé : le **bloc complet des constantes flottantes de sommet**. Une
+transformation de peau ne vit pas dans les soixante-quatre premières constantes mais au-dessus,
+et deux formes de ce bloc rendent une géométrie soumise invisible sans rien changer aux comptes
+mesurés — un bloc de zéros, qui replie tous les sommets d'un maillage sur un point, et un bloc
+non fini, dont le GPU élimine purement les triangles.
+
+**Correctif 0024** examine ce bloc entier — 256 constantes, 1 024 mots — pour chaque dessin
+soumis, par tests entiers seulement : combien de mots sont nuls, combien portent un exposant
+plein, et le plus grand exposant parmi les autres ; les trois totaux sont sommés **par couple de
+shaders**. Aucune arithmétique flottante n'est faite sur les valeurs du titre et aucune n'est
+imprimée : ce qui sort est trois comptes et un exposant par famille de dessins. La borne de 0023
+passe de 24 à 64 couples, puisque le match l'a dépassée de 335 dessins par trame — et le
+correctif l'avait dit, ce à quoi ce rapport sert.
+
+### 23.8 Un point de gouvernance réglé en chemin
+
+J'avais signalé ne pas pouvoir prouver que `app/wc2010.toml` est lu. C'est établi par le code du
+SDK : le réglage `app.config_file` vaut par défaut `{app.root}/{app.name}.toml`, le fichier est
+chargé s'il existe, et une clé dont le réglage n'est pas encore enregistré est **mise en attente**
+puis appliquée à l'enregistrement. L'inscription exigée par D-033 E3 porte donc bien.
+
+Reste une anomalie mineure non expliquée : la ligne `gpu = "debug"` que j'ai ajoutée pour obtenir
+la liste des pipelines créés **n'a produit aucune ligne de niveau debug**. Le fichier est lu, la
+catégorie s'appelle bien `gpu`, le niveau `debug` est une valeur autorisée et la macro n'est pas
+compilée hors du binaire. La cause n'est pas établie, et je ne la présente pas comme réglée. Elle
+ne bloque rien : le recensement de 0023 dit quels couples de shaders sont employés, ce qui était
+l'essentiel.

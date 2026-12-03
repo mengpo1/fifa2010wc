@@ -166,6 +166,11 @@ llvmPackages_20.stdenv.mkDerivation {
     # frame's transform constants change at all from one frame to the next (D-025,
     # J4-07; the players absent and the camera parked; diagnostic).
     ../patches/rexglue-sdk/0023-frame-census.patch
+    # 0024: the shape of the whole vertex float constant block of each submitted draw --
+    # zero, not finite, or neither -- summed per shader pair, because a skinning
+    # transform does not live in the first sixty-four constants (D-025, J4-07;
+    # diagnostic). Also raises 0023's shader bound, which the match exceeded.
+    ../patches/rexglue-sdk/0024-constant-block-shape.patch
   ];
 
   nativeBuildInputs = [
