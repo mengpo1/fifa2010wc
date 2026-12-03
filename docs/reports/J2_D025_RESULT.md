@@ -1488,3 +1488,72 @@ retenues — sans transformation massive, puisque chaque entrée serait justifi�
 **Recommandation : (b)**, parce que la frontière actuelle n'est pas la dernière de cette famille
 et que chaque régénération demande un bureau au repos. Mais (a) est plus rapide si l'objectif est
 de voir le premier match aujourd'hui.
+
+## 19. G-8 : origine, étendue, correction proposée (D-035, conditions 3 et 7)
+
+### 19.1 Origine de chaque fragment [V]
+
+| adresse | d'où elle vient | référencée par |
+|---|---|---|
+| `0x833AD4C8` | **découverte par le générateur** — déclarée nulle part : c'est un vrai début de fonction | appelée par `sub_833AD590` |
+| `0x833AD504` | **ma propre surcharge autofix** (`autofix/fifadllzf.toml`), ajoutée par une étape `seed`/`bound` de J2–J3 — ni le jeu, ni le projet A | **un branchement direct** du code d'origine, et les sauts en queue des deux autres morceaux |
+| `0x833AD520` | **moisson de pointeurs** : `# code lis @0x83318440`, une adresse matérialisée par une paire `lis`/`addi` — donc plausiblement une cible d'appel indirect | un saut en queue de `sub_833AD504` ; **aucun branchement direct** |
+| `0x833AD590` | découverte par le générateur : la fonction suivante, avec son propre prologue | — |
+
+**Un fait à ne pas masquer** : l'une des deux coupures est **la mienne**. Une partie de cette
+famille de défauts n'est donc pas imputable aux données du jeu mais à la surcharge que nous avons
+construite — ce qui ne change pas la correction, mais change la lecture.
+
+### 19.2 Étendue [V]
+
+Les trois fragments **pavent la région exactement** :
+
+```
+0x833AD4C8 + 60  = 0x833AD504
+0x833AD504 + 28  = 0x833AD520
+0x833AD520 + 112 = 0x833AD590
+```
+
+La fonction d'origine couvre donc **200 octets** (`0xC8`), de `0x833AD4C8` à `0x833AD590`
+exclu. `end = 0x833AD590` est exact, et l'`end` explicite est nécessaire pour la même raison
+qu'en J3 et en G-7 : sans lui, la normalisation abaisse l'étendue au premier start suivant.
+
+### 19.3 Correction proposée, non appliquée
+
+```toml
+0x833AD4C8 = { end = 0x833AD590, name = "sub_833AD4C8" }
+0x833AD504 = { name = "sub_833AD504", parent = 0x833AD4C8 }
+0x833AD520 = { name = "sub_833AD520", parent = 0x833AD4C8 }
+```
+
+**Aucune amorce supprimée.** Les deux morceaux gardent leur corps et leur enregistrement, donc le
+branchement direct vers `0x833AD504` devient un saut interne partageant le cadre, et
+`0x833AD520` reste résoluble si un appel indirect l'atteint — ce que la paire `lis`/`addi` de
+`0x83318440` rend plausible et que rien ne permet d'exclure.
+
+**Risques, et ce qui les borne** — les mêmes qu'en G-7, plus un :
+
+1. `0x833AD520` **pourrait être une cible d'appel indirect** : le mécanisme de *chunk* la préserve
+   (exigence J3-14, couverte par les tests de 0011).
+2. Absorber du code étranger : 0011 n'exempte que pour le **parent déclaré** (D-030).
+3. Une régénération régénère tout : bornée par les **cinq jalons** et par le mode différentiel,
+   qui a déjà prouvé sa précision sur G-7 (0 nouvelle, 1 disparue, 0 reclassée).
+4. **La région contient une boucle devenue un cycle de sauts en queue.** Le rattachement la rend
+   interne ; c'est le cas que 0011 traite, mais c'est la première fois qu'il rencontre un cycle.
+   À surveiller au différentiel.
+
+**Conditions de validation** : différentiel sans violation nouvelle ; la sonde — désormais
+correctement armée — mesure `sub_833AD4C8` rendant `r30` et `r31` **tels qu'elle les a reçus** ;
+le chargement du match aboutit ; suite SDK verte ; jalon restaurable.
+
+### 19.4 Pourquoi je recommande le repli sur l'option A
+
+L'énumération de l'option B demande un moteur par chemins **sûr**, et le §9 de l'étude de
+faisabilité dit où il en est : deux défauts réels corrigés, et une limite structurelle — les
+fragments **dupliquent les blocs partagés**, donc un espace d'adresses plat confond deux corps. Le
+modèle juste est un graphe **par corps** relié par les sauts en queue : une refonte, pas un
+ajustement.
+
+Le porteur a prévu ce cas. **Je recommande l'option A, limitée à G-8**, pour atteindre le premier
+match, et de garder l'énumération comme travail suivant — avec un moteur dont la justesse sera
+démontrée sur les trois cas de référence J3, G-7 et G-8 **avant** de produire une liste.
