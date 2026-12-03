@@ -1,0 +1,92 @@
+fifa2010wc patch 0021 for ReXGlue v0.11.0 (a3e1d82): what the title is told about the pads
+
+Need (D-025, D-036, mandat B). A match loads, the pitch appears, the clock runs, and nothing moves
+on it; the owner reports the controls have no effect. Injecting the left stick and the A button
+into the frozen match changed the draw count not at all -- 872.2 before, 872.6 after. So "the
+commands do not reach the simulation" is a hypothesis, and it splits in two:
+
+  - the title does not poll the pads, or
+  - it polls them, is told the right buttons, and ignores them.
+
+Only the first is ours. Nothing in the runtime said which, because the existing trace of
+XamInputGetState prints its first five calls at trace level and nothing after.
+
+Change, diagnostic only. The poll says, **once a second**: how many times the title has asked for
+a pad state, which user it asked about, and what it was told the last time -- buttons, triggers
+and both sticks. One line a second, in a profile where no logging symbol appears; no private data
+beyond the state of a pad the owner is holding.
+
+No test. Like the other diagnostic patches of this series it only prints what the runtime already
+computes, and what it has to be right about -- the fields of X_INPUT_GAMEPAD -- is checked by the
+struct's own static assertion.
+
+Provenance: written for this project.
+diff -ruN a/src/xam/xam_input.cpp b/src/xam/xam_input.cpp
+--- a/src/xam/xam_input.cpp	2026-12-03 15:34:40.207931821 +0100
++++ b/src/xam/xam_input.cpp	2026-12-03 15:34:59.186628232 +0100
+@@ -18,6 +18,9 @@
+ #include <rex/memory/mapped_ptr.h>
+ #include <rex/kernel/title_runtime.h>
+ #include <rex/kernel/types/status.h>
++#include <atomic>
++#include <algorithm>
++#include <rex/chrono.h>
+ #include <rex/types.h>
+ 
+ #include "xam/input_convert.h"
+@@ -106,6 +109,47 @@
+   return kernel::X_ERROR_SUCCESS;
+ }
+ 
++namespace {
++
++/**
++ * Diagnostic (D-036, mandat B). A match loads, the clock runs, nothing moves on the pitch and the
++ * controls do nothing. Injecting the left stick and the A button into the frozen match changed the
++ * draw count not at all, so "the commands do not reach the simulation" is a hypothesis -- and it
++ * splits in two: either the title does not poll the pads, or it polls them, is told the right
++ * buttons, and ignores them. Only one of those is ours to fix.
++ *
++ * This says, once a second: how many times the title asked for a pad state, and what it was told
++ * the last time -- the buttons, the triggers and the sticks. No private data: the state of a pad
++ * the owner is holding.
++ */
++void ReportInputPolling(u32 user, const X_INPUT_STATE& state) {
++  static std::atomic<u64> polls{0};
++  static std::atomic<u64> window_started{0};
++  const u64 count = polls.fetch_add(1, std::memory_order_relaxed) + 1;
++  const u64 now = Clock::GetHostTickCount();
++  const u64 frequency = std::max<u64>(1, Clock::GetHostTickFrequency());
++  u64 started = window_started.load(std::memory_order_relaxed);
++  if (!started) {
++    window_started.compare_exchange_strong(started, now, std::memory_order_relaxed);
++    return;
++  }
++  if (now - started < frequency) {
++    return;
++  }
++  if (!window_started.compare_exchange_strong(started, now, std::memory_order_relaxed)) {
++    return;
++  }
++  const X_INPUT_GAMEPAD& pad = state.gamepad;
++  REXXAM_INFO("input: {} polls so far, user {} last told buttons {:#06x}, triggers {}/{}, "
++              "sticks {}/{} {}/{}",
++              count, user, static_cast<u32>(pad.buttons), static_cast<u32>(pad.left_trigger),
++              static_cast<u32>(pad.right_trigger), static_cast<i32>(pad.thumb_lx),
++              static_cast<i32>(pad.thumb_ly), static_cast<i32>(pad.thumb_rx),
++              static_cast<i32>(pad.thumb_ry));
++}
++
++}  // namespace
++
+ u32 XamInputGetState_entry(u32 user_index, u32 flags, GuestPtrT<X_INPUT_STATE> input_state) {
+   if (CurrentXAM().CountInputStateCall() <= 5) {
+     REXXAM_TRACE("XAM XamInputGetState called: user={}, flags=0x{:X}", static_cast<u32>(user_index),
+@@ -128,6 +172,7 @@
+   if (input_state) {
+     X_INPUT_STATE* out = input_state;
+     *out = ToXInputState(*result);
++    ReportInputPolling(actual_user_index, *out);
+   }
+   return kernel::X_ERROR_SUCCESS;
+ }

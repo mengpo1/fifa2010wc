@@ -1703,3 +1703,45 @@ interroge les manettes**. Deux instruments sont donc préparés :
 Le mode piles d'appel de `perf` refuse de s'ouvrir sur cette machine (le mode plat fonctionne), ce
 qui prive d'une voie moins coûteuse. Ces compteurs exigent une reconstruction, donc **une
 reproduction du parcours** une fois le binaire prêt.
+
+### 21.6 Deux cadences mesurées, et une correction que je dois à mes propres conclusions [V]
+
+Deux instruments ont été construits — des compteurs dans la sonde privée et un correctif de
+diagnostic (0021) qui dit, une fois par seconde, combien de fois le titre a interrogé les manettes
+et **ce qu'on lui a répondu**. Ils ont été validés sans solliciter le porteur, et ils livrent deux
+résultats.
+
+**L'attente du fil de rendu est un vrai tourniquet** :
+
+| fonction | appels par seconde |
+|---|---|
+| `sub_82724130` — l'attente temporisée | **23 871 856** |
+| `sub_82732790` — son appelante | **60** |
+| `sub_82735D80` — le chemin de dépassement | **0** |
+
+L'appelante tourne **une fois par trame** et l'attente est appelée **environ 400 000 fois par
+trame**. C'est la mesure qui manquait au sujet de `db16cyc` : sur la console, chaque tour de ce
+repli coûte quelque 512 cycles ; chez nous il ne produit aucun code, donc la boucle tourne des
+centaines de milliers de fois là où la console en faisait quelques centaines. **Le dépassement du
+seuil n'est jamais atteint** : l'attente aboutit, elle coûte simplement très cher.
+
+**Et une correction que je dois à mes propres conclusions.** Le titre **interroge bien les
+manettes, 62 fois par seconde** — « commandes non transmises » est donc faux au niveau de
+l'interrogation. Mais la trace dit aussi ceci : fenêtre focalisée, **touche X maintenue cinq
+secondes**, **sept rapports consécutifs** annonçant `buttons 0x0000`. **Mes injections clavier
+n'atteignent jamais le titre.**
+
+La cause est lue dans le SDK : `ChooseDeviceLocked` retient **un seul périphérique par
+utilisateur** — le dernier actif, sinon le premier — il ne fusionne pas les pads. Une **manette
+Microsoft physique** est branchée (`/dev/input/js0`), et c'est elle qui occupe l'utilisateur 0.
+
+**Ce que cela invalide dans ce que j'ai écrit** : au §17.1 j'ai présenté le plantage de l'écran de
+sauvegarde comme **déclenché par l'interaction**, sur la base de deux exécutions où j'injectais
+START et d'un contrôle sans entrée. Puisque mes injections n'arrivaient pas, **cette attribution
+n'est pas établie** : les deux plantages ont eu lieu *sans* entrée effective. Le reste du §17 — la
+chaîne mesurée, les 224 octets, la cause racine — ne dépend pas de ce point et reste acquis. Mais
+le scénario « START déclenche » doit être retiré, et il l'est ici.
+
+**Ce qu'il reste à savoir, et qui demande le porteur** : lorsque *sa* manette est pressée, le titre
+en est-il informé ? Un seul essai le dira — maintenir un bouton quelques secondes pendant que la
+trace tourne.

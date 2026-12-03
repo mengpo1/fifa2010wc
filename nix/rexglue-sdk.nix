@@ -155,6 +155,9 @@ llvmPackages_20.stdenv.mkDerivation {
     # 0020: a deferred overlapped stops waiting 100 ms before it runs its work -- the window in
     # which the title opened a save volume that was not mounted yet (D-025, J4).
     ../patches/rexglue-sdk/0020-deferred-overlapped-no-wait.patch
+    # 0021: what the title is told about the pads, once a second -- the match is frozen and the
+    # controls appear dead (D-025, D-036; diagnostic).
+    ../patches/rexglue-sdk/0021-input-polling-trace.patch
   ];
 
   nativeBuildInputs = [
