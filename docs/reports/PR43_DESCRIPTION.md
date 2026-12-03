@@ -5,8 +5,9 @@
 > ChatGPT, qui l'y recopie — après vérification.
 
 Exécution par Remote Control sur la machine du porteur, du 2026-11-30 au 2026-12-03.
-**63 commits** sur `claude/j2-b5-host`, sommet **`f711eac`**. **Aucune fusion sur `main`.**
-PR à garder **en brouillon**.
+**63 commits** sur `claude/j2-b5-host` au dernier commit de contenu, **`f711eac`** ; cette
+description est le commit suivant, et les essais en cours ajoutent des journaux dans le dossier
+privé sans rien ajouter au dépôt. **Aucune fusion sur `main`.** PR à garder **en brouillon**.
 
 Rapport complet : `docs/reports/J2_D025_RESULT.md` — §11 (J3), §12 (J4), §13 (le stockage appel
 par appel), §14 (les quatre réserves de relecture).
@@ -30,8 +31,8 @@ doit pas le faire : l'y faire entrer serait une donnée propriétaire (D-007).
 
 **Jalon J3 validé** sur cette base (D-031). L'objectif devient le premier match jouable.
 
-**L'essai utilisateur du 2026-12-03 n'est pas terminé.** **Dix fenêtres** ouvertes, **neuf
-plantages interactifs** — un rapport de plantage par fenêtre, registres identiques à chaque fois.
+**L'essai utilisateur du 2026-12-03 n'est pas terminé.** **Onze fenêtres** ouvertes à l'heure de
+cette rédaction, **dix plantages interactifs** — un rapport de plantage par fenêtre, registres identiques à chaque fois.
 La navigation, la sélection des équipes, le chargement d'un match, l'audio et la fluidité réelle
 **restent à valider**.
 
