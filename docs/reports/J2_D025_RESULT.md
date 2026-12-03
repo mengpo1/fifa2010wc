@@ -2579,3 +2579,278 @@ légitime sur des données déjà fausses. Rien ici ne le dit.
 lit. Relever les adresses sources des écritures qui tombent dans `c64-c191` nomme le tampon
 mémoire du titre où ces non-nombres sont déjà présents ; la sonde privée peut alors établir quel
 code invité les y écrit. Cela reste du diagnostic, sans régénération.
+
+## 31. La dette de diagnostic : recensement, coût mesuré, utilité restante (mandat E)
+
+### 31.1 Coût mesuré de la série, et la limite de cette mesure
+
+Médiane du temps de trame dans le match, relevée par le correctif 0015 sur chaque run de la série :
+
+| Run | Correctifs ajoutés | Médiane | p95 | Dessins/trame |
+|---|---|---|---|---|
+| `g8-input-144635Z` | jusqu'à 0021 | 16,70 ms | 17,40 ms | 703 |
+| `j407-census-153209Z` | 0022, 0023 | 16,70 ms | 17,40 ms | 688 |
+| `j407-block-161319Z` | 0024 | 16,80 ms | 17,40 ms | 861 |
+| `j407-declared-165328Z` | 0025 | 16,80 ms | — | 715 |
+| `j407-zeros-174721Z` | 0026, 0027 | 16,70 ms | — | 715 |
+| `j407-raster-182449Z` | 0028 | 16,60 ms | — | 715 |
+| `j407-allwrites-195605Z` | 0029, 0030 | 16,70 ms | — | 698 |
+
+Le taux présenté est resté 60 à 61 images par seconde sur toute la série.
+
+**Limite posée** : la trame est bornée par la présentation à 60 Hz. Ce tableau donne donc un
+**majorant** du coût — au plus 0,2 ms par trame, soit 1,2 % — et il **ne peut pas** résoudre un
+coût inférieur à la marge disponible. Pour une mesure fine il faudrait le temps processeur du fil
+GPU, qui n'a pas été relevé par run. Je ne présente pas ce majorant comme une mesure du coût réel.
+
+### 31.2 Les onze correctifs, un par un
+
+| № | Objectif | Résultat obtenu | Utilité restante | Nature |
+|---|---|---|---|---|
+| 0021 | les boutons et les axes atteignent-ils le titre | oui : 11 A, 4 X, 253 rapports hors zone morte ; a aussi révélé la dérive du stick au repos | moyenne : revérifier quand les commandes agiront | **temporaire** |
+| 0022 | combien des dessins émis atteignent le GPU | tous, dans le match ; les cinq sorties muettes à zéro | **haute** : seul garde-fou contre une régression qui ferait abandonner des dessins | **pérenne**, à rétrograder en niveau bas |
+| 0023 | de quoi une trame est faite, par couple de shaders ; état de passe figé | a identifié les sept familles en forme de joueur ; caméra immobile sur 60 trames | **haute** tant que les joueurs manquent | temporaire |
+| 0024 | forme du bloc de constantes par dessin | deux tiers de non finis, en toutes familles | **faible** : remplacé par le profil par région de 0026 et 0027 | **à retirer** |
+| 0025 | un shader déclare-t-il une constante non finie | 1 famille sur 39, 2 dessins ; 23 familles indexent dynamiquement | **haute** : porte l'asymétrie centrale | temporaire |
+| 0026 | où siègent les non finis (indices et régions) | bande centrale c64-c191, extrémités propres | moyenne : absorbé par 0027 | à fusionner dans 0027 |
+| 0027 | profil des zéros ; cible EDRAM par famille | zéros écartés ; cible écartée (même que le terrain visible) | moyenne | temporaire |
+| 0028 | les onze registres qui décident de la survie d'un triangle | les cinq mécanismes écartés | **faible** : la question est répondue | **à retirer** après publication |
+| 0029 | les deux chemins d'écriture ; chargements jetés | 0 chargement jeté sur 744 fenêtres ; **compteurs de région incomplets par construction** | compteur de chargements jetés : haute. Compteurs de région : **nulle, trompeuse** | **à réduire** au seul compteur de chargements jetés |
+| 0030 | les écritures au point commun, avec la forme des valeurs | **la cause** : la bande est remplie de non-nombres par le titre | **haute** : c'est la mesure du défaut lui-même, et ce par quoi une correction se vérifiera | **pérenne** |
+| 0031 | les valeurs sont-elles déjà non finies dans la mémoire source ; NaN contre infinis ; plages de destination | à mesurer | **haute** | temporaire |
+
+### 31.3 Les instruments privés
+
+| Instrument | Objectif | Coût observé | Utilité restante | Nature |
+|---|---|---|---|---|
+| Sondes du chemin de sauvegarde (`sub_82FFA5E0`, `sub_82FFA610`, …) | localiser la perte de cadre de pile | **élevé en journal** : 23 913 lignes sur un seul run, ~15 par seconde, toutes la paire bénigne `+96` | faible : le défaut est corrigé par G-7 et G-8 | **à réduire** : garder le contrôle, taire la paire connue bénigne |
+| `WC2010_RATE` × 4 | débits de la simulation et de l'attente de rendu | négligeable | moyenne | temporaire |
+| Histogramme d'appelants de `sub_826C09F0` | qui conduit le travail le plus chaud | négligeable | moyenne : a montré un appelant unique et un compte fixe | temporaire |
+| `log.categories.gpu = "debug"` | liste des pipelines créés | 1 768 lignes `PRESENT` par seconde, une par trame | faible : la liste est obtenue | **à retirer** |
+
+**Coût en journal, mesuré.** Le run `j407-allwrites-195605Z` a tourné 42 minutes et son
+`start.log` a atteint **100 Mo**, soit environ 40 Mo par heure, presque entièrement les lignes
+`PRESENT` du niveau debug et la paire bénigne de la sonde de sauvegarde. Sur un dossier privé
+partagé avec les binaires et les jalons, c'est le coût le plus tangible de la dette de diagnostic,
+et il tombe à presque rien dès les deux retraits de l'étape 1 ci-dessous.
+
+*Ce chiffre vient d'un manquement de ma part* : j'avais laissé cette fenêtre ouverte en passant
+aux travaux de nuit au lieu de l'arrêter, et c'est le porteur qui l'a signalé. La fenêtre est
+arrêtée, aucun objet de mémoire invitée n'est resté dans `/dev/shm`, et les mesures du §30 avaient
+déjà été relevées.
+
+### 31.4 Comment retirer sans perdre les preuves
+
+Chaque mesure est consignée dans ce rapport avec ses chiffres, le nom du run qui l'a produite et la
+date, et les journaux restent dans le dossier privé. **Retirer un instrument ne retire donc aucune
+preuve.** L'ordre de retrait proposé, à exécuter quand le défaut des joueurs sera traité :
+
+1. immédiatement : `gpu = "debug"` de la configuration de lancement, et 0024 ;
+2. après publication du présent rapport : 0028, et la réduction de 0029 à son seul compteur utile ;
+3. réduction des sondes du chemin de sauvegarde à un contrôle silencieux sur la paire bénigne ;
+4. quand les joueurs s'afficheront : 0023, 0025, 0026, 0027, 0031 et les instruments privés ;
+5. conservés : 0022 rétrogradé en niveau bas, et 0030, qui mesure le défaut et vérifiera sa
+   correction.
+
+Aucun retrait n'est engagé cette nuit : le mandat demande de les **prévoir**, et le défaut des
+joueurs n'est pas corrigé.
+
+## 32. Audit statique : la recompilation des instructions flottantes et vectorielles (mandat B)
+
+Travail fait sans exécuter le jeu, sur le SDK épinglé et sur notre configuration de génération. Le
+mandat demande de distinguer, parmi huit causes possibles, « une instruction flottante ou
+vectorielle incorrectement recompilée » et « une divergence de sémantique entre le PowerPC invité
+et le code hôte ». Voici ce que l'audit établit.
+
+### 32.1 Notre configuration emploie le mode rapide pour les neuf familles
+
+`private/project/codegen_options.toml` **ne contient aucune section `[vector_math]`**. Les neuf
+réglages sont donc à leur défaut, `kFast`, que le SDK documente lui-même ainsi :
+
+```
+kFast,  /**< Host SSE arithmetic, rounding and denormal results differ from the guest. */
+kExact, /**< Bit exact guest results. */
+```
+
+Les neuf : `vmaddfp`, `vnmsubfp`, `vmsum3fp128`, `vmsum4fp128`, `vrefp`, `vrsqrtefp`, `vexptefp`,
+`fres`, `frsqrte`. Chaque clé couvre aussi les formes 128 de son instruction.
+
+### 32.2 La divergence des dénormaux est fermée
+
+`BuilderContext::EmitSetFlushMode(true)` émet `ctx.fpscr.SetFlushMode(ctx.vscr.nj)` : le mode FTZ
+et DAZ du MXCSR de l'hôte **suit le bit NJ de `VSCR`** de l'invité. Un dénormal n'est donc pas
+écrasé d'un côté et conservé de l'autre. Ce mécanisme — un dénormal mis à zéro puis inversé, qui
+donnerait un infini — est **écarté**.
+
+### 32.3 Deux divergences réelles, et ce qu'elles peuvent faire
+
+**`vnmsubfp`, chemin `kFast`.** Émis comme
+`xor(sub(mul(a,b), c), 0x80000000)`. Le signe est juste : c'est bien `-(a·b − c)`. Mais cela fait
+**deux arrondis** là où `vnmsubfp` du PowerPC est une opération fusionnée à **un seul** arrondi —
+et le commentaire du SDK juste au-dessus affirme « with a single rounding ». C'est un défaut de
+documentation du SDK et une divergence d'un ulp. Elle ne peut pas créer un non-nombre à partir
+d'entrées finies.
+
+**`vrsqrtefp`, chemin `kFast`.** Émis comme `div(1, sqrt(x))`, soit une division et une racine en
+**pleine précision**, là où `vrsqrtefp` de l'invité ne rend qu'une **estimation** à 1/4096 près.
+Le mode rapide est donc *plus* précis que le matériel qu'il imite. Pour `x = 0` les deux rendent
+`+∞` ; pour `x < 0`, un NaN. Aucune divergence sur les non-nombres.
+
+### 32.4 Une divergence qui, elle, pourrait créer un infini — et qui reste ouverte
+
+**`vmsum3fp128` et `vmsum4fp128`, chemin `kFast`.** Émis comme `_mm_dp_ps`, dont l'ordre de
+sommation est l'arbre `(a₀b₀ + a₁b₁) + (a₂b₂ + a₃b₃)`. Le chemin `kExact` est qualifié par le SDK
+de **bit exact** vis-à-vis de l'invité, ce qui dit que l'ordre et les arrondis intermédiaires du
+mode rapide **ne sont pas** ceux du PowerPC.
+
+Le mécanisme par lequel cela produirait un non-nombre est précis : un produit scalaire dont les
+termes s'annulent presque donne, selon l'ordre de sommation, **exactement zéro** d'un côté et un
+très petit nombre non nul de l'autre. Un zéro passé ensuite à `vrsqrtefp` ou `vrefp` rend `+∞`, et
+cet infini multiplié par un zéro rend un NaN.
+
+Et ce n'est pas une abstraction : la fonction la plus chaude du match, `sub_826C13E8`, fait
+exactement cette suite — deux soustractions de vecteurs, un produit vectoriel, **`vmsum3fp128`**,
+puis **`vrsqrtefp`**, puis deux affinages de Newton employant `vnmsubfp`. Elle est appelée 8 463
+fois par trame, et son unique appelant la conduit à un rythme parfaitement constant.
+
+**Ce candidat n'est ni retenu ni écarté, et il ne peut pas l'être cette nuit.** Le vérifier demande
+de porter les neuf clés `[vector_math]` à `exact` et de **régénérer le code invité**, ce que le
+mandat interdit explicitement. Le test est simple, son coût est une génération complète, et il
+relève donc d'un arbitrage du porteur. Je le soumets plutôt que de le présumer.
+
+### 32.5 Ce que l'audit ne dit pas
+
+Il ne dit pas que les constantes non finies viennent de là. Il dit que, des huit causes à
+distinguer, l'une — la divergence de sémantique — a désormais un mécanisme nommé, un site
+identifié dans le chemin chaud, et un test défini dont le coût est connu. Les sept autres restent
+ouvertes, et la propagation d'une valeur déjà invalide reste la plus économique en hypothèses :
+`vrsqrtefp(0)` rend `+∞` sur les deux machines, et une donnée source dégénérée suffit alors, sans
+aucun défaut de recompilation.
+
+## 33. Relecture indépendante de la série 0022-0031, par moi-même, sans exécution
+
+Le mandat demande des relectures indépendantes. Faute d'un relecteur externe cette nuit, j'ai
+relu la série ligne par ligne contre son propre texte. Cinq défauts, dont trois déjà consignés
+ailleurs et deux nouveaux.
+
+### 33.1 Nouveau : 0023 n'empreinte pas ce que son en-tête annonce
+
+```cpp
+constexpr u32 kCensusConstantCount = 64;
+...
+for (u32 i = 0; i < kCensusConstantCount; ++i) {
+  hash = (hash ^ static_cast<u64>(regs[base + i])) * 0x100000001b3ULL;
+}
+```
+
+La boucle lit `kCensusConstantCount` **mots**, soit 64 dwords, soit les **seize** premières
+constantes `c0` à `c15`. L'en-tête du correctif 0023 et plusieurs passages de ce rapport annoncent
+« les soixante-quatre premières constantes flottantes de sommet ». **C'est faux d'un facteur
+quatre.** Le nom `kCensusConstantCount` y a contribué : il compte des mots, pas des constantes.
+
+Ce que cela change aux conclusions : **rien de substantiel.** Les trois nombres tirés de
+l'empreinte — 20 à 23 jeux distincts par trame, jeu dominant inchangé sur 60 trames sur 61, et ses
+quatre premiers flottants constants à la septième décimale — restent vrais, simplement sur une
+fenêtre de seize constantes et non de soixante-quatre. L'argument qui s'appuyait dessus — « ces
+constantes portent l'état de passe et non la transformation par objet » — est même **renforcé** :
+seize constantes sont encore moins susceptibles de porter une transformation par objet.
+
+**Correction non appliquée cette nuit, et pourquoi.** Changer ce commentaire déplace les lignes de
+contexte dont dépendent les correctifs 0024 et suivants, et change surtout l'empreinte de
+dérivation nix des binaires qui ont produit **toutes** les mesures des §23 à §30. Le code reste
+donc identique au mot, et la correction est portée ici et dans la file d'attente, pour être
+appliquée lors d'une reconstruction délibérée de la série.
+
+### 33.2 Nouveau : 0031 déclarait un espace de noms qui masquait celui du SDK
+
+La première version du nouvel en-tête déclarait `namespace rex::gpu::xenos`. Or tout le code sous
+`src/gpu` résout `xenos::RegisterFile` depuis `rex::gpu` : créer `rex::gpu::xenos` **masque**
+`rex::xenos` et la bibliothèque GPU entière cesse de compiler. La première construction l'a dit en
+quinze erreurs. C'est désormais `rex::gpu`, comme `vblank_pacing.h` et `sampler_info.h`, avec la
+raison écrite à l'espace de noms.
+
+Défaut trouvé par le compilateur, pas par ma relecture — je le note comme tel.
+
+### 33.3 Déjà consigné : 0029 comptait deux chemins sur plusieurs
+
+Voir §29.2. Les compteurs de région de 0029 sont **trompeurs** et non seulement incomplets : ils
+donnent zéro là où le trafic est massif. 0030 les remplace et ils sont marqués « utilité nulle »
+au §31.2.
+
+### 33.4 Nuance à poser : 0027 et 0028 relèvent l'état du *premier* dessin d'une famille
+
+Les registres de cible (`RB_SURFACE_INFO`, `RB_COLOR_INFO`, `RB_DEPTH_INFO`) et les onze registres
+de rastérisation sont enregistrés **au moment où la famille apparaît dans la trame**, donc à son
+premier dessin. Une famille dont l'état change entre ses dessins ne le montrerait pas. Les
+conclusions des §27.1 et §28.1 reposent sur l'égalité de ces valeurs entre familles, et cette
+égalité est établie pour le premier dessin de chacune, non pour tous. Je n'ai pas de raison de
+penser que l'état change au sein d'une famille — un couple de shaders avec un état variable serait
+deux pipelines — mais ce n'est pas mesuré, et c'est dit.
+
+### 33.5 Nuance à poser : 0022 ne compte pas les copies
+
+`IssueDraw` rend `IssueCopy()` tout en haut quand le mode EDRAM est `kCopy`, avant tout comptage.
+Une copie n'est pas un dessin et ne pas la compter est juste, mais la somme des sorties comptées
+n'égale donc pas le nombre de paquets reçus. Les totaux du §23.1 sont des dessins, pas des paquets.
+
+### 33.6 La file de corrections, à appliquer à la prochaine reconstruction délibérée
+
+| Correctif | Correction | Pourquoi différée |
+|---|---|---|
+| 0023 | renommer `kCensusConstantCount` en `kCensusFingerprintDwords` et corriger l'en-tête : seize constantes, pas soixante-quatre | déplace le contexte de 0024 et suivants, et change l'empreinte des binaires de mesure |
+| 0025 | en-tête : « les totaux de 0024 gardent le même sens » est faux, la classification passe du mot à la constante | même raison, déjà en file depuis le §25 |
+| 0029 | retirer les compteurs de région, trompeurs ; garder le compteur de chargements jetés | attendre que 0031 ait rendu ses mesures |
+
+Aucune de ces corrections ne change un comportement mesuré. Les trois sont des textes et un nom.
+
+## 34. Côté invité : ce que l'analyse statique écarte déjà (mandat B)
+
+Le mandat demande de remonter au producteur des valeurs non finies en distinguant huit causes, et
+de **ne pas présumer** que le défaut relève de la famille J3, G-7 ou G-8. Sans exécution, voici ce
+qui est déjà tranché sur le chemin chaud identifié au §23.5 — `sub_826C13E8`, le constructeur de
+plans, et son appelé `sub_826C09F0`.
+
+### 34.1 Aucun défaut structurel dans cette région
+
+`tools/chain_audit.py --shape --only 0x826C09F0 --only 0x826C13E8` :
+
+```
+chains showing the shape or a violation: 0
+```
+
+`tools/seed_audit.py --from 0x826C0000 --to 0x826C2000` classe les quinze amorces de la région :
+**10 fonctions réelles, 3 entrées multiples, 1 bloc interne, 1 indéterminée**. Les deux fonctions
+du chemin chaud sont des **fonctions réelles, corps commençant par un prologue** :
+
+```
+0x826c09f0 sub_826C09F0  real function  its body begins with a prologue
+0x826c13e8 sub_826C13E8  real function  its body begins with a prologue
+```
+
+Ni l'une ni l'autre n'est un morceau d'une fonction coupée, et aucune chaîne de la région ne perd
+un registre non volatil ni ne déséquilibre la pile. **La famille J3, G-7 et G-8 est donc écartée
+pour cette région** — ce qui est exactement ce que le mandat demandait de vérifier plutôt que de
+présumer. Elle n'est pas écartée ailleurs : le producteur réel des constantes n'est pas encore
+nommé, et rien ne dit qu'il est dans cette région.
+
+### 34.2 L'état des huit causes à distinguer
+
+| Cause | État |
+|---|---|
+| Corruption de registre | ouverte ; non observée sur le chemin chaud (34.1) |
+| Perte de cadre de pile | **écartée pour cette région** (34.1) |
+| Découpage incorrect des fonctions | **écartée pour cette région** (34.1) |
+| Instruction flottante ou vectorielle incorrectement recompilée | **écartée** pour le signe et les dénormaux ; deux divergences d'arrondi réelles et inoffensives (§32.3) |
+| Donnée non initialisée | ouverte |
+| Erreur de chargement ou de conversion | ouverte ; le chargement de constantes ne perd rien (0 jeté sur 744 fenêtres, §29.1) |
+| Divergence de sémantique invité/hôte | **candidat nommé**, mécanisme et site identifiés, test défini mais interdit sans régénération (§32.4) |
+| Propagation de valeurs déjà invalides | ouverte, et **la plus économique** : `vrsqrtefp(0)` rend `+∞` sur les deux machines, donc une donnée source dégénérée suffit sans aucun défaut de recompilation |
+
+### 34.3 Ce qui exige une exécution, et pourquoi
+
+Nommer les fonctions invitées qui écrivent les tampons sources demande l'**adresse** de ces
+tampons, et cette adresse n'existe que pendant une exécution : elle est portée par les paquets que
+le titre émet. Le correctif 0031 la capture — comptes agrégés, plages de destination bornées,
+première apparition bornée à huit mots — mais il faut un match pour qu'il parle.
+
+C'est la limite de la nuit. Tout ce qui pouvait être établi sans lancer le jeu l'a été.

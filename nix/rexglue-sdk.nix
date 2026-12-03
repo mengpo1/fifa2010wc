@@ -202,6 +202,11 @@ llvmPackages_20.stdenv.mkDerivation {
     # counted two helpers of several and read as a fact about the title; the finite
     # constants sitting in c0-c31 contradicted it.
     ../patches/rexglue-sdk/0030-constant-writes-at-the-register.patch
+    # 0031: whether the values that are not numbers are already not numbers in the
+    # memory they are read from, with the NaN and infinity counts apart and the
+    # destination ranges bounded (D-025, J4-08, mandate A; diagnostic). The logic is a
+    # header with twelve synthetic tests, the first of this series to carry any.
+    ../patches/rexglue-sdk/0031-constant-source-watch.patch
   ];
 
   nativeBuildInputs = [
