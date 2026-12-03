@@ -1196,3 +1196,137 @@ s'était manifestée qu'instrumentée, et cela reste une **hypothèse**.
 
 Compte des essais à cette heure : **seize fenêtres**, **quatorze plantages** — treize au point de
 sauvegarde avec des registres identiques, et celui-ci, une fois, ailleurs.
+
+## 17. LOT J4-REG — la cause racine du plantage interactif, mesurée (D-025, mandat A)
+
+### 17.1 Scénario de reproduction déterministe [V]
+
+Le porteur a décrit sa séquence : START, puis un écran annonçant que la sauvegarde automatique est
+désactivée (« validation A — OK »), puis un appui sur X, puis l'arrêt du jeu. Cette information a
+permis de **reproduire le défaut sans intervention humaine** : `/dev/uinput` est accessible, la
+fenêtre du jeu est identifiable par l'IPC du compositeur, et la table de correspondance du SDK dit
+que **la touche X du clavier est le bouton START** (`keybind_start = "X,Return"`), tandis que le
+bouton X de la manette est la touche **L** et le bouton **A** les touches **Espace** ou
+**point-virgule**.
+
+Chronologie mesurée, une injection de START et rien d'autre :
+
+| instant | fil | fait |
+|---|---|---|
+| `12:07:37.726` | travailleur | `no mount covers 'rmcsave:'` — la sonde du volume, attendue |
+| `.743` | travailleur | **entrée** dans `XamContentCreateEx` |
+| `.744` | différé | volume monté, **succès** |
+| `.822` | travailleur | `XamContentClose` → **succès** |
+| **`.004` (+2,2 s)** | **fil principal** | `sub_83030C88` rend la main avec **r1 224 octets plus bas** |
+| `.004` | fil principal | `sub_83035C50` en hérite : **-224 octets** |
+| `.004` | fil principal | `SIGSEGV`, lecture de l'adresse invitée 0 dans `sub_83036F90 +0x78` |
+
+**Contrôle sans aucune entrée** : 300 s, **aucun plantage, aucune vérification de sauvegarde,
+aucun déséquilibre de pile**. Avec l'injection de START : plantage, deux fois sur deux, aux mêmes
+adresses et aux mêmes valeurs. Le défaut est donc **déclenché par l'interaction** et
+**déterministe**.
+
+**Une correction à apporter à la lecture du porteur** : le plantage survient **2,2 s après la
+vérification de sauvegarde, sans qu'aucune autre touche soit nécessaire**, et sur le **fil
+principal** alors que les appels de contenu sont sur un travailleur. L'appui sur X coïncide avec
+l'arrêt ; il ne le provoque pas. **Appuyer sur A ne devrait donc pas permettre de franchir
+l'écran** — ce qui reste à vérifier, et ce n'est pas la voie de sortie.
+
+### 17.2 La première divergence effective [V]
+
+C'est **le pointeur de pile**, et non un registre :
+
+```
+save probe: sub_83030C88 left the stack pointer at 0x7018d5f0, it was 0x7018d6d0 (-224 bytes)
+save probe: sub_83035C50 left the stack pointer at 0x7018d680, it was 0x7018d760 (-224 bytes)
+```
+
+`sub_83035C50` est **saine** : son corps alloue 144 octets et en rend 144. Elle hérite simplement
+du déséquilibre de son appelée. `sub_83030C88` alloue `stwu r1,-224(r1)` et **rend la main sans
+libérer**.
+
+La perte de `r29` et `r30` (tous deux nuls au plantage) est une **conséquence** : la zone de
+sauvegarde du millicode est adressée par rapport à `r1`, donc un `r1` déplacé fait restaurer les
+registres depuis la mauvaise mémoire. C'est l'inverse de l'ordre que je supposais au §13.4.
+
+**`sub_82FFA5E0` est exonérée par la mesure** : son `+96 octets` est sa seconde moitié
+(`sub_82FFA610`) qui libère le cadre alloué par la première — un couple correct. Le §13.4
+soupçonnait cette fonction ; la mesure la met hors de cause, comme l'audit par chaîne l'avait
+indiqué.
+
+### 17.3 Pourquoi `sub_83030C88` ne libère pas [V]
+
+Elle est **découpée par deux amorces de pointeurs**, et le découpage vient des données du jeu :
+
+```
+fifadllzf_pointers.toml:7893:  0x83030EB0 = { name = "sub_83030EB0" }  # data @0x824D1D28
+fifadllzf_pointers.toml:7894:  0x83030ED0 = { name = "sub_83030ED0" }  # data @0x824D1D2C
+```
+
+Deux mots **adjacents** de la donnée pointent au milieu de cette fonction : c'est la forme d'une
+**table de saut**. Les trois morceaux, lus dans le code généré :
+
+| morceau | étendue | instructions | alloue | libère | restaure | sorties |
+|---|---|---|---|---|---|---|
+| `sub_83030C88` | 552 o | **167** (668 o) | **224** | une fois | millicode ×1 | 2 sauts en queue + **1 `return` nu** |
+| `sub_83030EB0` | 32 o | 8 | — | — | — | 1 saut en queue |
+| `sub_83030ED0` | 120 o | 29 | — | **224** | millicode ×1 | 1 `return` |
+
+Le corps du premier morceau porte **167 instructions pour une étendue déclarée de 138 mots** : il
+court donc au-delà de ses bornes, et il contient un **`return` nu** — une sortie qui rend la main
+**sans l'épilogue**, exactement le défaut nommé au §11.7. L'épilogue (libération des 224 octets et
+restauration) vit dans le **troisième** morceau.
+
+**C'est la famille de défauts de J3**, sur un chemin exécuté : même forme que celle que 0007,
+0008, 0010 ont traitée cas par cas et que **0011 + G-6** traitent à la racine en rattachant les
+morceaux à leur parent.
+
+### 17.4 Ce que l'audit par chaîne avait dit, et ce que cela enseigne [V]
+
+`chain_audit.py` classait `sub_83030C88` en **« indéterminé »** — ni violation démontrée, ni faux
+positif. **L'outil ne l'avait donc pas blanchie**, et la consigne du porteur — ne tenir aucune
+fonction pour innocente sur la seule absence de signalement — était exactement juste : le vrai
+défaut se trouvait dans le seau des 24 521 indéterminés, pas dans celui des 102 violations.
+
+### 17.5 La correction envisagée, sa portée, ses risques, ses conditions de validation
+
+**Correction minimale** : déclarer les deux morceaux *chunks* de leur parent, dans la surcharge
+privée du module — la voie 1 déjà éprouvée en J3 (D-029, G-6) et mise en œuvre par 0011 :
+
+```toml
+0x83030EB0 = { name = "sub_83030EB0", parent = 0x83030C88 }
+0x83030ED0 = { name = "sub_83030ED0", parent = 0x83030C88 }
+```
+
+**Portée** : deux entrées, une région. Aucune autre amorce touchée, aucune modification du
+générateur, aucun correctif SDK nouveau — 0011 fait déjà le travail.
+
+**Elle exige une nouvelle génération du code invité** pour le module `fifadllzf`, donc un
+**arbitrage préalable du porteur**, un bureau au repos le temps de l'étape, et une réédition de
+liens de l'hôte.
+
+**Risques, et ce qui les borne** :
+
+1. *Les morceaux sont probablement des cibles d'appel indirect* (table de saut). Un *chunk*
+   conserve son propre corps et son enregistrement : un appel indirect continue de résoudre.
+   C'est l'exigence J3-14, et les tests de 0011 la couvrent.
+2. *Absorber du code qui n'est pas celui du parent.* 0011 n'exempte un morceau que pour **son
+   parent déclaré** (correction demandée par D-030) ; les autres fonctions continuent de s'arrêter
+   dessus.
+3. *Une régénération régénère tout.* Bornée par les quatre jalons restaurables et par le **mode
+   différentiel** de `chain_audit.py` : la comparaison avant/après dira les anomalies nouvelles,
+   disparues et reclassées — c'est précisément l'usage prévu par C4.
+4. *Le découpage peut cacher d'autres sorties sans épilogue* dans la même région. La sonde le dira
+   après régénération.
+
+**Conditions de validation, à remplir toutes** :
+
+1. `chain_audit.py --against` la base : la chaîne de `sub_83030C88` quitte « indéterminé », et
+   **aucune violation nouvelle** ailleurs.
+2. La sonde mesure `sub_83030C88` rendant la main **équilibrée**.
+3. Le scénario START injecté ne plante plus, et le jeu **franchit l'écran**.
+4. La suite du SDK reste verte, et la CI GitHub verte sur le SHA soumis.
+5. Le jalon en cours reste restaurable octet pour octet.
+
+**Voie 2 (repli)** : garantir la libération sur chaque sortie d'un morceau. Elle touche le
+générateur et reste le repli prévu par D-029 — non engagée.

@@ -119,9 +119,17 @@ the direction that moves guest time backwards -- the assertion fails without the
 and holds with it. The hook is null in every build that does not set it, and it is called with the
 writer mutex held, so a hook must not touch the clock.
 
-How the campaign ended is now reported rather than asserted: what must hold is that every reader
-took part, which two assertions state; `bounded` is a diagnostic, and asserting it would have
-turned a scheduling accident into a failure.
+What the load harness asserts is now only what the scheduler cannot take away: no reading goes
+backwards, no frequency appears that was not set, and every reader read at least once -- which the
+do/while guarantees by construction. What a reader *witnessed* is reported, not asserted. CI run
+47077243742 at 770d569 showed why, failing both `least_changes >= 1` (0) and `bounded` (false):
+on a starved runner a reader can be scheduled once before the campaign and once after it, and an
+assertion about what it saw then fails for a reason that has nothing to do with the clock. That
+is the third such failure, and the third of the same kind.
+
+This is not the overlap claim abandoned -- it is the overlap claim moved to where it can be
+*proved*: the deterministic test puts a reader inside the window a writer opens, so no assertion
+anywhere depends on the scheduler being kind.
 
 The R4 arithmetic is corrected: sixty anchors a second is 60 x 56 = 3 360 bytes a second,
 201 600 bytes a minute, **about 197 KiB a minute** -- not the 13 KB an earlier note claimed, which
@@ -132,10 +140,9 @@ Tests (tests/unit/base/clock_test.cpp, run in checkPhase): the tick count never 
 over twenty thousand reads; the ratio follows the frequency and the scalar exactly; none of the
 four setters moves time backwards; and readers hammering the tick count, the frequency and the
 system time while a writer reconfigures the clock -- four readers against two hundred
-reconfigurations, then eight against five thousand -- see no reading go backwards and never a
-frequency that was not set, every reader reads at least twice, **every** reader sees the
-frequency change under it so the overlap is demonstrated for all of them, and the campaign ends
-within its bounds.
+reconfigurations, then eight against five thousand -- see no reading go backwards, never a
+frequency that was not set, and every reader reads at least once; what each reader witnessed is
+reported. The overlap itself is proved by the deterministic test, not by the harness.
 
 Second revision, after an independent review found the CI red on this test (D-025, J4 review
 point B). The failure was `CHECK(reads.load() > 0)` with `0 > 0`: not a defect of this patch, and
@@ -617,7 +624,7 @@ diff -ruN a/src/base/clock_seam.h b/src/base/clock_seam.h
 +}  // namespace rex::detail
 diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
 --- a/tests/unit/base/clock_test.cpp	2026-12-02 21:58:22.705747446 +0100
-+++ b/tests/unit/base/clock_test.cpp	2026-12-03 11:20:01.869471879 +0100
++++ b/tests/unit/base/clock_test.cpp	2026-12-03 12:09:22.513640927 +0100
 @@ -10,8 +10,14 @@
  
  #include "rex_test.h"
@@ -633,7 +640,7 @@ diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
  namespace {
  
  struct EarlyClockReads {
-@@ -49,3 +55,298 @@
+@@ -49,3 +55,305 @@
    rex::Clock::SetGuestTickFrequency(frequency);
    rex::Clock::SetGuestSystemTimeBase(base);
  }
@@ -815,29 +822,36 @@ diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
 +  constexpr rex::u64 kSecond = 49875000;
 +  rex::Clock::SetGuestTickFrequency(kFirst);
 +
++  // What this test asserts, and what it deliberately does not.
++  //
++  // It asserts the invariants a reader must see whatever the scheduler does: its own readings
++  // never go backwards, it never sees a frequency that was not set, and every reader read at
++  // least once -- which the do/while guarantees by construction, so an empty run is impossible.
++  //
++  // It does **not** assert that every reader observed a reconfiguration land. Three CI runs
++  // taught that lesson: on a starved runner a reader can be scheduled once before the campaign
++  // and once after it, and an assertion about what it *witnessed* then fails for a reason that
++  // has nothing to do with the clock (run 47071224680 on the shared counter, run 47077243742 on
++  // least_changes and bounded). The overlap is not left unproven for that: it is **proved
++  // deterministically** by the test below, which puts a reader inside the window a writer opens
++  // instead of hoping it lands there. Here the numbers are reported, so a run that overlapped
++  // nothing is visible rather than silent.
 +  const ConcurrentReadOutcome few = ReadWhileReconfiguring(4, 200, kFirst, kSecond);
 +  CHECK(few.backwards == 0);
 +  CHECK(few.unknown_frequency == 0);
 +  CHECK(few.reads > 0);
-+  // Every reader read at least twice, so an empty run is a defect of the test, not a result.
-+  CHECK(few.least_reads >= 2);
-+  // And *every* reader saw the clock change under it, so the reads and the reconfigurations
-+  // really did overlap, for all of them and not for one lucky thread.
-+  CHECK(few.least_changes >= 1);
-+  // `bounded` is reported, not asserted: what matters is that every reader took part, which the
-+  // two checks above state. How the campaign ended is a diagnostic, and the CI failure of run
-+  // 47071224680 is why it is now reported at all.
-+  INFO("few: " << few.writes << " reconfigurations, bounded " << few.bounded);
++  CHECK(few.least_reads >= 1);
++  INFO("few: " << few.writes << " reconfigurations, least reads " << few.least_reads
++               << ", least changes seen " << few.least_changes << ", bounded " << few.bounded);
 +
 +  // The same under more pressure: the window in which a reader holds an anchor the writer has
-+  // already superseded is short, and only many readers against many reconfigurations open it
-+  // often enough to see it.
++  // already superseded is short, and many readers against many reconfigurations open it often.
 +  const ConcurrentReadOutcome many = ReadWhileReconfiguring(8, 5000, kFirst, kSecond);
 +  CHECK(many.backwards == 0);
 +  CHECK(many.unknown_frequency == 0);
-+  CHECK(many.least_reads >= 2);
-+  CHECK(many.least_changes >= 1);
-+  INFO("many: " << many.writes << " reconfigurations, bounded " << many.bounded);
++  CHECK(many.least_reads >= 1);
++  INFO("many: " << many.writes << " reconfigurations, least reads " << many.least_reads
++                << ", least changes seen " << many.least_changes << ", bounded " << many.bounded);
 +
 +  rex::Clock::SetGuestTimeScalar(scalar);
 +  rex::Clock::SetGuestTickFrequency(frequency);
