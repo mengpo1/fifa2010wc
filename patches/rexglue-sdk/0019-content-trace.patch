@@ -15,6 +15,10 @@ was created during the trial either, so CreateContent was never reached.
 
 Change, diagnostic only.
 
+  - Every content create says it on entry too, with the thread it runs on and whether an
+    overlapped was passed: the outcome is logged by the deferred worker on another thread, so
+    without the entry the order of the title's own calls cannot be read from the log. Content
+    enumeration says the device, the type and the batch size.
   - Every content create -- XamContentCreate, Ex and Internal -- says the root name it was given,
     the flags, the container name, the content type, the title id, the disposition it chose and
     the result it returned, on the asynchronous path as well as the synchronous one.
@@ -45,7 +49,7 @@ diff -ruN a/src/xam/content_manager.cpp b/src/xam/content_manager.cpp
  
 diff -ruN a/src/xam/xam_content.cpp b/src/xam/xam_content.cpp
 --- a/src/xam/xam_content.cpp	2026-12-03 08:50:16.490300099 +0100
-+++ b/src/xam/xam_content.cpp	2026-12-03 08:53:00.137076547 +0100
++++ b/src/xam/xam_content.cpp	2026-12-03 09:19:56.104007426 +0100
 @@ -11,6 +11,7 @@
  
  #include "xam/xam_state.h"
@@ -54,7 +58,16 @@ diff -ruN a/src/xam/xam_content.cpp b/src/xam/xam_content.cpp
  #include <vector>
  
  #include <rex/kernel/types/content.h>
-@@ -126,6 +127,23 @@
+@@ -64,6 +65,8 @@
+                                      u32 items_per_enumerate, MappedU32 buffer_size_ptr,
+                                      MappedU32 handle_out) {
+   REX_ASSERT(handle_out != nullptr);
++  REXXAM_INFO("content: enumerate device {:#x} type {:#x} items {}", device_id, content_type,
++              items_per_enumerate);
+ 
+   auto device_info = device_id == 0 ? nullptr : rex::xam::GetPlaceholderDevice(device_id);
+   if ((device_id && device_info == nullptr) || !handle_out) {
+@@ -126,6 +129,23 @@
  
  enum class DispositionState : u8 { kUnknown = 0, kCreate = 1, kOpen = 2 };
  
@@ -78,7 +91,21 @@ diff -ruN a/src/xam/xam_content.cpp b/src/xam/xam_content.cpp
  u32 CreateAndMountContent(MappedString root_name, MappedVoid content_data_ptr,
                            u32 content_data_size, u32 flags, MappedU32 disposition_ptr,
                            MappedU32 license_mask_ptr, MappedVoid overlapped_ptr) {
-@@ -250,6 +268,12 @@
+@@ -147,6 +167,13 @@
+ 
+   auto* content_manager = &CurrentXAM().GetContentManager();
+ 
++  // The entry, not only the outcome: the outcome is logged by the deferred worker on another
++  // thread, so without this the order of the title's own calls cannot be read from the log.
++  REXXAM_INFO("content: enter create root '{}' flags {:#010x} name '{}' type {:#x} overlapped {}",
++              root_name.GetValue(), flags, content_data.GetFileName(),
++              static_cast<u32>(content_data.content_type.Get()),
++              overlapped_ptr ? "yes" : "no");
++
+   if (overlapped_ptr && disposition_ptr) {
+     *disposition_ptr = 0;
+   }
+@@ -250,6 +277,12 @@
  
      extended_error = kernel::XHRESULTFromWin32(result);
      length = static_cast<u32>(disposition);
@@ -91,7 +118,7 @@ diff -ruN a/src/xam/xam_content.cpp b/src/xam/xam_content.cpp
      return result;
    };
  
-@@ -292,12 +316,15 @@
+@@ -292,12 +325,15 @@
                                 flags, disposition_ptr, license_mask_ptr, overlapped_ptr);
  }
  
@@ -110,7 +137,7 @@ diff -ruN a/src/xam/xam_content.cpp b/src/xam/xam_content.cpp
    return kernel::X_ERROR_FILE_NOT_FOUND;
  }
  
-@@ -315,6 +342,7 @@
+@@ -315,6 +351,7 @@
  u32 XamContentClose_entry(MappedString root_name, MappedVoid overlapped_ptr) {
    auto result =
        kernel::ToXResult(CurrentXAM().GetContentManager().CloseContent(root_name.GetValue()));
