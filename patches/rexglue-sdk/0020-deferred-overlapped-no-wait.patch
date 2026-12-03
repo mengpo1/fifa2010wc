@@ -26,6 +26,20 @@ Change. The wait becomes a kernel setting, `kernel.deferred_overlapped_delay_ms`
 no wait, the work runs as soon as the dispatch thread picks it up. The old behaviour is one line
 of configuration away, which is what makes this reversible without a rebuild.
 
+The owner's arbitration kept it that way (D-033, E1 to E3): one global setting, zero by default,
+no separate delay for dialogues and none per family of operation. E3 also asks for the value to
+be visible rather than assumed, so the dispatcher says it **once per title** when it is built --
+`deferred overlapped delay: N ms`, a number the owner chose, no private data, and nothing
+repeated. The setting is written explicitly in the launch configuration of the private folder, so
+every log can be read against a state that is recorded rather than inferred.
+
+The four operations it applies to, enumerated rather than assumed: `XAMDispatchPrompt` (two call
+sites), `XAMDispatchHeadless`, `EnumerateItems` and `CreateAndMountContent`. The asynchronous
+contract is untouched by this patch -- `CompleteOverlappedEx` still writes the extended error,
+then the length, then the result **last**, under the publication barrier, then sets the event the
+title gave and enqueues the APC if a completion routine is set. 0020 removes a sleep; it reorders
+nothing.
+
 What this patch does not claim. That the save now works. It removes a 115 ms window in which the
 title acted on a volume that was not yet there; whether the title's save then completes is for
 the owner's next trial to say, and it is reported with that trial, not before.
@@ -82,7 +96,7 @@ diff -ruN a/include/rex/kernel/kernel_settings.h b/include/rex/kernel/kernel_set
  };
 diff -ruN a/src/kernel/dispatcher.cpp b/src/kernel/dispatcher.cpp
 --- a/src/kernel/dispatcher.cpp	2026-12-03 09:05:52.459797815 +0100
-+++ b/src/kernel/dispatcher.cpp	2026-12-03 11:20:29.113439410 +0100
++++ b/src/kernel/dispatcher.cpp	2026-12-03 11:31:10.841093470 +0100
 @@ -38,18 +38,39 @@
  #include <rex/kernel/types/io.h>
  #include <rex/kernel/object/object.h>
@@ -143,7 +157,19 @@ diff -ruN a/src/kernel/dispatcher.cpp b/src/kernel/dispatcher.cpp
  void EnterInterrupt() {
    ++t_interrupt_depth;
  }
-@@ -152,9 +185,19 @@
+@@ -72,6 +105,11 @@
+ }
+ 
+ Dispatcher::Dispatcher(TitleRuntime& runtime) : runtime_(runtime) {
++  // Once per title, so the state of the one setting that changes when a deferred overlapped runs
++  // is a fact of every log rather than an assumption about the defaults (D-033, arbitrage E3).
++  // No private data: a number the owner chose.
++  REXSYS_INFO("deferred overlapped delay: {} ms",
++              StateOf(runtime).GetKernelSettings().deferred_overlapped_delay_ms.Get());
+   auto* memory = StateOf(runtime).GetAddressSpace();
+   dpc_list_head_ = memory->SystemHeapAlloc(sizeof(X_LIST_ENTRY));
+   kernel::InitializeListHead(memory->TranslateVirtual<X_LIST_ENTRY*>(dpc_list_head_),
+@@ -152,9 +190,19 @@
      if (pre) {
        pre();
      }

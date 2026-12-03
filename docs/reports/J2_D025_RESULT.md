@@ -1087,3 +1087,94 @@ Arbitrages, à rendre par le porteur :
 
 **Ce que 0020 ne fait pas, et doit continuer de ne pas faire** : il ne monte rien de force, ne
 simule aucun succès et n'ajoute aucun délai arbitraire. Il en retire un.
+
+## 16. Les quatre lots du mandat J4 (D-033)
+
+Les huit arbitrages C1–C5 et E1–E3 sont consignés en **D-033** par le porteur lui-même ; cette
+section ne les redécide pas, elle rend compte de leur mise en œuvre. Chaque lot est soumis à la
+relecture contradictoire indépendante avant validation.
+
+### 16.1 LOT J4-CI — fiabilisation des tests
+
+**La CI nº 145 a confirmé R3-b.** Run 47071224680 au commit `c144a27`, test 1398,
+`clock_test.cpp:227`, `CHECK(few.observed_changes > 0)`, expansion `0 > 0`. La cause est celle que
+la revue avait nommée : le compteur de changements était **partagé et écrasé** par chaque lecteur
+(`store`, non `fetch_add`), donc un lecteur n'ayant rien vu effaçait un lecteur ayant vu. La
+condition d'arrêt du rédacteur ne pouvait alors jamais se lire comme atteinte, la campagne allait
+jusqu'à son échéance, et l'assertion portait sur un compteur à zéro.
+
+**C'est la troisième fois qu'un de mes tests échoue en CI en passant localement** (nº 138 sur
+`ec3c1f3`, nº 142 sur `c94fa68`, nº 145 sur `c144a27`). Les trois causes étaient dans le test, non
+dans le code mesuré, et les trois étaient de la même nature : un test sensible au temps ou à
+l'ordonnancement. La conclusion est consignée comme règle : **un contrôle local vert ne vaut pas
+preuve**, et une propriété de concurrence ne se vérifie pas en espérant un entrelacement.
+
+Traitement des réserves résiduelles :
+
+| Réserve | Traitement |
+|---|---|
+| **R1-b** temporisation | La valeur **par défaut réelle** est lue **avant** que quoi que ce soit ne la pose (`Get() == 0`). Le compteur est **isolé par structure overlapped**, dans un anneau borné des 64 dernières : une opération concurrente ne peut plus déplacer la réponse d'une autre, ce qu'un total global ne pouvait pas promettre. Une structure jamais différée répond **-1**, et non un zéro qu'on pourrait lire comme « aucune attente ». Aucune mesure de durée réelle. |
+| **R2-b** durée de vie | La barrière est détenue par un `shared_ptr` que le travail capture **par valeur** ; un garde l'ouvre **dans son destructeur** ; et un **second garde**, détruit après le premier, attend que la structure quitte `IO_PENDING` avant la fin de la portée — parce que le travail écrit aussi dans de la mémoire invitée que le harnais de test possède. Chemins normaux **et** chemins d'échec. |
+| **R3-b** concurrence | **Deux validations distinctes.** (1) Le banc de charge, avec **comptabilisation individuelle** : chaque lecteur a son compteur, et le test vérifie le **minimum**, donc la participation de chacun ; la campagne est bornée par un plafond en plus de l'échéance, et la façon dont elle s'est terminée est **rapportée**, non affirmée. (2) Un **test déterministe** : l'horloge appelle désormais un crochet **à l'intérieur** de la fenêtre qu'un rédacteur ouvre — génération impaire, horloge hôte lue, ancrage non encore publié. Le test gare un lecteur, laisse le rédacteur atteindre la fenêtre, y relâche le lecteur, attend qu'il ait **commencé** sa lecture, puis vérifie que sa réponse se situe entre les deux lectures qui encadrent la fenêtre. Le lecteur est donc **prouvé** dans la fenêtre ; avec la fréquence divisée par deux — le sens qui ferait reculer le temps — l'assertion échoue sans le compteur de génération et tient avec. Le crochet est nul dans toute construction qui ne le pose pas. |
+| **R4** documentation | **Erreur arithmétique corrigée** : soixante ancrages par seconde, 56 octets chacun, font 3 360 octets par seconde, **201 600 octets par minute, soit environ 197 Kio/minute** — et non les 13 Ko annoncés, faux d'un facteur quinze. Les cinq conditions de validité de la borne sont conservées. **Aucun mécanisme de libération introduit.** |
+
+**Ce qui n'est pas acquis** : ces amendements ne sont **pas compilés**. L'essai utilisateur en
+cours interdit la reconstruction, et une assertion qui n'a pas tourné n'est pas une assertion
+vérifiée. Les critères d'acceptation du lot — tests reproductibles, aucun test désactivé, aucune
+assertion affaiblie, CI verte sur le SHA soumis — ne pourront être constatés qu'après
+autorisation de reconstruire.
+
+### 16.2 LOT J4-REG — diagnostic du plantage interactif
+
+La sonde privée `boot_probe_save.cpp` est écrite et attend la construction. Et l'audit par chaîne
+(§16.3) apporte, sans qu'on le lui ait demandé, un résultat qui **change la priorité des
+hypothèses** :
+
+- **`sub_82FFA5E0` n'est pas incriminée** : sa chaîne de deux corps est un **faux positif
+  démontré**, elle restaure ses registres et équilibre son cadre.
+- `sub_83038050`, `sub_83035C50`, `sub_83036F90`, `sub_82F01328` ne sont **même pas candidats**.
+
+Donc, dans ce modèle, **aucune fonction du chemin reconstruit statiquement ne perd de registre**.
+La suspicion du §13.4 n'est pas confirmée et n'est pas reportée comme si elle l'était.
+
+**Correction minimale envisageable : aucune, aujourd'hui.** Il n'y a pas de site fautif identifié,
+donc rien à corriger. Les trois lectures restantes, et ce que chacune coûterait :
+
+| Lecture | Correction envisageable | Portée et risques | Arbitrage requis |
+|---|---|---|---|
+| un appelé **transitif**, hors du chemin reconstruit | si c'est un fragment mal rattaché : le déclarer *chunk* de son parent (voie 0011 / G-6) | configuration des amorces ⇒ **nouvelle génération du code invité** ; risque de déplacer d'autres frontières | **oui**, avant toute régénération |
+| un **appel indirect**, hors de portée du modèle | identifier la cible à l'exécution, puis comme ci-dessus | idem | **oui** |
+| le chemin exécuté **n'est pas** celui reconstruit | aucune : refaire la reconstruction | nulle | non |
+
+Aucune de ces voies n'est engagée. **Si la correction relève du découpage, elle exigera une
+régénération, et je demanderai l'arbitrage avant de la préparer.** Aucune modification
+supplémentaire de la couche de stockage n'est faite : il n'y a pas de preuve nouvelle qui la
+justifie.
+
+### 16.3 LOT J4-STATIC — l'outil existe et a tourné
+
+`tools/chain_audit.py`, 19 tests synthétiques couvrant les douze cas demandés, câblé en
+auto-test. Résultats complets au §8 de `docs/J4_STATIC_CHECK_FEASIBILITY.md`. En une ligne :
+**26 012 candidats bruts → 102 violations démontrées, 1 389 faux positifs démontrés, 24 521
+indéterminés, 0 non analysable**, sur 89 673 chaînes reconstituées. Les 2 234 rattachements
+ambigus tombent en indéterminé, jamais en faux positif ; aucun saut en queue n'est compté comme
+une continuation sans preuve.
+
+### 16.4 LOT J4-DEFERRED — 0020 conservé, et rendu explicite
+
+Conforme à E1–E3 : un réglage **global**, `kernel.deferred_overlapped_delay_ms`, **zéro par
+défaut**, sans délai particulier pour les dialogues ni réglage par famille, et le comportement
+antérieur se retrouve en portant la valeur à **100**, sans reconstruction.
+
+- **Inscrit dans la configuration de lancement** : le fichier `wc2010.toml` du dossier privé porte
+  désormais le réglage, avec la raison du choix et la façon de le révoquer. L'état cesse d'être
+  implicite dans les défauts du SDK.
+- **Journalisé au démarrage** : le répartiteur dit `deferred overlapped delay: N ms` **une fois
+  par titre**, à sa construction. Aucune donnée privée, aucune répétition.
+- **Les quatre opérations concernées** sont énumérées au §15.1 : deux chemins de dialogue, le
+  dialogue sans affichage, l'énumération de contenu, la création et le montage de contenu.
+- **Le contrat de complétion asynchrone n'est pas touché** : `CompleteOverlappedEx` écrit l'erreur
+  étendue, puis la longueur, puis le **résultat en dernier**, sous barrière de publication, signale
+  ensuite l'événement fourni par le titre et dépose l'APC si une routine de complétion est posée.
+  0020 retire un sommeil ; il ne réordonne rien.
+- **0020 n'est pas la résolution du plantage interactif**, et n'est pas présenté comme telle.
