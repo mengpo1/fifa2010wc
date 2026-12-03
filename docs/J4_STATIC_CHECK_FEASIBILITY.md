@@ -181,3 +181,67 @@ un chemin exécuté **différent** de celui reconstruit.
 - **Le modèle ne valide pas le générateur** : un code cohérent mais faux passe.
 - **Une violation « démontrée » l'est dans le modèle analysé**, pas dans l'exécution : elle dit
   qu'aucune sortie suivie ne restaure, pas que le chemin est pris.
+
+## 9. Le modèle par chemins (D-035, réserves S1 à S4) — ce qu'il a produit, et pourquoi il n'est pas prêt
+
+Le porteur a retenu l'option B : énumérer la famille avant de corriger. Le travail a commencé par
+le modèle, puisque c'est lui que les réserves visent. Il a produit trois résultats, dont **deux
+défauts réels de l'outil** et une limite structurelle.
+
+### 9.1 Deux défauts du modèle, trouvés et corrigés
+
+**Défaut 1 — les sauts en queue imbriqués étaient invisibles.** Les motifs étaient ancrés sur une
+indentation d'un seul niveau (`^\t`). Un `REX_MUSTTAIL` émis **dans un bloc** — donc indenté
+davantage — n'était pas vu. Conséquence : des chaînes étaient coupées court et des continuations
+comptées comme absentes. C'est la réserve **S4** dans son sens le plus littéral : toutes les
+sorties doivent être examinées, et certaines ne l'étaient pas du tout.
+
+**Défaut 2 — les boucles n'avaient aucune sortie.** Le motif de branchement inconditionnel était
+`^(?:b|ba)[a-z+-]* 0x…`, qui reconnaît aussi `bdnz`, `bne`, `beq` — et même `bl`. Tout
+branchement conditionnel était donc traité comme inconditionnel, **sans chemin de continuation**,
+de sorte qu'une boucle ne pouvait jamais se terminer et qu'aucun chemin n'atteignait d'épilogue.
+Sur la chaîne de G-8, dont la réponse est connue, le moteur rapportait **zéro chemin**. La
+reconnaissance passe maintenant par le mnémonique, et ce qu'elle ne reconnaît pas est **dit**.
+
+**Effet mesuré de ces deux corrections** sur le module :
+
+| | avant | après |
+|---|---|---|
+| chaînes | 89 673 | **89 509** |
+| continuations démontrées | 13 069 | 13 093 |
+| **rattachements ambigus** | 2 234 | **3 018** |
+| **chaînes cycliques** | 56 | **828** |
+| candidats bruts | 26 012 | 26 325 |
+| violations démontrées | 102 | **102** |
+| faux positifs démontrés | 1 389 | 1 343 |
+| indéterminés | 24 521 | 24 880 |
+
+**Les chiffres publiés au §8 étaient donc faussés** : environ 780 continuations échappaient au
+modèle et 772 cycles n'étaient pas vus. Le nombre de violations démontrées, lui, ne bouge pas.
+Toute lecture du §8 doit être remplacée par ce tableau.
+
+### 9.2 La limite structurelle, et pourquoi l'énumération n'est pas prête
+
+Le moteur par chemins posait les instructions d'une chaîne dans **un espace d'adresses plat**.
+C'est faux : le générateur **duplique les blocs partagés** dans chaque corps qui peut les
+atteindre. Sur la chaîne de G-8, 55 instructions occupent **50 adresses distinctes** — cinq
+adresses (`0x833ad57c`–`0x833ad58c`, le bloc d'épilogue) existent **dans deux corps à la fois**.
+Un dictionnaire indexé par adresse en perd une copie, et le flot interne d'un corps est confondu
+avec celui d'un autre.
+
+Le modèle juste est donc **un graphe par corps**, relié par les sauts en queue, avec des adresses
+**portées par le corps** et non globales. C'est une refonte du moteur, pas un ajustement.
+
+**Conséquence, et elle est honnête** : l'énumération de la famille n'est pas prête, et la rendre
+sûre dépasse le temps que l'objectif prioritaire — le premier match jouable — peut lui consacrer
+maintenant. C'est exactement le cas que le porteur avait prévu en autorisant le repli.
+
+### 9.3 Ce que S1 à S4 valent à cette heure
+
+| Réserve | État |
+|---|---|
+| **S1** — chaque chemin de sortie considéré | **partiellement** : le moteur par chemins le fait, mais il n'est pas sûr (§9.2). Le modèle par ensembles, lui, ne le fait pas. |
+| **S2** — suivre le déplacement de pile, pas la présence d'une libération | **écrit** (déplacement suivi instruction par instruction), **non validé** faute d'un moteur sûr |
+| **S3** — définir ce qui fait un verdict démontré | **défini** : une sortie suivie jusqu'au bout, un déplacement nul, et chaque registre sauvegardé restauré **depuis son emplacement**. Non encore appliqué au module. |
+| **S4** — toutes les destinations de sortie | **corrigé en partie** : les sauts en queue imbriqués sont désormais vus (défaut 1), et les branchements conditionnels gardent leur chute (défaut 2) |
+| S5, S6 | ouvertes |

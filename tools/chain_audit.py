@@ -49,9 +49,10 @@ import re
 import sys
 
 DEFINE = re.compile(r"^DEFINE_REX_FUNC\((\w+)\)")
-COMMENT = re.compile(r"^\t// (.+?)\s*$")
-TAIL = re.compile(r"^\tREX_MUSTTAIL return (\w+)\(ctx, base\);$")
-CALL_EMITTED = re.compile(r"^\t(?:\w+ = )?(sub_[0-9A-F]{8})\(ctx, base\);$")
+COMMENT = re.compile(r"^\s*// (.+?)\s*$")
+TAIL = re.compile(r"^\s*REX_MUSTTAIL return (\w+)\(ctx, base\);$")
+LABEL = re.compile(r"^\s*loc_([0-9A-F]+):")
+CALL_EMITTED = re.compile(r"^\s*(?:\w+ = )?(sub_[0-9A-F]{8})\(ctx, base\);$")
 REGISTERED = re.compile(r"\{ 0x([0-9A-F]{8}), (\w+) \}")
 MILLICODE = re.compile(r"^__(save|rest)(gprlr|fpr|vmx)_(\d+)$")
 
@@ -106,6 +107,9 @@ class Body:
         self.tails = []        # targets of REX_MUSTTAIL
         self.emitted_calls = []  # targets the builder wrote as a call
         self.returns = 0
+        # The emission order, with the labels that reset the guest address: ("label", address) or
+        # ("ins", text). The path engine needs it to lay a chain out at its real addresses.
+        self.stream = []
 
     @property
     def count(self):
@@ -126,9 +130,14 @@ def read_module(folder):
                     continue
                 if current is None:
                     continue
+                label = LABEL.match(line)
+                if label:
+                    current.stream.append(("label", int(label.group(1), 16)))
+                    continue
                 text = COMMENT.match(line)
                 if text:
                     current.instructions.append(text.group(1))
+                    current.stream.append(("ins", text.group(1)))
                     continue
                 tail = TAIL.match(line)
                 if tail:
@@ -302,6 +311,259 @@ def build_chains(folder, bodies, registered):
     return chains, links, millicode, cycles
 
 
+# --- the path engine (D-035, reserves S1 to S4) ----------------------------------------------
+#
+# What the first model did, and why it was not enough. It gathered the registers a chain wrote,
+# saved and restored into three sets and compared them. An independent review was right that sets
+# demonstrate nothing: not the order, not the memory slots, not whether a *particular exit* passes
+# through the restore (S3). They also hid the shape that has now broken this port three times --
+# a function cut into fragments where the save is in one piece, the restore in another, and one
+# exit reaches the caller without it (J3, G-7, G-8).
+#
+# So a verdict is now reached per **path**. The chain's instructions are laid out at their guest
+# addresses, a control-flow graph is built from the branches the generator emitted, and every path
+# from the head to an exit is walked while tracking:
+#
+#   - the displacement of the stack pointer, so "a release exists somewhere" is never mistaken for
+#     "this path releases what it allocated" (S2);
+#   - which registers were saved, at which **absolute slot**, and which of those were restored
+#     from that same slot before the exit (S3);
+#   - every exit, and every destination of every tail call, not one of them (S1, S4).
+#
+# What it refuses to decide, and says so: a path that reaches an indirect branch, a computed
+# target, or an address outside the chain is **undetermined**, never clean.
+
+STWU = re.compile(r"^stwu r1,-(\d+)\(r1\)$")
+ADDI_R1 = re.compile(r"^addi r1,r1,(-?\d+)$")
+R1_UNKNOWN = re.compile(r"^(?:mr r1,r\d+|lwz r1,0\(r1\)|ld r1,0\(r1\)|addi r1,r\d+,-?\d+)$")
+SAVE_SLOT = re.compile(rf"^(?:std|stw) {NONVOLATILE},(-?\d+)\(r1\)$")
+REST_SLOT = re.compile(rf"^(?:ld|lwz) {NONVOLATILE},(-?\d+)\(r1\)$")
+# One regex, and the mnemonic decides -- because a greedy alternation does not. A first version
+# matched an unconditional branch as `^(?:b|ba)[a-z+-]* 0x...`, which also matches `bdnz`, `bne`
+# and even `bl`: every loop then had no way out, no path ever reached an epilogue, and the engine
+# reported no paths at all on a chain whose defect was known. The mnemonic is now parsed, and
+# anything unrecognised is said rather than guessed.
+MNEMONIC = re.compile(r"^([a-z][a-z0-9_.+-]*)(?:\s+(.*))?$")
+UNCONDITIONAL = {"b", "ba", "b+", "b-"}
+CALLS = {"bl", "bla", "bl+", "bl-"}
+RETURNS = {"blr", "blr+", "blr-"}
+INDIRECT_EXITS = {"bctr", "bctr+", "bctr-", "blrl", "bcctr"}
+INDIRECT_CALLS = {"bctrl", "bctrl+", "bctrl-", "bcctrl"}
+TARGET = re.compile(r"(?:cr\d,)?0x([0-9a-f]+)\s*$")
+
+
+def flow_of(text):
+    """(kind, target) for one instruction: how the flow leaves it.
+
+    kind is one of "straight", "call", "branch", "conditional", "return", "indirect exit",
+    "indirect call", "unknown branch". A conditional branch keeps its fall-through; an
+    unconditional one does not; a call does not change the path, because the callee is judged as
+    its own chain.
+    """
+    found = MNEMONIC.match(text)
+    if not found:
+        return "straight", None
+    mnemonic, rest = found.group(1), found.group(2) or ""
+    base = mnemonic.rstrip("+-")
+    target = None
+    hit = TARGET.search(rest)
+    if hit:
+        target = int(hit.group(1), 16)
+    if mnemonic in RETURNS or base == "blr":
+        return "return", None
+    if mnemonic in INDIRECT_EXITS or base in ("bctr", "blrl", "bcctr"):
+        return "indirect exit", None
+    if mnemonic in INDIRECT_CALLS or base in ("bctrl", "bcctrl"):
+        return "indirect call", None
+    if mnemonic in CALLS or base in ("bl", "bla"):
+        return "call", target
+    if mnemonic in UNCONDITIONAL or base in ("b", "ba"):
+        return ("branch", target) if target is not None else ("unknown branch", None)
+    if base.startswith("b") and target is not None:
+        # Every other b-mnemonic with a target is conditional: bc, bne, beq, bdnz, bdz and the
+        # rest. Keeping the fall-through is what lets a loop end.
+        return "conditional", target
+    if base.startswith("b") and base not in ("bl", "b"):
+        return "unknown branch", None
+    return "straight", None
+
+MAX_STATES = 40000
+
+
+def chain_instructions(chain, bodies, registered, address_of):
+    """[(address, text)] for a whole chain, at guest addresses, in emission order.
+
+    A loc_ label in the generated text resets the address, which is how the generator writes a
+    block that is not contiguous with the previous one.
+    """
+    out = []
+    for name in chain:
+        body = bodies.get(name)
+        if body is None:
+            continue
+        at = address_of.get(name)
+        if at is None:
+            continue
+        for item in body.stream:
+            if item[0] == "label":
+                at = item[1]
+                continue
+            out.append((at, item[1]))
+            at += 4
+    return out
+
+
+def exits_and_graph(instructions, inside):
+    """({address: [targets]}, {address: kind}) -- the flow, and where a path leaves the chain."""
+    by_address = {address: text for address, text in instructions}
+    order = [address for address, _text in instructions]
+    index = {address: i for i, address in enumerate(order)}
+    graph, leaves = {}, {}
+    for i, address in enumerate(order):
+        text = by_address[address]
+        next_address = order[i + 1] if i + 1 < len(order) else None
+        targets = []
+        kind, target = flow_of(text)
+        if kind == "return":
+            leaves[address] = "return"
+        elif kind == "indirect exit":
+            leaves[address] = "an indirect branch"
+        elif kind == "unknown branch":
+            leaves[address] = "a branch the model does not recognise"
+        elif kind == "branch":
+            if target in inside:
+                targets.append(target)
+            else:
+                leaves[address] = "a branch out of the chain"
+        elif kind == "conditional":
+            if target in inside:
+                targets.append(target)
+            else:
+                leaves[address] = "a conditional branch out of the chain"
+            if next_address is not None:
+                targets.append(next_address)
+            else:
+                leaves.setdefault(address, "the end of the chain")
+        else:
+            # "straight", "call" and "indirect call" all continue at the next instruction.
+            if next_address is not None:
+                targets.append(next_address)
+            else:
+                leaves[address] = "the end of the chain"
+        graph[address] = targets
+    return graph, leaves, by_address, order
+
+
+def walk_paths(chain, bodies, registered, address_of, millicode):
+    """Per-path verdicts for one chain.
+
+    Returns (paths, states_visited) where each path is a dict with the exit it reached, the stack
+    displacement there, the registers saved and not restored, and whether the model could follow
+    it to the end.
+    """
+    instructions = chain_instructions(chain, bodies, registered, address_of)
+    if not instructions:
+        return [], 0
+    inside = {address for address, _text in instructions}
+    graph, leaves, by_address, order = exits_and_graph(instructions, inside)
+    head = order[0]
+    results = []
+    seen = set()
+    stack = [(head, 0, frozenset(), frozenset(), 0)]
+    states = 0
+    while stack:
+        address, displacement, saved, restored, depth = stack.pop()
+        states += 1
+        if states > MAX_STATES:
+            results.append({"exit": "the state budget", "determined": False,
+                            "displacement": None, "missing": [], "why": "too many paths"})
+            break
+        key = (address, displacement, saved, restored)
+        if key in seen:
+            continue
+        seen.add(key)
+        text = by_address.get(address)
+        if text is None:
+            continue
+        unknown_r1 = False
+        found = STWU.match(text)
+        if found:
+            displacement -= int(found.group(1))
+        else:
+            found = ADDI_R1.match(text)
+            if found:
+                displacement += int(found.group(1))
+            elif R1_UNKNOWN.match(text):
+                unknown_r1 = True
+        found = SAVE_SLOT.match(text)
+        if found:
+            saved = saved | {(found.group(1), displacement + int(found.group(2)))}
+        found = REST_SLOT.match(text)
+        if found:
+            slot = (found.group(1), displacement + int(found.group(2)))
+            restored = restored | {slot}
+        kind, target = flow_of(text)
+        if target is not None and kind in ("call", "branch", "conditional"):
+            helper = millicode.get(target)
+            if helper:
+                which, family, first = helper
+                if family == "gprlr":
+                    bag = {(f"r{number}", "millicode") for number in range(first, 32)}
+                    if which == "save":
+                        saved = saved | bag
+                    else:
+                        restored = restored | bag
+        if unknown_r1:
+            results.append({"exit": f"{address:#010x}", "determined": False,
+                            "displacement": None, "missing": [],
+                            "why": "the stack pointer is set from a value the model cannot follow"})
+            continue
+        if address in leaves:
+            why = leaves[address]
+            determined = why == "return"
+            missing = sorted(f"{r}@{s}" for r, s in (saved - restored))
+            results.append({"exit": f"{address:#010x} ({why})", "determined": determined,
+                            "displacement": displacement, "missing": missing,
+                            "why": None if determined else why})
+            if why != "return":
+                continue
+            continue
+        for target in graph.get(address, []):
+            stack.append((target, displacement, saved, restored, depth + 1))
+    return results, states
+
+
+def shape_of(chain, bodies, registered, address_of, millicode, links):
+    """The structural defect of J3, G-7 and G-8, or None.
+
+    It is one shape, stated once: a chain of more than one fragment where some exit the model can
+    follow to the end either leaves the stack displaced or leaves a register saved and never
+    restored from its slot. Anything the model cannot follow is reported apart, never as clean.
+    """
+    paths, states = walk_paths(chain, bodies, registered, address_of, millicode)
+    determined = [p for p in paths if p["determined"]]
+    undetermined = [p for p in paths if not p["determined"]]
+    bad = [p for p in determined if p["displacement"] != 0 or p["missing"]]
+    good = [p for p in determined if p["displacement"] == 0 and not p["missing"]]
+    cut = len(chain) > 1
+    return {
+        "head": chain[0],
+        "fragments": len(chain),
+        "paths": len(paths),
+        "determined": len(determined),
+        "undetermined": len(undetermined),
+        "bad_paths": bad,
+        "good_paths": len(good),
+        "states": states,
+        "cut": cut,
+        # The shape: a cut chain with at least one followable exit that does not restore, and at
+        # least one that does -- which is what makes it a *split* epilogue rather than a function
+        # that simply never restores.
+        "is_shape": bool(cut and bad and good),
+        "is_violation": bool(bad),
+    }
+
+
 def suspicion_of(body, millicode):
     """What a body-by-body detector would see: (unrestored registers, frame left open)."""
     written, saved, restored = registers_of(body, millicode)
@@ -417,6 +679,36 @@ def classify(folder, executed=frozenset()):
     return out, coverage
 
 
+def enumerate_shape(folder, executed=frozenset(), only=None):
+    """The regions that show the structural defect of J3, G-7 and G-8.
+
+    `only` restricts the pass to chains whose head is in that set of names, which is how the
+    detector is checked against a region whose answer is already known.
+    """
+    registered = read_registered(folder)
+    bodies = read_module(folder)
+    chains, links, millicode, cycles = build_chains(folder, bodies, registered)
+    address_of = {name: address for address, name in registered.items()}
+    rows, skipped = [], 0
+    for chain in chains:
+        if chain[0].startswith("__"):
+            continue
+        if only is not None and chain[0] not in only:
+            continue
+        if len(chain) < 2:
+            continue
+        verdict = shape_of(chain, bodies, registered, address_of, millicode, links)
+        verdict["chain"] = chain
+        verdict["cyclic"] = chain[0] in cycles
+        verdict["executed"] = any(address_of.get(n) in executed for n in chain)
+        if verdict["states"] > MAX_STATES:
+            skipped += 1
+        if verdict["is_violation"] or verdict["is_shape"]:
+            rows.append(verdict)
+    rows.sort(key=lambda r: (not r["executed"], not r["is_shape"], r["head"]))
+    return rows, skipped
+
+
 def read_executed(paths):
     """Guest addresses named by dynamic evidence: crash reports, probe logs, anything."""
     out = set()
@@ -484,6 +776,11 @@ def main(argv):
                         help="a log or crash report whose guest addresses mark executed paths")
     parser.add_argument("--category", action="append", default=[],
                         help="list the chains of these categories (repeatable)")
+    parser.add_argument("--shape", action="store_true",
+                        help="enumerate the regions that show the structural defect of J3, G-7 "
+                             "and G-8, judged per path")
+    parser.add_argument("--only", action="append", default=[],
+                        help="restrict --shape to these chain heads (repeatable)")
     parser.add_argument("--save", help="write a snapshot for the differential mode")
     parser.add_argument("--against", help="compare with a snapshot instead of summarising")
     args = parser.parse_args(argv)
@@ -495,6 +792,24 @@ def main(argv):
     if not os.path.isdir(folder):
         print(f"no generated module at {folder}", file=sys.stderr)
         return 2
+
+    if args.shape:
+        rows, skipped = enumerate_shape(folder, read_executed(args.executed),
+                                        set(args.only) or None)
+        print(f"chains showing the shape or a violation: {len(rows)}"
+              + (f", {skipped} over the state budget" if skipped else ""))
+        for row in rows:
+            mark = " [executed]" if row["executed"] else ""
+            kind = "shape" if row["is_shape"] else "violation"
+            print(f"  {row['head']:14s} {kind:9s} fragments {row['fragments']} "
+                  f"paths {row['paths']} (determined {row['determined']}, "
+                  f"undetermined {row['undetermined']}), good exits {row['good_paths']}, "
+                  f"bad exits {len(row['bad_paths'])}"
+                  + (" , cyclic" if row["cyclic"] else "") + mark)
+            for bad in row["bad_paths"][:4]:
+                print(f"      exit {bad['exit']}: displacement {bad['displacement']}, "
+                      f"saved and never restored {bad['missing']}")
+        return 0
 
     classified, coverage = classify(folder, read_executed(args.executed))
     if args.against:
