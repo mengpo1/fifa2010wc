@@ -1178,3 +1178,21 @@ antérieur se retrouve en portant la valeur à **100**, sans reconstruction.
   ensuite l'événement fourni par le titre et dépose l'APC si une routine de complétion est posée.
   0020 retire un sommeil ; il ne réordonne rien.
 - **0020 n'est pas la résolution du plantage interactif**, et n'est pas présenté comme telle.
+
+### 16.5 Un plantage précoce observé une fois, et ce qu'il n'est pas [V]
+
+La quinzième fenêtre d'essai est morte en quelques secondes sur une signature **différente** de
+celle des quatorze précédentes : lecture de l'adresse invitée **`0x00000004`**, fil
+`XThreadB7FE6C0`, `lr 0x82050594`, `r3 = r31 = 0x8217D400`. C'est la famille « lecture à 0x04 sur
+un autre fil » déjà aperçue en J3, où elle ne s'était produite qu'avec un binaire instrumenté
+(§11.11).
+
+Elle est survenue juste après l'ajout du fichier de configuration de lancement, donc la question
+se posait. **Elle a été posée et tranchée** : trois essais contrôlés de 100 s — **deux avec** le
+fichier, **un sans** — **aucun plantage**. La configuration de lancement n'est donc **pas** en
+cause, et la corrélation d'un seul essai était fortuite. Les bibliothèques en service sont les
+bibliothèques tracées, ce qui déplace l'ordonnancement : c'est cohérent avec une famille qui ne
+s'était manifestée qu'instrumentée, et cela reste une **hypothèse**.
+
+Compte des essais à cette heure : **seize fenêtres**, **quatorze plantages** — treize au point de
+sauvegarde avec des registres identiques, et celui-ci, une fois, ailleurs.
