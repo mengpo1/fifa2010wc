@@ -197,6 +197,11 @@ llvmPackages_20.stdenv.mkDerivation {
     # whose address translation failure drops the whole load in silence (D-025, J4-07;
     # diagnostic). 0028 closed all five rasterization mechanisms.
     ../patches/rexglue-sdk/0029-constant-write-paths.patch
+    # 0030: the same count moved to WriteRegister, the one point every write path
+    # reaches, with the shape of each written value (D-025, J4-07; diagnostic). 0029
+    # counted two helpers of several and read as a fact about the title; the finite
+    # constants sitting in c0-c31 contradicted it.
+    ../patches/rexglue-sdk/0030-constant-writes-at-the-register.patch
   ];
 
   nativeBuildInputs = [

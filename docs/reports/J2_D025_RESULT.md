@@ -2424,3 +2424,64 @@ ne se distingue pas d'un instrument en panne.
 
 La sortie silencieuse n'est **pas** touchée. Si le compte s'avère élevé, ce qu'il convient d'en
 faire est une décision du porteur, non l'effet de bord d'une mesure.
+
+## 29. 0029 : un résultat solide, et un défaut de mon propre instrument
+
+Runs `j407-constwrites-193355Z` (mort au démarrage) et `j407-constwrites2-193745Z` (match atteint,
+866,8 dessins par trame). Totaux sur **744 fenêtres** d'une seconde, lanceur, chargement et match
+confondus.
+
+### 29.1 Ce que 0029 établit, et qui tient
+
+| Mesure | Valeur |
+|---|---|
+| `LOAD_ALU_CONSTANT` émis, dans le match | ~**40 000 par seconde** |
+| Chargements de type ALU | la totalité ; fetch, bool, loop, bloc de registres : 0 |
+| **Chargements jetés faute de traduction d'adresse** | **0, sur les 744 fenêtres** |
+
+**La sortie silencieuse de `ExecutePacketType3_LOAD_ALU_CONSTANT` ne se déclenche jamais dans ce
+titre.** L'hypothèse « un envoi de matrices d'os perdu par ce chemin » est **écartée**. Ce compteur
+était au bon endroit et n'a pas besoin d'être revu.
+
+### 29.2 Ce que 0029 n'établit pas, et pourquoi
+
+Écritures de constantes flottantes relevées par les deux chemins comptés, en mots, sur 744
+fenêtres :
+
+| Région | Depuis l'anneau | Depuis la mémoire |
+|---|---|---|
+| c0-31 | 0 | **0** |
+| c32-63 | 0 | 17 422 896 |
+| c64-95 à c192-223 | 0 | **0** |
+| c224-255 | 0 | 109 966 672 |
+
+Zéro fenêtre avec une écriture dans `c64-c223`. La conclusion tentante serait « le titre n'écrit
+jamais cette bande ». **Elle n'est pas établie**, et c'est le tableau lui-même qui le montre :
+`c0-31` ne reçoit pas un mot, alors que 0027 y a mesuré **environ 28 constantes finies par
+dessin** dans le même match. Un fichier de registres déclaré `u32 values[kRegisterCount]{}`, donc
+initialisé à zéro, ne peut pas contenir des valeurs que personne n'écrit.
+
+**Mon instrument manquait un chemin.** `WriteALURangeFromRing` et `WriteALURangeFromMem` sont deux
+aides parmi plusieurs : `PM4_SET_SHADER_CONSTANTS` appelle le writer générique avec un index
+**absolu** et ne passe jamais par l'aide ALU, et un paquet de type 0 écrit les registres
+directement. J'ai compté deux chemins sur plusieurs et je l'ai lu comme un fait sur le titre.
+
+### 29.3 Le correctif 0030
+
+Le compteur descend dans `CommandProcessor::WriteRegister`, **point unique que tous les chemins
+atteignent**. Une écriture qui tombe dans les 1 024 mots du bloc flottant est comptée par région
+de 32 constantes, et **la forme de la valeur est comptée avec** : une écriture dont l'exposant est
+plein est comptée à part. Cela distingue une région qui *contient* des valeurs non finies d'une
+région que le titre *remplit* de telles valeurs — et c'est toute la question sur `c64-c191`.
+
+Les deux compteurs de chemin sont conservés : l'écart entre eux et le total fait apparaître un
+troisième chemin s'il porte du trafic.
+
+### 29.4 Une récurrence de la famille 0x04 au démarrage
+
+Le premier lancement avec 0029 est mort avant tout comptage : `SIGSEGV`, lecture invitée de
+l'adresse `0x00000004`, fil invité `XThreadEDFFD6C0`, `lr 0x82050594`, `r1 0x701EFBF0`. C'est la
+signature de la famille de plantage 0x04 au démarrage, tenue à part depuis D-032. Je ne l'attribue
+pas au correctif — le code ajouté tourne sur le fil GPU, le plantage est dans un fil du titre —
+mais je consigne la récurrence. Le second lancement, binaires identiques, a démarré normalement.
+Cette famille reste ouverte, et trois non-reproductions ne prouvent toujours rien.
