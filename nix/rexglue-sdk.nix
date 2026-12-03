@@ -186,6 +186,12 @@ llvmPackages_20.stdenv.mkDerivation {
     # 0026 refuted the reading that values which are not finite separate the visible
     # from the absent: a visible family carries the same shape.
     ../patches/rexglue-sdk/0027-zero-profile-and-target.patch
+    # 0028: the eleven registers that decide whether a family's triangles survive --
+    # cull, depth, blend, colour mask, scissor and viewport -- raw and per family
+    # (D-025, J4-07; diagnostic). 0027 closed the constant block and the render target:
+    # the player-shaped families draw into the same target as the visible pitch, with
+    # the same block layout.
+    ../patches/rexglue-sdk/0028-raster-state.patch
   ];
 
   nativeBuildInputs = [

@@ -2291,3 +2291,69 @@ indépendantes :
    affirmation, et la comparaison entre familles n'en a pas besoin.
 
 Les registres sont lus, jamais écrits. Aucun dessin ne change.
+
+## 27. 0027 : la cible de rendu et le bloc de constantes sont écartés tous les deux
+
+Run `j407-zeros-191241Z`, match atteint, 715,1 dessins par trame, 22 jeux de constantes distincts,
+jeu dominant inchangé sur 60 trames.
+
+### 27.1 Les joueurs dessinent dans la cible du terrain visible
+
+| Famille | Dessins | Index/dessin | surface | profondeur |
+|---|---|---|---|---|
+| `d2bd5bc0 / cdf2d23f` (terrain, **visible**) | 54 | 4 334 | `0a010280` | `000102e0` |
+| les **sept** familles en forme de joueur | 42 à 44 | 492 à 4 404 | `0a010280` | `000102e0` |
+| interface, petites familles | 1 à 72 | 1 à 3 201 | `14000500` | `000102d0` |
+
+Deux cibles dans la trame, et **les joueurs partagent celle du terrain visible**. La lecture
+« géométrie rendue là où rien n'atteint l'écran » est **écartée**.
+
+### 27.2 La disposition du bloc est la même partout
+
+Constantes par dessin, f finies / z nulles / n non finies :
+
+| Famille | c0-31 | c32-63 | c64-95 | c96-191 | c192-223 | c224-255 |
+|---|---|---|---|---|---|---|
+| Terrain visible, 54 dessins | 26f 1z 5n | 24f 0z 8n | 0f 0z **32n** | 0f 0z **32n** | 4f 0z 28n | 19f 13z 0n |
+| Joueur, 44 dessins | 28f 1z 3n | 22f 2z 8n | 0f 0z **32n** | 0f 0z **32n** | 4f 0z 28n | 19f 13z 0n |
+| Interface, 72 dessins | 30f 2z 0n | 28f 4z 0n | 0f 0z **32n** | 0f 0z **32n** | 4f 0z 28n | 23f 9z 0n |
+
+La bande non finie `c64-c191` est **globale**, présente à l'identique chez le terrain visible et
+chez l'interface. Les zéros sont partout une à quatre constantes par région en bas et neuf à
+treize dans la région haute. **Aucune famille n'a de bloc de zéros là où une autre porte des
+données.**
+
+**Conclusion** : ni les valeurs non finies ni les zéros du bloc de constantes ne séparent ce qui
+s'affiche de ce qui manque. Les deux formes de l'hypothèse « transformation collapsée ou non
+numérique » sont **écartées**.
+
+### 27.3 Ce qui reste : l'état qui décide de la survie d'un triangle
+
+Cinq mécanismes font disparaître une géométrie sans toucher à aucun chiffre relevé jusqu'ici :
+élimination des faces, test de profondeur, mélange, ciseau, fenêtre de vue.
+
+L'un est partiellement fermé : un dessin dont le masque de couleur et les écritures de profondeur
+ne laissent rien à faire sort de `IssueDraw` par `draw_state::IsRasterizationDone`, et 0022 a
+mesuré cette sortie à **zéro** sur tout le match. Chaque dessin soumis écrit quelque chose. Cela ne
+ferme ni un test de profondeur qui rejette, ni un mélange qui annule, ni un ciseau qui exclut.
+
+Le correctif **0028** relève par famille onze registres bruts — `PA_SU_SC_MODE_CNTL`,
+`RB_DEPTHCONTROL`, `RB_BLENDCONTROL0`, `RB_COLOR_MASK`, les deux moitiés de
+`PA_SC_WINDOW_SCISSOR`, `PA_CL_VTE_CNTL` et les quatre échelles et décalages de la fenêtre de vue
+— sur une seconde ligne par famille. Non décodés : la mesure a besoin d'une **comparaison**, pas
+d'une interprétation. Un registre qui diffère entre le terrain visible et les familles de 44 est
+un candidat ; un registre qui concorde n'en est pas.
+
+### 27.4 Le ballon apparu, et ce que je n'attribue pas encore
+
+Le porteur rapporte qu'au dernier essai **le ballon est affiché**, ce qui n'était pas le cas
+auparavant. Entre les deux essais, seul du code de mesure a été ajouté : il n'écrit aucun registre
+mais il **coûte du temps** dans le chemin de dessin — un millier de tests entiers par dessin
+soumis, soit environ 42 millions par seconde. Trois lectures tiennent, et aucune n'est tranchée :
+
+1. une sensibilité au **temps** de ce que le titre affiche, ce qui serait un fait important ;
+2. un match différent (équipes, stade, caméra) ;
+3. un objet déjà présent, remarqué cette fois.
+
+Les deux dernières se tranchent par une question au porteur, sans nouvelle mesure. Je n'attribue
+rien avant sa réponse.
