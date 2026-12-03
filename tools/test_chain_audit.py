@@ -299,15 +299,19 @@ class ReadOnlyTest(AuditCase):
     def test_the_generated_tree_is_not_touched(self):
         self.module().add(0x82000000, "sub_82000000", [
             "mflr r12", "stwu r1,-96(r1)", "li r3,0", "blr"], returns=1).write()
+        def read(path):
+            with open(path, "rb") as handle:
+                return handle.read()
+
         before = {}
         for folder, _dirs, files in os.walk(self.folder):
             for name in files:
                 path = os.path.join(folder, name)
-                before[path] = (os.path.getmtime(path), open(path, "rb").read())
+                before[path] = (os.path.getmtime(path), read(path))
         self.run_audit()
         for path, (when, content) in before.items():
             self.assertEqual(os.path.getmtime(path), when, path)
-            self.assertEqual(open(path, "rb").read(), content, path)
+            self.assertEqual(read(path), content, path)
 
 
 if __name__ == "__main__":
