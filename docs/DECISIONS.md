@@ -1143,3 +1143,51 @@ restaurables, D-007, les protections du harnais, les données originales et priv
 la PR 43 en brouillon et l'absence de fusion sur `main`. J4 reste non validé ;
 le premier match jouable reste la priorité. Les réserves de la revue indépendante et la sonde
 privée des registres restent à traiter selon les mandats correspondants.
+
+## G-7 — Dérogation locale à C-a : rattachement des fragments de `sub_83030C88`
+
+**Statut** : **autorisée par le porteur le 2026-12-03**, dans le cadre de D-025, D-029 (voie 1) et
+D-033. Dérogation **locale** à C-a, **limitée à la région `0x83030C88`–`0x83030F48`**. Même forme
+que G-6, étendue à une seconde région.
+
+### Pourquoi
+
+Le plantage interactif du jalon J4 a une cause mesurée (rapport §17) : `sub_83030C88` alloue
+`stwu r1,-224(r1)` et **rend la main sans libérer**, parce que deux mots adjacents des données du
+jeu — `data @0x824D1D28` et `0x824D1D2C`, la forme d'une **table de saut** — pointent au milieu
+d'elle et la font découper en trois corps. Le premier porte un `return` nu, une sortie sans
+épilogue ; le troisième porte la libération des 224 octets. Son appelante `sub_83035C50` hérite du
+déséquilibre, les registres non volatils sont restaurés depuis la mauvaise mémoire, et
+`sub_83036F90` lit l'adresse invitée 0.
+
+Preuves conservées dans le dossier privé (`evidence/g7-224-byte-loss/`) : deux exécutions de la
+sonde mesurant `-224 octets`, et une exécution de contrôle sans entrée, 300 s, sans déséquilibre.
+
+### Ce qui est déclaré
+
+Dans la surcharge privée du module, **sans supprimer aucune amorce** :
+
+```toml
+0x83030C88 = { end = 0x83030F48, name = "sub_83030C88" }
+0x83030EB0 = { name = "sub_83030EB0", parent = 0x83030C88 }
+0x83030ED0 = { name = "sub_83030ED0", parent = 0x83030C88 }
+```
+
+L'`end` explicite du parent est nécessaire, comme en J3 : sans lui la normalisation abaisse
+l'étendue au premier start suivant. Les deux morceaux restent déclarés dans le fichier des
+amorces : ils conservent **leur corps et leur enregistrement**, donc les deux entrées indirectes
+de la table de saut continuent de résoudre (exigence J3-14, couverte par les tests de 0011).
+
+### Ce que la décision n'autorise pas
+
+Aucune suppression d'amorce, aucune modification du générateur, **aucun correctif SDK compensant
+artificiellement le décalage de pile** — c'est le code d'origine qui doit rendre son cadre. Aucune
+autre région, aucun autre travail dans la même régénération : ni `db16cyc`, ni G-5, ni d'autres
+amorces, ni d'autres optimisations.
+
+### Conditions de validation
+
+Les cinq du rapport §17.5 : différentiel `chain_audit` sans violation nouvelle ; `r1` équilibré
+mesuré par la sonde ; le scénario START franchit l'écran ; suite SDK verte et CI GitHub verte sur
+le SHA soumis ; jalon restaurable. Jalon de référence **avant** régénération :
+`j4-before-g7-2026-12-03` (commit `e94e5c4`, 20 correctifs, arbre généré `f823209b…`).
