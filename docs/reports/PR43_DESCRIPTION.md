@@ -1,3 +1,99 @@
+# Description de la PR nº 43 — D-025 : le match se charge, et la cause de l'absence des joueurs est localisée
+
+> Texte destiné à remplacer la description de la PR nº 43 sur GitHub. Il est versionné ici parce
+> que la clé de déploiement de cette machine n'atteint pas l'API GitHub : c'est le porteur, ou
+> ChatGPT, qui l'y recopie — après vérification.
+
+Exécution par Remote Control sur la machine du porteur, du 2026-11-30 au 2026-12-04.
+**96 commits** sur `claude/j2-b5-host`, sommet **`d45b28c`**. **Aucune fusion sur `main`.**
+PR à garder en brouillon. Rapport complet : `docs/reports/J2_D025_RESULT.md`.
+
+## Où en est le jeu, validé par le porteur
+
+| Étape | État |
+|---|---|
+| Démarrage, chargement des deux modules, 5 595 constructeurs | franchi |
+| Erreur de stockage de la sauvegarde | **corrigée** (correctif 0016, un usage après libération) |
+| Menu principal, navigation, sélection des équipes | **franchis** (G-7) |
+| Chargement d'un match | **franchi** (G-8) |
+| Terrain affiché, chronomètre qui défile | oui |
+| **Joueurs affichés** | **non — cause localisée, voir ci-dessous** |
+| Saccades audio, clignotements des tribunes, écran noir d'intro | ouverts |
+
+## La cause de l'absence des joueurs, mesurée
+
+Le titre **écrit activement des valeurs qui ne sont pas des nombres** dans la bande `c64` à `c191`
+du bloc des constantes flottantes de sommet : **100 %** des écritures dans `c96-c191`, 95,9 % dans
+`c64-c95`, des millions de mots par seconde, pendant tout le match. Au lanceur, le même compteur
+voit des écritures dans toutes les régions et **zéro** valeur non finie.
+
+Toute famille de dessins qui déclare ses constantes **statiquement** n'en déclare **aucune** dans
+cette bande — et ce sont toutes des familles que le porteur voit à l'écran. Les **sept** familles
+dont la forme est celle d'un joueur — 42 à 44 dessins chacune, sept tailles de maillage distinctes,
+toutes à indexation dynamique, ce que fait un maillage à squelette pour ses matrices d'os — ne
+déclarent rien statiquement et **peuvent** atteindre la bande. Un sommet transformé par un
+non-nombre donne un triangle que le GPU élimine : le dessin est soumis, rien n'apparaît.
+
+**Le chemin GPU est innocenté**, mécanisme par mécanisme et par mesure : dessins non soumis (0 dans
+le match), constantes de sommet invalides (0 avertissement), textures au type perdu (écartées *par
+expérience* : réglage actif, 38 avertissements → 0, aucun changement à l'écran), shader jamais
+employé (80 shaders de sommet créés, 80 dessinés), cible de rendu (la même que le terrain visible),
+les six mécanismes de rastérisation (découpage, profondeur, mélange, masque, ciseau, fenêtre de
+vue : identiques au terrain visible), et le chargement de constantes perdu en silence (0 jeté sur
+744 fenêtres).
+
+Ce qui reste est **en amont du GPU**, dans le code invité. Et l'audit statique de la recompilation
+flottante et vectorielle montre que la production du NaN est probablement de l'arithmétique
+**fidèle** : une donnée non écrite vaut zéro ici comme sur la console, `vrsqrtefp(0)` rend `+∞` sur
+les deux, et `0 × ∞` un NaN sur les deux. Ce qui diffère n'est pas le calcul, c'est qu'une étape
+antérieure n'a pas produit la donnée.
+
+## Ce que les correctifs 0022 à 0031 sont
+
+Dix correctifs **de diagnostic seul** — aucune sortie ne change, aucun dessin n'est ajouté, retiré
+ni réordonné, aucune valeur n'est remplacée, et **aucun NaN n'est masqué par un zéro ou une matrice
+identité**. Ils ont servi à fermer, une par une, neuf lectures possibles de l'absence des joueurs.
+Le correctif 0031 est le premier de la série à porter ses **tests synthétiques** : douze cas sur la
+classification d'un flottant par ses bits, les bornes de la fenêtre, le dépassement compté et la
+première apparition capturée une seule fois.
+
+Le recensement de cette dette — objectif, coût mesuré, utilité restante, caractère temporaire ou
+pérenne, et un ordre de retrait en cinq étapes — est au §31 du rapport. Rien n'est retiré tant que
+le défaut n'est pas traité.
+
+## Défauts de ma part, consignés plutôt que corrigés en silence
+
+- Une lecture de 1 165 lignes de rapport prise pour 1 165 dessins écartés, alors que le compte
+  d'écartés était zéro.
+- Une comparaison de 38 avertissements sur 45 minutes contre 2 sur 35 secondes, présentée comme un
+  effet ; à durée égale, 2 et 2.
+- Un compteur posé trop haut dans l'arbre d'appels, qui mesurait deux chemins sur plusieurs et se
+  lisait comme un fait sur le titre, contredit par les constantes finies présentes dans `c0-c31`.
+- Un espace de noms `rex::gpu::xenos` qui masquait `rex::xenos` et cassait la bibliothèque GPU.
+- Une empreinte annoncée sur 64 constantes qui en couvre 16 — facteur quatre dans la description,
+  rien dans la mesure.
+- Un de mes tests synthétiques faux, que le test a lui-même attrapé.
+- Une fenêtre de jeu laissée ouverte 42 minutes au lieu d'être arrêtée, signalée par le porteur.
+
+## Un défaut du SDK, et un piège de configuration
+
+`app.config_file` est résolu **avant** `ApplyEnvironment()`, donc le jeton `{app.root}` vaut encore
+le dossier de l'exécutable et non `REX_APP_ROOT` : **la configuration de lancement n'était jamais
+lue**. Démontré, puis corrigé en nommant le fichier en ligne de commande — avertissements 2 → 0,
+lignes debug 0 → 1 798, pipelines créés 0 → 20 visibles. La condition de réversibilité exigée par
+D-033 E3 ne fonctionnait pas ; elle fonctionne.
+
+## Harnais et gouvernance
+
+`nix flake check` : **all checks passed**. `nix build .#rexglue-sdk` passe la suite complète à
+chaque étape. **Huit jalons restaurables**, et les arbres `project` et `generated` sont
+**identiques octet pour octet** au jalon G-8 validé : aucune régénération du code invité. Aucune
+donnée originale modifiée, aucune donnée privée publiée, aucun contrôle neutralisé, aucune fusion.
+
+---
+
+*Ce qui suit est la description précédente, conservée pour l'historique.*
+
 # Description de la PR nº 43 — D-025 : le jeu affiche ses menus, et ce que la mesure en dit
 
 > Texte destiné à remplacer la description de la PR nº 43 sur GitHub. Il est versionné ici parce
