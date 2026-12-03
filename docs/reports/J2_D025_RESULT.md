@@ -2151,3 +2151,80 @@ lecture « le programme qui dessine les joueurs n'est jamais appelé » est donc
 | Shader des joueurs jamais employé | **écartée** (§24.3) |
 | Transformations non finies **lues par un shader** | **ouverte** — c'est ce que 0025 mesure |
 | Pas d'instanciation, entités non initialisées, engagement bloqué | ouvertes |
+
+## 25. Les joueurs sont dans le flux de dessin : ce que 0025 établit
+
+Essai du porteur, run `j407-declared-180938Z`, match atteint et laissé tourner. Chiffres
+identiques sur **254 fenêtres recensées**, soit plus de quatre minutes de match.
+
+### 25.1 Le partage des 39 familles
+
+| | Familles | Dessins par trame |
+|---|---|---|
+| Déclarent une constante **non finie** | **1** | 2 |
+| **Indexent leurs constantes dynamiquement** | **21** | **485** sur 716 |
+| Ne déclarent que des constantes finies | 17 | 229 |
+
+La seule famille qui déclare du non fini est `vs 0f547c16 ps 9252d469` : **2 dessins par trame**,
+et **14 de ses 22 constantes déclarées** ne sont pas des nombres. C'est un défaut réel — ces deux
+dessins ont une transformation qui n'est pas un nombre et le GPU en élimine les triangles — mais
+deux dessins ne sont pas vingt-deux joueurs.
+
+### 25.2 Sept familles qui ont la forme d'un joueur
+
+Parmi les familles à indexation dynamique :
+
+| Shaders | Dessins | Index par dessin |
+|---|---|---|
+| `vs 81c916b8 ps d5bdc14b` | **44** | 492 |
+| `vs 00abc7af ps a4dd768f` | **44** | 588 |
+| `vs c7b95fb7 ps abb590ba` | **42** | 803 |
+| `vs 34057815 ps 0ac1165e` | **44** | 989 |
+| `vs 81c916b8 ps 4e2a8fa3` | **44** | 1 389 |
+| `vs 81c916b8 ps 472ff326` | **44** | 1 536 |
+| `vs 65a2fdf3 ps 261d2c36` | **44** | 4 404 |
+
+Sept parties d'un même type d'objet, de tailles toutes distinctes, chacune dessinée **quarante-
+quatre fois**, et **les sept indexent leurs constantes au moment de l'exécution** — ce que fait un
+maillage à squelette pour atteindre ses matrices d'os. Quarante-quatre, c'est vingt-deux deux fois.
+
+Ce que cela établit : **la géométrie des joueurs est soumise au GPU**. La lecture « pas
+d'instanciation des joueurs » et la lecture « défaut de chargement des modèles » tombent : on ne
+soumet pas sept maillages distincts quarante-quatre fois sans modèles ni entités.
+
+Ce que cela n'établit pas : que ces sept familles *soient* les joueurs. Un compteur ne nomme pas.
+Mais aucune autre famille de la trame n'a cette forme, et la forme est celle d'une équipe.
+
+### 25.3 Pourquoi l'instrument refuse de conclure sur les familles dynamiques
+
+`float_dynamic_addressing` signifie que le `float_bitmap` du shader est tout à un : rien de
+statique ne peut dire quelle constante sera lue. Le correctif compte donc ces dessins **à part**
+et les exclut des comptes de constantes déclarées. Les replier dans le même total aurait produit
+« 485 dessins déclarent du non fini », c'est-à-dire exactement la conclusion que la mesure est
+censée tester. Une mesure qui fabrique son résultat ne mesure rien.
+
+### 25.4 Ce qui reste, et la limite posée d'avance
+
+Les deux tiers du bloc ne sont pas finis, et cela veut dire deux choses opposées selon l'endroit :
+
+- constantes finies en **préfixe propre**, non fini en queue jamais écrite → emplacements
+  inutilisés ordinaires, et l'absence des joueurs est ailleurs ;
+- valeurs non finies **basses**, parmi celles qu'une transformation emploie → les données du titre
+  sont fausses, et un maillage pondéré sur ces entrées a des sommets qui ne sont pas des nombres,
+  que le GPU élimine : dessin soumis, rien à l'écran.
+
+Le correctif **0026** relève par famille l'indice le plus bas non fini, le plus haut fini, et un
+profil sur huit régions de trente-deux constantes, en enveloppe sur les dessins de la famille.
+
+**Limite posée maintenant, pas après** : pour un shader qui indexe dynamiquement, aucune mesure de
+ce côté n'établira **quelle** constante il lit. Le profil dira si lire du rebut est possible et
+où ; il ne dira pas que cela arrive. Séparer les deux demande l'indice lui-même, que seul le
+shader en exécution détient. Si le profil montre du non fini bas, la suite se joue dans le code
+invité qui écrit ces constantes, pas dans le GPU.
+
+### 25.5 Un fait de contexte qui pèse
+
+Au lanceur, le bloc est **propre** : 0 % de mots non finis dans les six familles, et environ
+1 006 mots sur 1 024 à zéro. Dans le match, 59,8 % à 66,8 % selon la famille. Le fichier de
+registres du SDK étant initialisé à zéro, la conclusion tient : **c'est pendant le match que le
+titre écrit ces valeurs non finies**, elles ne sont pas un résidu de démarrage.

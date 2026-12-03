@@ -176,6 +176,11 @@ llvmPackages_20.stdenv.mkDerivation {
     # apart (D-025, J4-07; diagnostic). 0024 found two thirds of the block not finite and
     # that alone does not say a shader reads it.
     ../patches/rexglue-sdk/0025-declared-constants.patch
+    # 0026: where the constants that are not finite sit -- lowest index, highest finite
+    # index, and a profile over eight regions of 32 -- because an untouched tail and
+    # wrong values among the low constants mean opposite things (D-025, J4-07;
+    # diagnostic).
+    ../patches/rexglue-sdk/0026-constant-block-layout.patch
   ];
 
   nativeBuildInputs = [

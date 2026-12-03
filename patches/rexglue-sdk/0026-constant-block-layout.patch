@@ -1,0 +1,110 @@
+fifa2010wc patch 0026 for ReXGlue v0.11.0 (a3e1d82): where the finite constants end and the rest begins
+
+Need (D-025, J4-07). Patch 0025 answered its question and sharpened the next one. In the match
+the owner reports with no player visible, of 39 shader families:
+
+  one family declares a constant that is not finite -- 2 draws a frame, 14 of its 22 declared
+    constants. Real, and far too small to be twenty-two players
+  21 families index their constants dynamically, 485 draws of 716. Nothing static can say which
+    constant they read, so patch 0025 counts them apart rather than pretending otherwise
+  17 families declare only finite constants
+
+Among the dynamic families, **seven carry exactly 42 to 44 draws each**, with distinct mesh sizes
+-- 492, 588, 803, 989, 1389, 1536 and 4404 guest indices a draw -- and the figures are identical
+across 254 censused windows. Seven parts of one kind of object, drawn forty-four times, each
+indexing constants at run time, which is what a skinned mesh does to reach its bone matrices.
+That is as near as counting gets to naming the players, and the census still only counts.
+
+What is missing is the layout. Two thirds of the block is not finite, and that means two very
+different things depending on where it sits. If the finite constants form a clean prefix and the
+rest is untouched tail, a shader reading inside the prefix is fine and the tail is ordinary unused
+slots. If values that are not finite sit low, among the ones a transform uses, the title's own
+data is wrong and a mesh weighted to those entries has vertices that are not numbers -- which a
+GPU discards, leaving the draw submitted and nothing on the screen.
+
+Change, diagnostic only. The same scan now records, per shader family: the lowest constant index
+that is not finite, the highest that is finite, and a profile of how many constants are not finite
+in each of eight regions of thirty-two. Those are envelopes across the family's draws, not per
+draw, which is the right grain for a family whose draws share a shader.
+
+Nothing is assumed about which region a bone matrix occupies. The profile is reported and the
+reading comes after it, not before.
+
+One thing this cannot do, and the limit is stated rather than papered over: for a shader that
+indexes dynamically, no measurement here establishes which constant it reads. The profile says
+whether reading garbage is possible and where; it does not say that it happens. Separating those
+two needs the index itself, which only the running shader has.
+
+Nothing is bound, dropped, reordered or decided from these numbers, and no draw changes.
+
+No test, like the other diagnostic patches of this series.
+
+Provenance: written for this project.
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -84,6 +84,9 @@
+ constexpr u32 kCensusConstantCount = 64;
+ /** All 256 vertex float constants, four dwords each: what a skinning transform lives in. */
+ constexpr u32 kCensusConstantDwords = 256 * 4;
++/** The block is profiled in eight regions of 32 constants, which is where the boundary shows. */
++constexpr u32 kCensusRegions = 8;
++constexpr u32 kCensusRegionSize = 256 / kCensusRegions;
+ 
+ struct FrameCensus {
+   u64 vertex_shader[kCensusShaderSlots];
+@@ -97,6 +100,9 @@
+   u64 declared_nonfinite[kCensusShaderSlots];
+   u64 declared_zero[kCensusShaderSlots];
+   u64 dynamic_draws[kCensusShaderSlots];
++  u64 nonfinite_in_region[kCensusShaderSlots][kCensusRegions];
++  u32 lowest_nonfinite[kCensusShaderSlots];
++  u32 highest_finite[kCensusShaderSlots];
+   u32 shader_pairs;
+   u64 shader_overflow_draws;
+ 
+@@ -153,6 +159,11 @@
+       census.declared_nonfinite[slot] = 0;
+       census.declared_zero[slot] = 0;
+       census.dynamic_draws[slot] = 0;
++      for (u32 region = 0; region < kCensusRegions; ++region) {
++        census.nonfinite_in_region[slot][region] = 0;
++      }
++      census.lowest_nonfinite[slot] = 256;
++      census.highest_finite[slot] = 256;
+       ++census.shader_pairs;
+     } else {
+       ++census.shader_overflow_draws;
+@@ -198,6 +209,12 @@
+         census.zero_constants[slot] += 4;
+       } else if (any_nonfinite) {
+         census.nonfinite_constants[slot] += 4;
++        ++census.nonfinite_in_region[slot][c / kCensusRegionSize];
++        if (c < census.lowest_nonfinite[slot]) {
++          census.lowest_nonfinite[slot] = c;
++        }
++      } else if (census.highest_finite[slot] == 256 || c > census.highest_finite[slot]) {
++        census.highest_finite[slot] = c;
+       }
+       const bool declared =
+           constant_map && !dynamic &&
+@@ -285,12 +302,18 @@
+     REXGPU_INFO(
+         "frame census shaders vs {:016x} ps {:016x}: {} draws, {} guest indices, of {} "
+         "constant dwords {} zero and {} not finite, largest exponent {}; declares {} constants "
+-        "of which {} not finite and {} zero, {} draws index constants dynamically",
++        "of which {} not finite and {} zero, {} draws index constants dynamically; "
++        "lowest constant not finite {}, highest finite {}, not finite by region of 32 "
++        "{} {} {} {} {} {} {} {}",
+         last.vertex_shader[slot], last.pixel_shader[slot], last.draws[slot], last.indices[slot],
+         last.draws[slot] * kCensusConstantDwords, last.zero_constants[slot],
+         last.nonfinite_constants[slot], last.largest_exponent[slot],
+         last.declared_constants[slot], last.declared_nonfinite[slot], last.declared_zero[slot],
+-        last.dynamic_draws[slot]);
++        last.dynamic_draws[slot], last.lowest_nonfinite[slot], last.highest_finite[slot],
++        last.nonfinite_in_region[slot][0], last.nonfinite_in_region[slot][1],
++        last.nonfinite_in_region[slot][2], last.nonfinite_in_region[slot][3],
++        last.nonfinite_in_region[slot][4], last.nonfinite_in_region[slot][5],
++        last.nonfinite_in_region[slot][6], last.nonfinite_in_region[slot][7]);
+   }
+   if (last.shader_overflow_draws) {
+     REXGPU_INFO("frame census: {} draws past the {} shader slots", last.shader_overflow_draws,
