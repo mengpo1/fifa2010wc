@@ -158,6 +158,14 @@ llvmPackages_20.stdenv.mkDerivation {
     # 0021: what the title is told about the pads, once a second -- the match is frozen and the
     # controls appear dead (D-025, D-036; diagnostic).
     ../patches/rexglue-sdk/0021-input-polling-trace.patch
+    # 0022: how many of the draws the title issues reach the GPU -- IssueDraw has four
+    # silent exits that return success without submitting anything (D-025, J4-07; the
+    # players absent from a match that otherwise runs; diagnostic).
+    ../patches/rexglue-sdk/0022-draw-outcomes.patch
+    # 0023: what the submitted draws of a frame are, by shader pair, and whether the
+    # frame's transform constants change at all from one frame to the next (D-025,
+    # J4-07; the players absent and the camera parked; diagnostic).
+    ../patches/rexglue-sdk/0023-frame-census.patch
   ];
 
   nativeBuildInputs = [

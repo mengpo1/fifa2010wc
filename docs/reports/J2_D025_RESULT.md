@@ -1745,3 +1745,168 @@ le scénario « START déclenche » doit être retiré, et il l'est ici.
 **Ce qu'il reste à savoir, et qui demande le porteur** : lorsque *sa* manette est pressée, le titre
 en est-il informé ? Un seul essai le dira — maintenir un bouton quelques secondes pendant que la
 trace tourne.
+
+## 22. Les joueurs absents : ce que la mesure a déjà éliminé, et l'instrument qui reste (mandat du 3 décembre)
+
+Le porteur a demandé d'établir la cause **avant** toute correction, en distinguant cinq
+lectures : pas d'instanciation des joueurs, défaut de chargement des modèles ou des ressources,
+défaut d'initialisation des entités du match, défaut de rendu de joueurs pourtant présents dans
+la simulation, blocage de l'état d'engagement. Il a aussi demandé de vérifier la caméra, et
+rappelé que ni les 61 images par seconde ni les dessins par trame ne démontrent la présence des
+joueurs. Voici l'état, séparé entre ce qui est mesuré et ce qui reste ouvert.
+
+### 22.1 Les commandes arrivent bien au titre
+
+Mesure, correctif 0021, pendant l'essai : 840 rapports `buttons 0x0000`, **11 rapports
+`0x1000` (A)** et **4 rapports `0x4000` (X)**, et **253 rapports avec le stick gauche hors de la
+zone morte** (par exemple `1736/-752`, `623/-83`). La lecture « les commandes ne sont pas
+transmises » est **écartée** : le titre reçoit les boutons et les axes.
+
+À noter, sans rapport avec l'absence des joueurs : au repos le stick est rapporté **non nul**
+(`-454/-329` à gauche, `0/1092` à droite). C'est une dérive de la manette physique, transmise
+telle quelle. Elle n'explique rien ici, mais elle est réelle et il faudra en tenir compte dès
+que le jeu répondra aux commandes.
+
+### 22.2 L'extraction du disque est complète
+
+Vérification contre l'identification J0 : **49 fichiers sur 49**, et les 23 entrées racine du
+disque sont toutes présentes. Le disque lui-même n'a pas de répertoire `data\sceneassets` : les
+ressources vivent dans `data0.big` à `data8.big`. Les échecs d'ouverture de fichiers libres
+(`sceneassets\hair`, `accessory`, `banner`, `fx`, `hirezcrowd`, `loc\locale.bh`) sont donc le
+comportement normal d'un moteur EA qui cherche d'abord une surcharge en fichier libre. La
+lecture « ressources absentes de l'extraction » est **écartée**.
+
+### 22.3 Aucune trame n'est jetée, aucun dessin n'est refusé par le pilote
+
+Mesures 0015 et 0017 sur l'essai : **61 images présentées par seconde**, temps de trame médian
+16,7 ms, p95 17,4 ms ; **0 trame écartée** pour pipeline provisoire sur toute la session (une
+seule occurrence, à 15:46:37, avant le match) ; **aucun** message d'échec de dessin côté pilote.
+
+*Rectification.* Un premier relevé de ma part a lu 1 165 occurrences de « skipped for a
+placeholder pipeline » comme 1 165 dessins écartés. C'étaient les 1 165 lignes de rapport
+par seconde du correctif 0017, dont le compteur d'écartés vaut zéro. Le fait mesuré est
+l'inverse de ce que ce relevé suggérait.
+
+### 22.4 La scène du match est redessinée à l'identique, et cela se chiffre
+
+Les dessins par trame, par régime :
+
+| Phase | Dessins par trame | Temps de trame médian |
+|---|---|---|
+| Menus, navigation | 28 à 57 | 16,4 ms |
+| Chargement du match (15:57:03 → 15:58:04) | 183 → 1 479 → 1 791 → 2 368 | 33,3 ms |
+| Match, de 15:58:25 à 16:22:42 | **703,5**, invariant à 0,1 près | 16,7 ms |
+
+**703,5 dessins par trame pendant 24 minutes sans varier** est le fait central. Une scène où
+vingt-deux joueurs s'animent ne tient pas un compte de dessins constant à la première décimale :
+les niveaux de détail changent, les objets entrent et sortent du champ. Ce compte dit que le
+titre soumet la **même** liste de dessins à chaque trame.
+
+Ce que cela ne dit pas : si cette liste contient des joueurs figés ou n'en contient aucun. Un
+joueur immobile produirait aussi un compte constant. Le compte seul ne tranche pas, et c'est
+précisément pour cela qu'il fallait un autre instrument.
+
+### 22.5 Les constantes de texture invalides : décodées, chiffrées, et trop peu nombreuses
+
+Neuf constantes distinctes seulement, sur les slots 0, 3, 4, 6, 8, 11, 12 (et -1, le second
+site d'appel du même événement). Décodées avec la définition du SDK (`rex/xenos/fetch.h`) :
+
+| Slot | Dimension | Taille | Format | Pas | Base |
+|---|---|---|---|---|---|
+| 0 | 2D | 1024x256 | 8_8_8_8 | 1024 | 0x0f0d9000 |
+| 0 | 2D | 1024x512 | DXT1 | 1024 | 0x1331f000 |
+| 0 | 2D tuilée | 1280x720 | 8_8_8_8 | 1280 | 0x0fade000 |
+| 3 | cube | 128x128 | DXT4_5 | 128 | 0x0e04a000 |
+| 4 | cube | 128x128 | DXT4_5 | 128 | 0x0e032000 |
+| 6 | 3D | 32x32x4 | 8 | 256 | 0x0c5e6000 |
+| 6 | 2D tuilée | 1024x1024 | DXT1 + mips | 1024 | 0x0ed00000 |
+| 8, 11 | 2D tuilée | 512x512 | 8 | 512 | 0x0b532000 |
+| 12 | 2D tuilée | 1024x1024 | 24_8 | 1024 | 0x116cb000 |
+
+**Dans les neuf cas le pas égale exactement la largeur**, les dimensions sont cohérentes, et les
+formats sont ceux qu'on attend (cartes de réflexion en cube, une profondeur 24_8, une cible de
+rendu 1280x720). Seuls **les deux bits de type** sont à zéro. Une perte aussi chirurgicale, sur
+des descripteurs par ailleurs irréprochables, n'est pas un registre à moitié écrit.
+
+Deux faits de plus. Les six constantes propres au match apparaissent **toutes à la même
+milliseconde**, 15:58:16.567 : une seule passe d'initialisation de la scène les écrit. Et en
+volume, d'après les compteurs cumulés rapportés sur 1 466 s de match, elles représentent de
+l'ordre de **17 lectures de texture non liée par trame, sur 703 dessins** — soit au plus 2,4 %
+des dessins.
+
+**Conclusion de volume** : ce défaut est réel et il faudra le traiter — c'est un candidat direct
+pour les clignotements des tribunes du mandat C — mais **il ne peut pas expliquer l'absence
+d'une équipe entière**. Dix-sept lectures par trame ne sont pas vingt-deux joueurs.
+
+Une piste a été ouverte et **refermée** sur ce point : `XGSetTextureHeader`, la fonction de la
+bibliothèque XGRAPHICS qui renseigne ce champ de type, est une souche dans le SDK, et le XEX du
+titre importe bien `XGRAPHC`. Mais `REX_STUB` journalise au premier appel et le journal ne
+contient **aucune** mention `XG` : la souche n'est jamais appelée. Les en-têtes de texture sont
+donc fabriqués par le code invité recompilé lui-même, ce qui rapproche la perte de ces deux bits
+de la famille de corruption déjà connue — à instruire, sans l'affirmer.
+
+### 22.6 Ce qui n'est pas mesurable sur cette machine
+
+`strace` est refusé (`kernel.yama.ptrace_scope = 1`) ; je n'ai pas modifié ce réglage. Les
+positions des descripteurs des archives restent à zéro parce que le SDK lit par `pread`, qui ne
+les déplace pas : les compteurs `/proc` ne disent donc pas si les archives sont lues. Les 1 540
+lectures par seconde observées sur le processus vivant viennent très probablement de PipeWire
+(sockets et memfd audio) et non des archives. **Cette piste n'a rien établi** et je l'ai arrêtée.
+
+### 22.7 L'instrument qui tranche, et pourquoi il fallait deux correctifs
+
+Il restait un trou dans la chaîne de mesure. Le compteur de 0015 compte les **paquets de dessin
+que le titre émet**, en amont de `IssueDraw`. Or `IssueDraw` a **cinq sorties qui rendent un
+succès sans rien soumettre**, et quatre sont muettes :
+
+| Sortie | Condition | Compté avant ? |
+|---|---|---|
+| `surface_pitch == 0` avec rastérisation par ailleurs faite | registre de surface | non |
+| rastérisation non potentiellement faite, sans memexport | état de rastérisation | non |
+| rastérisation retirée après examen du pixel shader | masque de couleur, profondeur | non |
+| `host_draw_vertex_count == 0` après traitement des primitives | index ou flux vides | non |
+| pipeline provisoire (compilation asynchrone) | 0017 | oui — et il vaut **0** |
+
+Un dessin qui sort par l'une des quatre premières est compté dans les 703 et dessiné nulle part,
+et rien dans le journal ne le distingue d'un dessin exécuté. C'est exactement la frontière que le
+mandat demande de tracer : joueurs jamais soumis, ou joueurs soumis et invisibles.
+
+**Correctif 0022** compte chaque sortie de `IssueDraw`, y compris la sortie soumise et les échecs
+bruyants, et ventile le **compte d'index invité** en huit tranches. Une tranche présente sur une
+sortie abandonnée et absente de la sortie soumise nomme ce qui est perdu.
+
+**Correctif 0023** recense ce que les dessins soumis **sont** : chaque dessin soumis est classé
+sous le couple de shaders qu'il emploie, avec la somme de ses index. Le maillage d'un joueur et
+la pelouse d'un terrain ne sont pas dessinés par le même programme : une famille absente apparaît
+comme un couple de shaders que plus aucun dessin n'emploie. Le même correctif empreinte les
+**soixante-quatre premières constantes flottantes de sommet** de chaque dessin et en tire trois
+nombres : combien de jeux de constantes distincts une trame contient, si le jeu dominant d'une
+trame est identique à celui de la suivante, et les quatre premiers flottants de ce jeu dominant,
+imprimés chaque seconde pour qu'on puisse lire leur comportement dans le temps. Une caméra qui
+bouge change ces constantes ; une caméra arrêtée au point central ne les change pas.
+
+Ces flottants sont appelés **constantes** et non caméra : ce code ne peut pas établir quelle
+constante un titre emploie pour sa matrice de vue, et un diagnostic qui nomme ce qu'il n'a pas
+établi vaut moins que pas de diagnostic. Les deux correctifs sont **diagnostiques seuls** :
+aucune sortie ne change, aucun dessin n'est ajouté, retiré ni réordonné, aucune condition n'est
+relâchée. Les bornes (24 couples de shaders, 128 empreintes par trame) sont **dites** quand elles
+sont dépassées, parce qu'une borne qui tronque en silence se lit « c'est tout ce qu'il y avait ».
+
+### 22.8 Où en est la question du porteur
+
+| Lecture à distinguer | État |
+|---|---|
+| Commandes non transmises | **écartée** (22.1) |
+| Ressources absentes de l'extraction | **écartée** (22.2) |
+| Trames produites puis jetées | **écartée** (22.3) |
+| Dessins refusés par le pilote | **écartée** (22.3) |
+| Textures invalides comme cause de l'absence | **écartée en volume** (22.5) — reste un défaut réel à traiter |
+| Pas d'instanciation / entités non initialisées / engagement bloqué | ouvertes — 0022 les sépare du rendu |
+| Joueurs présents mais non rendus | ouverte — 0023 la tranche |
+| Position et comportement de la caméra | instrumentés par 0023, pas encore mesurés |
+
+**Aucune correction n'a été faite sur ce défaut, et aucune régénération n'a été lancée.** Les
+deux correctifs ajoutés ne mesurent. La mesure demande un essai du porteur qui atteigne un
+match, puisque l'injection clavier n'atteint pas le titre (une manette physique occupe
+l'utilisateur 0) et que chaque reconstruction coûte un retour au match : c'est pourquoi les deux
+instruments sont dans **une seule** construction.

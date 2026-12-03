@@ -1,0 +1,200 @@
+fifa2010wc patch 0022 for ReXGlue v0.11.0 (a3e1d82): how many issued draws reach the GPU
+
+Need (D-025, J4-07). The owner reports a match that loads and runs -- the clock advances, 61
+frames a second are presented -- with **no player visible on the pitch** and the camera parked
+on the centre spot. Patch 0015 measures 872.5 draw packets a frame and patch 0017 measures 61
+frames presented with 0 skipped. Neither of those numbers says a player was drawn: a draw
+packet is what the title issued, not what reached the GPU.
+
+Between the two, VulkanCommandProcessor::IssueDraw has five exits that return success without
+submitting anything. One of them -- the placeholder pipeline of asynchronous shader compilation
+-- is already counted by patch 0017 and measures 0. The other four are silent:
+
+  a surface pitch of zero with rasterization otherwise done
+  rasterization not potentially done, and no vertex memexport
+  rasterization withdrawn once the pixel shader is examined, and no memexport either
+  no host vertices left after primitive processing
+
+A draw leaving by any of those is counted by patch 0015 and drawn nowhere, and nothing in the
+log distinguishes it from a draw the GPU executed. That is precisely the distinction the mandate
+asks for: players never submitted, or players submitted and invisible.
+
+Change, diagnostic only. Each exit of IssueDraw, including the submitted one and the loud
+failures, increments a counter, and the counters are reported once a second. The *guest* index
+count of the draw is bucketed alongside, because the meshes of a player are of a size that a
+stadium's are not: a bucket that appears on a dropped exit and is missing from the submitted one
+names what is lost, without any knowledge of the title's own structures.
+
+Nothing about the exits themselves changes: no draw is added, removed or reordered, and no
+condition is relaxed. IssueDraw runs on the command processor thread alone, so plain statics
+carry the counters -- the same choice patch 0017 makes, for the same reason.
+
+If this measurement shows the dropped exits at zero, the absence is downstream of submission and
+this patch has excluded four causes; if a bucket is dropped, it names the exit to investigate.
+Either outcome is a result, and neither is a correction.
+
+No test, like the other diagnostic patches of this series.
+
+Provenance: written for this project. The five exits and their conditions are upstream.
+diff -ruN a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp	2026-12-03 16:10:14.333202651 +0100
++++ b/src/gpu/xenos/vulkan/command_processor.cpp	2026-12-03 16:11:39.265777894 +0100
+@@ -93,6 +93,102 @@
+ }
+ 
+ 
++/**
++ * Diagnostic (D-025, J4-07). Patch 0015 counts the draw packets the title issues -- 872 a frame
++ * in a match -- and patch 0017 counts the frames presented. Neither says how many of those
++ * draws reach the GPU. IssueDraw has five exits that return success without submitting
++ * anything, and four of them are silent: a zero surface pitch, rasterization not done,
++ * rasterization withdrawn after the pixel shader is examined, and no host vertices left after
++ * primitive processing. A draw leaving by one of those is counted as issued and drawn nowhere.
++ *
++ * The owner reports a match whose players are absent from the screen while 872 draws a frame
++ * are issued. Separating "never submitted" from "submitted and invisible" is the question, and
++ * a count per exit answers it. The guest index count is bucketed with it, because the meshes of
++ * a player are of a size and a stadium's are not: a bucket present on one exit and missing from
++ * the submitted one names what is lost.
++ *
++ * Diagnostic only. No exit changes, no draw is added, removed or reordered. IssueDraw runs on
++ * the command processor thread alone, which is why plain statics are enough here.
++ */
++enum class DrawOutcome : u32 {
++  kSubmitted,
++  kSurfacePitchZero,
++  kNoRasterization,
++  kRasterizationWithdrawn,
++  kNoHostVertices,
++  kPlaceholderPipeline,
++  kFailed,
++  kCount,
++};
++
++constexpr u32 kDrawOutcomeCount = static_cast<u32>(DrawOutcome::kCount);
++constexpr u32 kDrawBucketCount = 8;
++
++const char* const kDrawOutcomeNames[kDrawOutcomeCount] = {
++    "submitted",      "surface_pitch_zero",   "no_rasterization", "rasterization_withdrawn",
++    "no_host_vertices", "placeholder_pipeline", "failed"};
++
++u32 DrawBucketOf(u32 index_count) {
++  if (index_count == 0) {
++    return 0;
++  }
++  if (index_count < 16) {
++    return 1;
++  }
++  if (index_count < 64) {
++    return 2;
++  }
++  if (index_count < 256) {
++    return 3;
++  }
++  if (index_count < 1024) {
++    return 4;
++  }
++  if (index_count < 4096) {
++    return 5;
++  }
++  if (index_count < 16384) {
++    return 6;
++  }
++  return 7;
++}
++
++void CountDraw(DrawOutcome outcome, u32 index_count) {
++  static u64 by_outcome[kDrawOutcomeCount] = {};
++  static u64 by_bucket[kDrawOutcomeCount][kDrawBucketCount] = {};
++  static u64 window_started = 0;
++  const u32 which = static_cast<u32>(outcome);
++  ++by_outcome[which];
++  ++by_bucket[which][DrawBucketOf(index_count)];
++  const u64 now = Clock::GetHostTickCount();
++  const u64 frequency = std::max<u64>(1, Clock::GetHostTickFrequency());
++  if (!window_started) {
++    window_started = now;
++    return;
++  }
++  if (now - window_started < frequency) {
++    return;
++  }
++  const f64 seconds = static_cast<f64>(now - window_started) / static_cast<f64>(frequency);
++  for (u32 i = 0; i < kDrawOutcomeCount; ++i) {
++    if (!by_outcome[i]) {
++      continue;
++    }
++    REXGPU_INFO(
++        "draws {}: {} in {:.2f}s, by guest index count "
++        "0:{} 1-15:{} 16-63:{} 64-255:{} 256-1k:{} 1k-4k:{} 4k-16k:{} 16k+:{}",
++        kDrawOutcomeNames[i], by_outcome[i], seconds, by_bucket[i][0], by_bucket[i][1],
++        by_bucket[i][2], by_bucket[i][3], by_bucket[i][4], by_bucket[i][5], by_bucket[i][6],
++        by_bucket[i][7]);
++    by_outcome[i] = 0;
++    for (u32 b = 0; b < kDrawBucketCount; ++b) {
++      by_bucket[i][b] = 0;
++    }
++  }
++  window_started = now;
++}
++
++
+ constexpr TBuiltInResource kGlslangDefaultTBuiltInResource = {
+     /* .maxLights = */ 32,
+     /* .maxClipPlanes = */ 6,
+@@ -3450,6 +3546,7 @@
+   const xenos::RegisterFile& regs = *register_file_;
+   (void)index_buffer_info;
+   auto draw_fail = [&](const char* stage) {
++    CountDraw(DrawOutcome::kFailed, index_count);
+     auto vgt_draw_initiator = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
+     REXGPU_FAIL(
+         false,
+@@ -3495,6 +3592,7 @@
+   bool is_rasterization_done =
+       draw_state::IsRasterizationPotentiallyDone(regs, primitive_polygonal);
+   if (surface_pitch_is_zero && is_rasterization_done) {
++    CountDraw(DrawOutcome::kSurfacePitchZero, index_count);
+     return true;
+   }
+   VulkanShader* pixel_shader = nullptr;
+@@ -3512,6 +3610,7 @@
+   } else {
+     // The pipeline cache requires the pixel shader disabled here.
+     if (!memexport_used_vertex) {
++      CountDraw(DrawOutcome::kNoRasterization, index_count);
+       return true;
+     }
+   }
+@@ -3522,6 +3621,7 @@
+     pixel_shader = nullptr;
+     memexport_used_pixel = false;
+     if (!memexport_used_vertex) {
++      CountDraw(DrawOutcome::kRasterizationWithdrawn, index_count);
+       return true;
+     }
+   }
+@@ -3561,6 +3661,7 @@
+       return draw_fail("primitive_processing");
+     }
+     if (!primitive_processing_result.host_draw_vertex_count) {
++      CountDraw(DrawOutcome::kNoHostVertices, index_count);
+       return true;
+     }
+     if (primitive_processing_result.host_primitive_type == xenos::PrimitiveType::kTriangleFan) {
+@@ -3679,6 +3780,7 @@
+                                                 &pipeline_is_placeholder);
+   if (GetXenosSettings().async_shader_compilation.Get() && pipeline_is_placeholder) {
+     frame_used_async_placeholder_pipeline_ = true;
++    CountDraw(DrawOutcome::kPlaceholderPipeline, index_count);
+     return true;
+   }
+   if (pipeline == VK_NULL_HANDLE || pipeline_layout_provider == nullptr) {
+@@ -3944,6 +4046,7 @@
+     }
+   }
+ 
++  CountDraw(DrawOutcome::kSubmitted, index_count);
+   return true;
+ }
+ 
