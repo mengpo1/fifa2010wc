@@ -149,6 +149,9 @@ llvmPackages_20.stdenv.mkDerivation {
     # 0018: the guest timestamp bundle keeps its interrupt time and system time, not only its
     # tick count -- they read zero for the life of the title otherwise (D-025, J4-06).
     ../patches/rexglue-sdk/0018-timestamp-bundle.patch
+    # 0019: what the title asks of the content calls, and when a save volume becomes openable --
+    # the save step of the user trial dies on a volume that is not mounted (D-025, J4; diagnostic).
+    ../patches/rexglue-sdk/0019-content-trace.patch
   ];
 
   nativeBuildInputs = [

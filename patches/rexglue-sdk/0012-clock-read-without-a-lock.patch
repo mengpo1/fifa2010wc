@@ -41,19 +41,54 @@ was bounded by it. The render thread's own spin-wait (sub_82724130) is untouched
 back-off of that spin -- eight db16cyc an iteration -- still generates no host code, so the
 guest polls its lock far more often than the console would. Both are measured again after this.
 
+A reader checks that the anchor it used was not superseded while it ran. A writer re-anchors on
+the instant it runs, so a reader that loaded the *old* anchor and reads the host clock after that
+instant computes with the old ratio -- and when the new ratio is the slower one, its answer is
+ahead of every later read, so guest time goes backwards by a tick or two. The accumulating form
+could not do that: it only ever added. A generation counter, bumped to an odd value *before* the
+writer reads the clock and to an even one after it has published, lets a reader notice and read
+again; bumping before the clock read is what makes the check sound, since any clock read landing
+after the writer's instant necessarily lands after the odd bump. The read path keeps no shared
+write: two loads of a counter written three times per title.
+
+That weakness was found by the stress harness below, not by review, and it is reported with the
+rest. Sixteen readers against two thousand reconfigurations, twenty-five rounds, repeated three
+times on each library:
+
+    before the check   backwards 37 / 45 / 34 (and 4 / 8 / 7 with the other protocol)
+    after the check    backwards 0 in all six measurements
+
+so the defect was reproducible, not a one-off, and the check closes it. No reader ever saw a
+frequency that was not set, before or after.
+
 Tests (tests/unit/base/clock_test.cpp, run in checkPhase): the tick count never goes backwards
 over twenty thousand reads; the ratio follows the frequency and the scalar exactly; none of the
-four setters moves time backwards; and four threads reading the tick count, the frequency and
-the system time while a writer reconfigures the clock two hundred times see no reading go
-backwards and never a frequency that was not set -- which a read that mutated shared state could
-not promise.
+four setters moves time backwards; and readers hammering the tick count, the frequency and the
+system time while a writer reconfigures the clock -- four readers against two hundred
+reconfigurations, then eight against five thousand -- see no reading go backwards and never a
+frequency that was not set.
+
+Second revision, after an independent review found the CI red on this test (D-025, J4 review
+point B). The failure was `CHECK(reads.load() > 0)` with `0 > 0`: not a defect of this patch, and
+not luck of the scheduler either -- a defect of the test's own protocol. The first version
+started four reader threads and ran the writer at once; the writer's two hundred reconfigurations
+take 42 to 78 microseconds on this machine, far less than starting four threads, so when the
+readers do not reach a processor in that window every one of them finds the stop flag already
+set, counts nothing, and the assertion is made on an empty run. Reproduced with a standalone
+harness over the same code: free on all cores, 0 rounds of 40 empty but one round down to **4
+reads** -- the test was already testing almost nothing when it passed; pinned to one processor,
+as a loaded runner behaves, **39 rounds of 40 empty**. With the protocol fixed -- the writer
+waits until every reader is inside its loop, and every reader reads at least once -- 0 of 40
+empty in both configurations, with 53 850 reads at worst on one processor. No assertion was
+weakened: `reads > 0` stays and `reads >= one per reader` was added, which the protocol now
+guarantees.
 
 Provenance: written for this project. Upstream v0.11.0 keeps the accumulating form, which comes
 from Xenia (src/base/clock.cc, BSD-3), as does the file's header.
 diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
 --- a/src/base/clock.cpp	2026-12-02 21:58:22.702372250 +0100
-+++ b/src/base/clock.cpp	2026-12-02 21:59:48.114037796 +0100
-@@ -10,6 +10,7 @@
++++ b/src/base/clock.cpp	2026-12-03 08:45:51.631365297 +0100
+@@ -10,9 +10,11 @@
   */
  
  #include <algorithm>
@@ -61,7 +96,11 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
  #include <cstdio>
  #include <limits>
  #include <mutex>
-@@ -42,79 +43,136 @@
++#include <thread>
+ 
+ #include <rex/chrono.h>
+ #include <rex/math.h>
+@@ -42,79 +44,188 @@
  
  constexpr u64 kFileTimeTicksPerSecond = 10000000;
  
@@ -69,6 +108,9 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
 -constinit u64 g_guest_tick_frequency = 0;
 -constinit u64 g_guest_system_time_base = 0;
 -constinit std::pair<u64, u64> g_guest_tick_ratio{1, 1};
+-
+-u64 g_last_guest_tick_count = 0;
+-constinit u64 g_last_host_tick_count = 0;
 +/**
 + * One whole reading of the guest clock configuration, published as a unit and never changed
 + * once published.
@@ -104,10 +146,25 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
 +  u64 system_time_base = 0;      /**< Guest system time at zero guest ticks. */
 +  f64 time_scalar = 1.0;
 +};
- 
--u64 g_last_guest_tick_count = 0;
--constinit u64 g_last_host_tick_count = 0;
++
 +std::atomic<const ClockAnchor*> g_anchor{nullptr};
++/**
++ * Bumped to an odd value before a writer reads the host clock and to an even one after it has
++ * published, so a reader can tell that the anchor it used was superseded while it was reading.
++ *
++ * Why a reader has to care. A writer re-anchors on the instant it runs: the new anchor carries
++ * the guest tick count of that instant and a new ratio. A reader that loaded the *old* anchor
++ * and reads the host clock after that instant computes with the old, faster or slower, ratio --
++ * and if the new ratio is the slower one, its answer is ahead of what every later read returns.
++ * Guest time would then go backwards by a tick or two, which the accumulating form this
++ * replaces could not do: it only ever added. Measured on this machine, sixteen readers against
++ * two thousand reconfigurations saw it 13 times in about ten million reads.
++ *
++ * Bumping *before* the clock is read is what makes the check sound: any clock read that lands
++ * after the writer's instant necessarily lands after the odd bump, so the reader's second look
++ * at this counter cannot match its first.
++ */
++std::atomic<u64> g_anchor_generation{0};
 +/** Held by writers only. Readers never take it. */
  std::mutex g_tick_mutex;
  
@@ -116,14 +173,14 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
 -    g_guest_system_time_base = Clock::QueryHostSystemTime();
 -  }
 -  return g_guest_system_time_base;
--}
--
--u64 GuestTickFrequencyLocked() {
--  return g_guest_tick_frequency ? g_guest_tick_frequency : Clock::GetHostTickFrequency();
 +u64 ResolveFrequency(u64 frequency) {
 +  return frequency ? frequency : Clock::GetHostTickFrequency();
  }
  
+-u64 GuestTickFrequencyLocked() {
+-  return g_guest_tick_frequency ? g_guest_tick_frequency : Clock::GetHostTickFrequency();
+-}
+-
 -void RecomputeGuestTickRatioLocked() {
 -  auto frac = std::make_pair(GuestTickFrequencyLocked(), Clock::GetHostTickFrequency());
 -  if (g_guest_time_scalar > 1.0) {
@@ -163,13 +220,13 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
 +u64 GuestTicksAt(const ClockAnchor& anchor, u64 host_ticks) {
 +  const u64 delta = host_ticks > anchor.host_ticks ? host_ticks - anchor.host_ticks : 0;
 +  return anchor.guest_ticks + mul_div(delta, anchor.ratio_numerator, anchor.ratio_denominator);
++}
++
++u64 GuestTicksNow(const ClockAnchor& anchor) {
++  return GuestTicksAt(anchor, Clock::GetHostTickCount());
  }
  
 -u64 GuestSystemTimeOffsetLocked() {
-+u64 GuestTicksNow(const ClockAnchor& anchor) {
-+  return GuestTicksAt(anchor, Clock::GetHostTickCount());
-+}
-+
 +/** Guest system time that many guest ticks stand for, counted from the base. */
 +u64 GuestSystemTimeOffsetOf(const ClockAnchor& anchor, u64 guest_ticks) {
    u64 numerator = kFileTimeTicksPerSecond;
@@ -180,9 +237,41 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
 +  return mul_div(guest_ticks, numerator, denominator);
 +}
 +
++const ClockAnchor& CurrentAnchor();
++
 +/** Publishes an anchor. The caller holds g_tick_mutex. */
 +void PublishLocked(const ClockAnchor& anchor) {
 +  g_anchor.store(new ClockAnchor(anchor), std::memory_order_release);
++  g_anchor_generation.fetch_add(1, std::memory_order_release);
++}
++
++/**
++ * Opens the window a writer changes the anchor in. The caller holds g_tick_mutex, reads the
++ * host clock only after this, and closes the window by publishing.
++ */
++void OpenWriteLocked() {
++  g_anchor_generation.fetch_add(1, std::memory_order_release);
++}
++
++/**
++ * Reads the anchor, running the body again when the clock was reconfigured while it ran, so a
++ * reader never answers from an anchor that had already been superseded when it read the host
++ * clock.
++ */
++template <typename Body>
++auto ReadAnchored(Body body) {
++  for (;;) {
++    const u64 before = g_anchor_generation.load(std::memory_order_acquire);
++    if (before & 1) {
++      std::this_thread::yield();
++      continue;
++    }
++    const ClockAnchor& anchor = CurrentAnchor();
++    auto value = body(anchor);
++    if (g_anchor_generation.load(std::memory_order_acquire) == before) {
++      return value;
++    }
++  }
 +}
 +
 +/**
@@ -194,6 +283,7 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
 +    return *anchor;
 +  }
 +  ClockAnchor first;
++  OpenWriteLocked();
 +  first.host_ticks = Clock::GetHostTickCount();
 +  first.system_time_base = Clock::QueryHostSystemTime();
 +  PublishLocked(first);
@@ -216,6 +306,7 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
 +ClockAnchor ReanchorLocked() {
 +  const ClockAnchor& current = CurrentAnchorLocked();
 +  ClockAnchor next = current;
++  OpenWriteLocked();
 +  const u64 host_ticks = Clock::GetHostTickCount();
 +  next.guest_ticks = GuestTicksAt(current, host_ticks);
 +  next.host_ticks = host_ticks;
@@ -232,8 +323,9 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
  
 -  const auto lock = LockAndUpdateGuestClock();
 -  return GuestSystemTimeOffsetLocked();
-+  const ClockAnchor& anchor = CurrentAnchor();
-+  return GuestSystemTimeOffsetOf(anchor, GuestTicksNow(anchor));
++  return ReadAnchored([](const ClockAnchor& anchor) {
++    return GuestSystemTimeOffsetOf(anchor, GuestTicksNow(anchor));
++  });
  }
  }  // namespace
  
@@ -244,7 +336,7 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
  }
  
  void Clock::SetGuestTimeScalar(f64 scalar) {
-@@ -123,45 +181,50 @@
+@@ -123,45 +234,50 @@
    }
  
    std::lock_guard<std::mutex> lock(g_tick_mutex);
@@ -298,32 +390,33 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
  }
  
  u64 Clock::QueryGuestTickCount() {
-+  const ClockAnchor& anchor = CurrentAnchor();
    if (GetClockSettings().no_scaling.Get()) {
 -    const u64 host_tick_count = GetHostTickCount();
 -    std::lock_guard<std::mutex> lock(g_tick_mutex);
 -    return mul_div(host_tick_count, g_guest_tick_ratio.first, g_guest_tick_ratio.second);
++    const ClockAnchor& anchor = CurrentAnchor();
 +    return mul_div(GetHostTickCount(), anchor.ratio_numerator, anchor.ratio_denominator);
    }
 -
 -  const auto lock = LockAndUpdateGuestClock();
 -  return g_last_guest_tick_count;
-+  return GuestTicksNow(anchor);
++  return ReadAnchored([](const ClockAnchor& anchor) { return GuestTicksNow(anchor); });
  }
  
  u64 Clock::QueryGuestSystemTime() {
-@@ -169,8 +232,8 @@
+@@ -169,8 +285,9 @@
      return Clock::QueryHostSystemTime();
    }
  
 -  const auto lock = LockAndUpdateGuestClock();
 -  return GuestSystemTimeBaseLocked() + GuestSystemTimeOffsetLocked();
-+  const ClockAnchor& anchor = CurrentAnchor();
-+  return anchor.system_time_base + GuestSystemTimeOffsetOf(anchor, GuestTicksNow(anchor));
++  return ReadAnchored([](const ClockAnchor& anchor) {
++    return anchor.system_time_base + GuestSystemTimeOffsetOf(anchor, GuestTicksNow(anchor));
++  });
  }
  
  u32 Clock::GetGuestUptimeMillis() {
-@@ -183,8 +246,10 @@
+@@ -183,8 +300,10 @@
      return;
    }
  
@@ -336,25 +429,29 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
  }
  
  u32 Clock::ScaleGuestDurationMillis(u32 guest_ms) {
-@@ -211,10 +276,12 @@
+@@ -211,11 +330,14 @@
    if (!guest_file_time) {
      return 0;
    } else if (guest_file_time > 0) {
 -    const auto lock = LockAndUpdateGuestClock();
 -    const u64 guest_time = GuestSystemTimeBaseLocked() + GuestSystemTimeOffsetLocked();
-+    const ClockAnchor& anchor = CurrentAnchor();
-+    const u64 guest_time =
-+        anchor.system_time_base + GuestSystemTimeOffsetOf(anchor, GuestTicksNow(anchor));
-     i64 relative_time = guest_file_time - static_cast<i64>(guest_time);
+-    i64 relative_time = guest_file_time - static_cast<i64>(guest_time);
 -    i64 scaled_time = static_cast<i64>(static_cast<f64>(relative_time) * g_guest_time_scalar);
-+    i64 scaled_time =
-+        static_cast<i64>(static_cast<f64>(relative_time) * anchor.time_scalar);
-     return static_cast<i64>(guest_time) + scaled_time;
+-    return static_cast<i64>(guest_time) + scaled_time;
++    return ReadAnchored([guest_file_time](const ClockAnchor& anchor) {
++      const u64 guest_time =
++          anchor.system_time_base + GuestSystemTimeOffsetOf(anchor, GuestTicksNow(anchor));
++      const i64 relative_time = guest_file_time - static_cast<i64>(guest_time);
++      const i64 scaled_time =
++          static_cast<i64>(static_cast<f64>(relative_time) * anchor.time_scalar);
++      return static_cast<i64>(guest_time) + scaled_time;
++    });
    } else {
      const i64 scaled_file_time =
+         static_cast<i64>(static_cast<f64>(guest_file_time) * GetGuestTimeScalar());
 diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
 --- a/tests/unit/base/clock_test.cpp	2026-12-02 21:58:22.705747446 +0100
-+++ b/tests/unit/base/clock_test.cpp	2026-12-02 22:00:11.776015688 +0100
++++ b/tests/unit/base/clock_test.cpp	2026-12-03 08:45:51.631410280 +0100
 @@ -10,6 +10,10 @@
  
  #include "rex_test.h"
@@ -366,7 +463,7 @@ diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
  #include <rex/chrono.h>
  
  namespace {
-@@ -49,3 +53,95 @@
+@@ -49,3 +53,137 @@
    rex::Clock::SetGuestTickFrequency(frequency);
    rex::Clock::SetGuestSystemTimeBase(base);
  }
@@ -412,52 +509,94 @@ diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
 +  CHECK(rex::Clock::QueryGuestTickCount() >= after_frequency);
 +}
 +
-+REX_TEST_CASE("Many threads read the guest clock while it is reconfigured", "[base][clock]") {
-+  // A read of the guest clock must not change shared state: this reads it from several threads
-+  // at once while a writer reconfigures it, and asks of every reader only what must hold --
-+  // its own readings never go backwards, and the frequency it sees is one of the values that
-+  // were actually set, never a mixture of two (D-025, J4-06).
-+  const rex::u64 frequency = rex::Clock::GetGuestTickFrequency();
-+  const rex::f64 scalar = rex::Clock::GetGuestTimeScalar();
-+  constexpr rex::u64 kFirst = 50000000;
-+  constexpr rex::u64 kSecond = 49875000;
-+  rex::Clock::SetGuestTickFrequency(kFirst);
++namespace {
 +
++struct ConcurrentReadOutcome {
++  rex::u64 reads;
++  int backwards;
++  int unknown_frequency;
++};
++
++/**
++ * Reads the guest clock from several threads while a writer reconfigures it, and answers what
++ * the readers saw.
++ *
++ * The protocol matters as much as the body. A first version let the readers start and ran the
++ * writer at once; the writer's two hundred reconfigurations take some forty microseconds, far
++ * less than starting four threads, so on a loaded or single-processor runner every reader found
++ * the stop flag already set, counted nothing, and the test asserted on an empty run -- which is
++ * how it failed on CI while passing here, and how it tested nothing at all when it passed.
++ * Here the writer waits for every reader to be inside its loop, and every reader reads at least
++ * once, so the overlap the test is about is the one that happens (D-025, J4 review point B).
++ */
++ConcurrentReadOutcome ReadWhileReconfiguring(int readers_count, int reconfigurations,
++                                             rex::u64 first, rex::u64 second) {
 +  std::atomic<bool> stop{false};
++  std::atomic<int> ready{0};
 +  std::atomic<int> backwards{0};
 +  std::atomic<int> unknown_frequency{0};
 +  std::atomic<rex::u64> reads{0};
 +  std::vector<std::thread> readers;
-+  for (int i = 0; i < 4; ++i) {
++  for (int i = 0; i < readers_count; ++i) {
 +    readers.emplace_back([&] {
 +      rex::u64 previous = 0;
 +      rex::u64 count = 0;
-+      while (!stop.load(std::memory_order_relaxed)) {
++      ready.fetch_add(1, std::memory_order_release);
++      do {
 +        const rex::u64 now = rex::Clock::QueryGuestTickCount();
 +        if (now < previous) {
 +          backwards.fetch_add(1, std::memory_order_relaxed);
 +        }
 +        previous = now;
 +        const rex::u64 seen = rex::Clock::GetGuestTickFrequency();
-+        if (seen != kFirst && seen != kSecond) {
++        if (seen != first && seen != second) {
 +          unknown_frequency.fetch_add(1, std::memory_order_relaxed);
 +        }
 +        (void)rex::Clock::QueryGuestSystemTime();
 +        ++count;
-+      }
++      } while (!stop.load(std::memory_order_relaxed));
 +      reads.fetch_add(count, std::memory_order_relaxed);
 +    });
 +  }
-+  for (int i = 0; i < 200; ++i) {
-+    rex::Clock::SetGuestTickFrequency(i % 2 ? kFirst : kSecond);
++  while (ready.load(std::memory_order_acquire) < readers_count) {
++    std::this_thread::yield();
++  }
++  for (int i = 0; i < reconfigurations; ++i) {
++    rex::Clock::SetGuestTickFrequency(i % 2 ? first : second);
 +  }
 +  stop.store(true, std::memory_order_relaxed);
 +  for (std::thread& one : readers) {
 +    one.join();
 +  }
-+  CHECK(backwards.load() == 0);
-+  CHECK(unknown_frequency.load() == 0);
-+  CHECK(reads.load() > 0);
++  return {reads.load(), backwards.load(), unknown_frequency.load()};
++}
++
++}  // namespace
++
++REX_TEST_CASE("Many threads read the guest clock while it is reconfigured", "[base][clock]") {
++  // A read of the guest clock must not change shared state, and must not let a reader's own
++  // readings go backwards or show a frequency that was never set -- not even while the clock is
++  // being reconfigured under it (D-025, J4-06).
++  const rex::u64 frequency = rex::Clock::GetGuestTickFrequency();
++  const rex::f64 scalar = rex::Clock::GetGuestTimeScalar();
++  constexpr rex::u64 kFirst = 50000000;
++  constexpr rex::u64 kSecond = 49875000;
++  rex::Clock::SetGuestTickFrequency(kFirst);
++
++  const ConcurrentReadOutcome few = ReadWhileReconfiguring(4, 200, kFirst, kSecond);
++  CHECK(few.backwards == 0);
++  CHECK(few.unknown_frequency == 0);
++  CHECK(few.reads > 0);
++  // Every reader reads at least once, so an empty run is a defect of the test, not a result.
++  CHECK(few.reads >= 4);
++
++  // The same under more pressure: the window in which a reader holds an anchor the writer has
++  // already superseded is short, and only many readers against many reconfigurations open it
++  // often enough to see it.
++  const ConcurrentReadOutcome many = ReadWhileReconfiguring(8, 5000, kFirst, kSecond);
++  CHECK(many.backwards == 0);
++  CHECK(many.unknown_frequency == 0);
++  CHECK(many.reads >= 8);
 +
 +  rex::Clock::SetGuestTimeScalar(scalar);
 +  rex::Clock::SetGuestTickFrequency(frequency);

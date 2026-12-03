@@ -1,0 +1,120 @@
+fifa2010wc patch 0019 for ReXGlue v0.11.0 (a3e1d82): what the title asks of the content calls
+
+Need (D-025, J4 point A/C, §2). The owner's user trial dies at the save, three windows out of
+three, with the same registers every time -- guest r1 0x7018D610, lr 0x830380A8, r3 zero, a read
+of guest address 0 in sub_83036F90 +0x78 -- and the log says what happens two seconds earlier:
+
+    E filesystem no mount covers 'rmcsave:'
+    W kernel     NtCreateFile failed path='rmcsave:\' -> 0xc0000034
+
+The title opens its save volume by name, the volume is not mounted, the open answers nothing,
+and the title reads through what it got. So the title believes `rmcsave:` is mounted while it is
+not, and nothing in the log says which call let it believe that: the content entries say nothing
+at all unless the content manager itself fails, and no such failure is logged. No save container
+was created during the trial either, so CreateContent was never reached.
+
+Change, diagnostic only.
+
+  - Every content create -- XamContentCreate, Ex and Internal -- says the root name it was given,
+    the flags, the container name, the content type, the title id, the disposition it chose and
+    the result it returned, on the asynchronous path as well as the synchronous one.
+  - XamContentOpenFile says what it was asked. It is not implemented upstream: it answers "file
+    not found" whatever it is given, and this says whether this title asks, which decides whether
+    implementing it is on the path to a working save.
+  - XamContentClose says its root name and result.
+  - The content manager says the moment a save volume becomes openable: the link of the root name
+    to the mounted package. Its absence from a log is then a fact, not a silence.
+
+No behaviour changes: the unimplemented entry still answers exactly what it answered.
+
+No test, like the other diagnostic patches of this series.
+
+Provenance: written for this project.
+diff -ruN a/src/xam/content_manager.cpp b/src/xam/content_manager.cpp
+--- a/src/xam/content_manager.cpp	2026-12-03 08:50:16.491597775 +0100
++++ b/src/xam/content_manager.cpp	2026-12-03 08:50:16.507332604 +0100
+@@ -68,6 +68,9 @@
+   }
+   if (auto linked = fs->Link(root_name_ + ":", device_path_); !linked) {
+     REXSYS_WARN("content root '{}:' is not linked, {}", root_name_, linked.error().message);
++  } else {
++    // Diagnostic (D-025, J4 point C/§2): the moment a save volume becomes openable.
++    REXSYS_INFO("content root '{}:' linked to {}", root_name_, device_path_);
+   }
+ }
+ 
+diff -ruN a/src/xam/xam_content.cpp b/src/xam/xam_content.cpp
+--- a/src/xam/xam_content.cpp	2026-12-03 08:50:16.490300099 +0100
++++ b/src/xam/xam_content.cpp	2026-12-03 08:53:00.137076547 +0100
+@@ -11,6 +11,7 @@
+ 
+ #include "xam/xam_state.h"
+ #include <cstring>
++#include <string_view>
+ #include <vector>
+ 
+ #include <rex/kernel/types/content.h>
+@@ -126,6 +127,23 @@
+ 
+ enum class DispositionState : u8 { kUnknown = 0, kCreate = 1, kOpen = 2 };
+ 
++/**
++ * Diagnostic (D-025, J4 point C/§2). The owner's trial dies at the save, three times out of
++ * three with the same registers, and the log shows the title opening its save volume through
++ * NtCreateFile:
++ *
++ *     no mount covers 'rmcsave:'
++ *     NtCreateFile failed path='rmcsave:\' -> 0xc0000034
++ *
++ * then reading through the null it got back. So the title believes the volume is mounted while
++ * it is not, and nothing in the log says which XAM call let it believe that: the content
++ * entries say nothing at all unless they fail inside the content manager. This traces each of
++ * them with what it was asked and what it answered, so the call that lies can be named.
++ */
++void TraceContent(std::string_view what, std::string_view root, u32 flags, u32 result) {
++  REXXAM_INFO("content: {} root '{}' flags {:#010x} -> {:#010x}", what, root, flags, result);
++}
++
+ u32 CreateAndMountContent(MappedString root_name, MappedVoid content_data_ptr,
+                           u32 content_data_size, u32 flags, MappedU32 disposition_ptr,
+                           MappedU32 license_mask_ptr, MappedVoid overlapped_ptr) {
+@@ -250,6 +268,12 @@
+ 
+     extended_error = kernel::XHRESULTFromWin32(result);
+     length = static_cast<u32>(disposition);
++    REXXAM_INFO(
++        "content: create root '{}' flags {:#010x} name '{}' type {:#x} title {:#010x} "
++        "disposition {} -> {:#010x}",
++        root_name, flags, content_data.GetFileName(),
++        static_cast<u32>(content_data.content_type.Get()), u32{content_data.title_id},
++        static_cast<u32>(disposition), result);
+     return result;
+   };
+ 
+@@ -292,12 +316,15 @@
+                                flags, disposition_ptr, license_mask_ptr, overlapped_ptr);
+ }
+ 
+-u32 XamContentOpenFile_entry([[maybe_unused]] u32 user_index,
+-                             [[maybe_unused]] MappedString root_name,
+-                             [[maybe_unused]] MappedString path, [[maybe_unused]] u32 flags,
++u32 XamContentOpenFile_entry([[maybe_unused]] u32 user_index, MappedString root_name,
++                             MappedString path, u32 flags,
+                              [[maybe_unused]] MappedU32 disposition_ptr,
+                              [[maybe_unused]] MappedU32 license_mask_ptr,
+                              [[maybe_unused]] MappedVoid overlapped_ptr) {
++  // Not implemented upstream: it answers "file not found" whatever it is asked. The trace says
++  // whether this title asks, which decides whether implementing it is on the path to a save.
++  REXXAM_INFO("content: open file root '{}' path '{}' flags {:#010x} -> not implemented",
++              root_name.GetValue(), path.GetValue(), flags);
+   return kernel::X_ERROR_FILE_NOT_FOUND;
+ }
+ 
+@@ -315,6 +342,7 @@
+ u32 XamContentClose_entry(MappedString root_name, MappedVoid overlapped_ptr) {
+   auto result =
+       kernel::ToXResult(CurrentXAM().GetContentManager().CloseContent(root_name.GetValue()));
++  TraceContent("close", root_name.GetValue(), 0, result);
+ 
+   if (overlapped_ptr) {
+     CurrentTitle().overlapped_dispatcher.Complete(overlapped_ptr.GetGuestAddress(),
