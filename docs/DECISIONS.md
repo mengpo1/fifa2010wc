@@ -1224,3 +1224,54 @@ même famille — mesure au rapport §18.
 Le porteur distingue **menus fluides** et **vidéo saccadée**. C'est une observation que la mesure
 doit respecter : les deux ne peuvent pas avoir la même explication si l'un est fluide et l'autre
 non.
+
+## D-035 — Option B : énumérer la famille avant de corriger, et G-8
+
+**Statut** : **validée par le porteur le 2026-12-03**, dans le cadre de D-025, D-029, D-033 et
+D-034. Elle arbitre la méthode, pas encore les corrections.
+
+### Ce qui est décidé
+
+Le porteur retient l'**option B** : énumérer d'abord les régions qui présentent le **défaut
+structurel** mesuré trois fois — en J3, en G-7 et maintenant dans la région `sub_833AD4C8`
+(**G-8**) — puis soumettre un **lot borné de corrections individuellement justifiées** avant toute
+application.
+
+Conditions posées :
+
+1. **Traiter les réserves S1 à S4**, et notamment **S3** : définir ce qui fait qu'une
+   conservation de registre non volatil est *démontrée*, et non supposée depuis des ensembles.
+2. **Utiliser les défauts historiques de J3 et de G-7 comme cas de référence** du détecteur.
+3. **Vérifier l'origine et l'étendue des fragments de la région `sub_833AD4C8`** (G-8).
+4. **Rechercher les autres régions** présentant le même défaut structurel.
+5. **Constituer un lot borné**, en **privilégiant les chemins exécutés**.
+6. **Soumettre la liste, les preuves, les risques et les corrections proposées avant application.**
+7. **Si l'investigation devient disproportionnée, revenir à l'option A**, limitée à G-8.
+
+### Ce qui n'est pas autorisé
+
+**Aucune régénération du code invité avant l'arbitrage du porteur sur les régions retenues.** Les
+cinq jalons, le harnais et les protections existantes sont conservés. Aucune fusion sur `main`.
+
+### Le défaut structurel, tel qu'il faut l'énumérer
+
+Une **chaîne de fragments** — une fonction d'origine découpée par des amorces — où :
+
+- un registre non volatil est **sauvegardé dans un morceau** et **restauré dans un autre** ;
+- les morceaux sont reliés par des **sauts en queue**, parfois en **cycle** (la boucle de la
+  fonction d'origine) ;
+- et **au moins une sortie ne passe pas par la restauration** — ou, pour la variante G-7, par la
+  libération du cadre.
+
+Les trois occurrences connues :
+
+| | région | ce qui n'est pas rendu | correction |
+|---|---|---|---|
+| J3 / G-6 | `0x8365B530` | cadre de 400 octets, `r31` | *chunks* du parent |
+| G-7 | `0x83030C88` | cadre de 224 octets | *chunks* du parent |
+| **G-8** | `0x833AD4C8` | **`r30` et `r31`** | *chunks* du parent, à arbitrer |
+
+### Priorité
+
+**Le premier match jouable, non l'exhaustivité du contrôle statique.** L'énumération sert à
+borner un lot de corrections, pas à produire un audit complet du module.
