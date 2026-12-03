@@ -2046,3 +2046,108 @@ catégorie s'appelle bien `gpu`, le niveau `debug` est une valeur autorisée et 
 compilée hors du binaire. La cause n'est pas établie, et je ne la présente pas comme réglée. Elle
 ne bloque rien : le recensement de 0023 dit quels couples de shaders sont employés, ce qui était
 l'essentiel.
+
+## 24. L'expérience comparative, et une configuration de lancement qui n'était jamais lue
+
+Le porteur a autorisé, le 3 décembre, une expérience comparative avec
+`allow_invalid_fetch_constants` activé, **exclusivement à des fins de diagnostic**, en demandant
+de comparer les deux configurations, de relever les différences, de rétablir la valeur initiale,
+et de ne pas considérer l'option comme une correction même si les joueurs devenaient visibles.
+
+### 24.1 Une erreur de méthode de ma part, et le défaut qu'elle a mis au jour
+
+Ma première tentative n'était pas une expérience. J'ai écrit la clé sous `[xenos]`, alors que la
+classe de réglages du SDK a pour propriétaire `gpu.xenos` : le chemin réel est
+`gpu.xenos.allow_invalid_fetch_constants`. Le message du SDK affiche la forme ligne de commande,
+qui n'est pas le chemin TOML — c'est un piège, mais la faute est la mienne.
+
+J'ai aussi d'abord comparé **38 avertissements sur 45 minutes** à **2 avertissements sur 35
+secondes** et conclu à un effet. À durée égale, les deux runs en comptaient **2 et 2** : aucun
+effet. La comparaison était invalide, et je la retire.
+
+La clé corrigée, le réglage restait sans effet. La cause est plus sérieuse. Dans `src/app/app.cpp`,
+le fichier de configuration est lu ainsi :
+
+```
+if (const std::filesystem::path file = REX_PATHS().config_file.Get(); !file.empty()) { ... }
+settings_control.ApplyEnvironment();     // APRÈS
+```
+
+`app.config_file` vaut par défaut `{app.root}/{app.name}.toml`. À l'instant où il est résolu,
+`ApplyEnvironment()` n'a pas encore tourné, donc `{app.root}` vaut encore son défaut —
+`platform::GetAppRoot()`, soit **le dossier de l'exécutable** — et non `REX_APP_ROOT`. Le SDK
+cherchait `host/build/wc2010.toml`, absent, et ne chargeait rien. Les journaux arrivaient bien
+dans `app/logs` parce que *ce* chemin est résolu après.
+
+**La configuration de lancement de D-033 E3 n'a donc jamais été lue.** Démonstration, en passant
+`--config_file` explicitement (la ligne de commande est appliquée avant la lecture) :
+
+| Signal | Sans `--config_file` | Avec |
+|---|---|---|
+| Avertissements de type de texture invalide, 30 s | 2 | **0** |
+| Lignes de niveau debug | 0 | **1 798** |
+| Pipelines créés, visibles dans le journal | 0 | **20** |
+
+Je corrige donc le §23.8, où j'avais conclu de la seule lecture du code que le fichier portait :
+**il ne portait pas**. Conséquence pour D-033 E3 : `deferred_overlapped_delay_ms = 0` n'a jamais
+été appliqué *depuis le fichier*. Le comportement était correct par coïncidence, 0 étant aussi le
+défaut du correctif 0020 — mais la condition de réversibilité exigée (porter la valeur à 100 sans
+reconstruction) **ne fonctionnait pas**. Elle fonctionne depuis que le script de lancement nomme
+le fichier. Le volume des lignes debug est sain : 1 768 des 1 798 sont un `PRESENT` par trame,
+soit 60 par seconde, et non par dessin.
+
+### 24.2 Le résultat de l'expérience
+
+| | Référence, réglage absent | Expérience, réglage actif |
+|---|---|---|
+| Run | `j407-block-161319Z` | `j407-allowfetch3-163631Z` |
+| Avertissements de type invalide | 38 | **0** |
+| Dessins soumis par trame | 864 | 710 |
+| Couples de shaders recensés | 41 | 39 |
+| Mots non finis par dessin, sur 1 024 | 672,5 (65,7 %) | 654,3 (63,9 %) |
+| Jeux de constantes distincts par trame | 21 à 23 | 22 |
+| Jeu dominant inchangé d'une trame à l'autre | 60/61 | 60/61 |
+| **Ce que le porteur voit** | joueurs absents | **« toujours pareil »** |
+
+Les écarts de comptes (864 contre 710 dessins) viennent de la configuration du match, pas du
+réglage : les deux runs ont des caméras et des équipes différentes. Ce qui compte est que le
+réglage **lie effectivement** les neuf textures — plus un seul avertissement — et **ne change rien
+à l'écran**.
+
+**Conclusion** : la perte des deux bits de type sur les constantes de texture est **écartée**
+comme cause de l'absence des joueurs. Elle reste un défaut réel, à instruire pour les
+clignotements des tribunes du mandat C.
+
+La valeur initiale est rétablie : le fichier est **identique octet pour octet** au fichier de
+référence mis de côté avant l'expérience. Aucune régénération, aucune modification du harnais.
+
+### 24.3 Un acquis de plus, gratuit
+
+La liste des pipelines créés étant désormais visible, elle se compare au recensement de ce qui est
+employé, sur le run du match :
+
+| Mesure | Valeur |
+|---|---|
+| Pipelines créés, distincts | 185 |
+| Couples de shaders réellement dessinés | 111 |
+| Créés et jamais dessinés | 74 |
+| **Shaders de sommet créés** | **80** |
+| **Shaders de sommet jamais dessinés** | **0** |
+
+Les 74 pipelines inemployés sont des permutations d'état sur les mêmes shaders, ce qui est normal.
+Le fait utile est le dernier : **aucun shader de sommet n'est compilé puis laissé inemployé**. La
+lecture « le programme qui dessine les joueurs n'est jamais appelé » est donc **écartée**.
+
+### 24.4 Les lectures encore debout
+
+| Lecture | État |
+|---|---|
+| Commandes non transmises | écartée (§22.1) |
+| Ressources absentes de l'extraction | écartée (§22.2) |
+| Trames jetées, dessins refusés par le pilote | écartées (§22.3, §23.1) |
+| Dessins abandonnés par une sortie muette de `IssueDraw` | écartée dans le match (§23.1) |
+| Constantes de sommet invalides | écartée (§23.3) |
+| Textures au type perdu comme cause | **écartée par expérience** (§24.2) |
+| Shader des joueurs jamais employé | **écartée** (§24.3) |
+| Transformations non finies **lues par un shader** | **ouverte** — c'est ce que 0025 mesure |
+| Pas d'instanciation, entités non initialisées, engagement bloqué | ouvertes |

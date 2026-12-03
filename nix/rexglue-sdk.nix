@@ -171,6 +171,11 @@ llvmPackages_20.stdenv.mkDerivation {
     # transform does not live in the first sixty-four constants (D-025, J4-07;
     # diagnostic). Also raises 0023's shader bound, which the match exceeded.
     ../patches/rexglue-sdk/0024-constant-block-shape.patch
+    # 0025: whether a vertex shader actually declares any of the constants that are not
+    # finite, from its own constant register map, with dynamically indexing draws counted
+    # apart (D-025, J4-07; diagnostic). 0024 found two thirds of the block not finite and
+    # that alone does not say a shader reads it.
+    ../patches/rexglue-sdk/0025-declared-constants.patch
   ];
 
   nativeBuildInputs = [
