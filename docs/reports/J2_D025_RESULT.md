@@ -1330,3 +1330,83 @@ liens de l'hôte.
 
 **Voie 2 (repli)** : garantir la libération sur chaque sortie d'un morceau. Elle touche le
 générateur et reste le repli prévu par D-029 — non engagée.
+
+## 18. Après G-7 : la nouvelle frontière, et ce que les saccades ne sont pas
+
+### 18.1 G-7 a franchi la frontière de J4 [V, validation humaine]
+
+Le porteur a constaté, écran en main : menu principal atteint, navigation fonctionnelle, menus
+fluides, **sélection des équipes réussie, lancement du match réussi**. Les 224 octets de cadre
+jamais rendus par `sub_83030C88` étaient donc bien ce qui arrêtait le jeu (§17). Consigné en
+D-034 ; jalon `j4-g7-menus-2026-12-03` (commit `64c27b1`, arbre généré `0312e941…`, course B2
+`b2-run-20261203T115405Z`).
+
+Le différentiel de `chain_audit` sur la régénération : **0 anomalie nouvelle, 1 disparue —
+`sub_83030C88` —, 0 reclassée**, une chaîne propre de plus et un rattachement ambigu de moins.
+Chirurgical. Et son silence ne vaut pas innocuité : S1 à S6 restent ouvertes.
+
+### 18.2 Le plantage du chargement de match : une autre signature [V]
+
+| | plantage de l'écran de sauvegarde (résolu) | plantage du chargement de match |
+|---|---|---|
+| adresse lue | `0x00000000` | **`0x00000009`** |
+| fonction fautive | `sub_83036F90 +0x78` | **`sub_833AD590`** |
+| `lr` | `0x830380A8` | **`0x833AD5E4`** |
+| registres au plantage | `r3=0`, `r29=0`, `r30=0` | `r3=0xB8FB8D60`, `r4=0xB8FB8DE0`, `r29=0x83A80000`, `r30=5`, **`r31=1`** |
+| pile | **déséquilibrée de 224 octets** | **équilibrée** — les 4 écarts relevés sont tous le couple bénin `sub_82FFA610 +96` |
+
+**Ce n'est donc pas la même famille**, et rien ne permet de le présumer. Le code hôte fautif,
+désassemblé, calcule un accès de tableau :
+
+```
+mov 0x20(%r14),%eax      ; un registre invité
+mov (%rbx,%rax,1),%eax   ; charge une valeur  -> 2
+bswap / shl $0x2         ; (valeur << 2)      -> 8
+add 0xf8(%r14),%eax      ; + r31              -> r31 = 1
+>> mov (%rbx,%rax,1),%edi ; lecture de l'adresse invitée 9 : faute
+```
+
+`0xf8` est l'emplacement de `r31` dans le contexte invité (mesuré par 0009). **`r31` vaut 1 là où
+le code attend une adresse de base** : une table indexée dont la base est un entier. Ce n'est pas
+un cadre perdu ; c'est un registre qui ne contient pas ce que le code suppose.
+
+La pile symbolisée nomme les appelantes : `sub_833C9CD8` → `sub_833B1650` → `sub_833A3F98` →
+… → `sub_833AD590`. La sonde est étendue à cette chaîne et attend une reproduction.
+
+**Contexte, et ce qu'il ne prouve pas** : juste avant le plantage, le titre sonde une longue liste
+d'actifs de scène (`d:\data\sceneassets\banner\…`, `accessory`, `hair`, `fx`) et des `*.ast`, tous
+en `0xc000003a` — le dossier n'existe pas dans l'image. C'est la **même forme de surcharge libre**
+qu'au §12.2 : le jeu sonde un fichier libre, ne le trouve pas, et lit l'archive. Rien n'établit
+que ces échecs causent le plantage, et rien ne l'exclut.
+
+### 18.3 Les saccades : ce que la mesure écarte déjà [V]
+
+Mesure sur **2 451 secondes** de la session du porteur, par le compteur de 0015 :
+
+| | |
+|---|---|
+| cadence médiane | **61,0 images/s** |
+| temps de trame médian | **16,4 ms** |
+| p95 médian | **17,4 ms** |
+| secondes sous 58 images/s | **31 sur 2 451** (1,3 %) |
+| pires secondes | 102,5 ms avec **641 dessins/trame** ; 54,5 ms avec 133 ; 50,6 ms avec 288 |
+
+**La présentation n'est pas en cause** : elle tient 61 Hz régulier, en phase de menu comme en
+phase chargée, et les rares creux coïncident avec des **pointes de dessins** (641 contre 56
+habituellement), c'est-à-dire des scènes ou des chargements lourds — pas un défaut de cadence.
+
+Le porteur distingue **menus fluides** et **vidéo saccadée**. Avec 61 Hz dans les deux cas, la
+différence ne peut pas être la cadence de présentation : elle est dans le **renouvellement du
+contenu** — à quelle fréquence une *nouvelle* image est produite — ou dans l'alimentation audio.
+Aucune des deux n'est mesurée aujourd'hui.
+
+**Les quatre axes du mandat, et leur état** :
+
+| Axe | État |
+|---|---|
+| cadence de présentation | **mesurée** : 61 Hz, stable [V] |
+| renouvellement effectif du contenu | **non mesuré** — demande un compteur d'images distinctes |
+| cadence de décodage vidéo | **non mesurée** |
+| alimentation des tampons audio et synchronisation | **non mesurée** |
+
+Aucune optimisation n'est engagée : il n'y a rien à optimiser avant d'avoir distingué ces axes.
