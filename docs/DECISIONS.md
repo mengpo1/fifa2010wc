@@ -1191,3 +1191,36 @@ Les cinq du rapport §17.5 : différentiel `chain_audit` sans violation nouvelle
 mesuré par la sonde ; le scénario START franchit l'écran ; suite SDK verte et CI GitHub verte sur
 le SHA soumis ; jalon restaurable. Jalon de référence **avant** régénération :
 `j4-before-g7-2026-12-03` (commit `e94e5c4`, 20 correctifs, arbre généré `f823209b…`).
+
+## D-034 — Validation humaine après G-7 : menus, navigation, sélection des équipes
+
+**Statut** : **validation humaine du porteur, 2026-12-03**, après l'application de G-7 et la
+régénération ciblée. Rapportée telle quelle ; l'assistant n'a pas regardé l'image (D-007).
+
+### Ce que le porteur a constaté
+
+- **Accès au menu principal réussi.** L'écran de sauvegarde automatique est franchi.
+- **Navigation fonctionnelle.**
+- **Graphismes et animations des menus fluides.**
+- **Sélection des équipes réussie.**
+- **Lancement du match réussi.**
+- **Arrêt du jeu pendant l'écran de chargement du match** (« les petits points »).
+- Saccades toujours présentes.
+- **Vidéo de démonstration ou d'entraînement saccadée, contrairement aux menus.**
+
+### Ce que cela établit
+
+G-7 a **franchi la frontière du jalon J4** : le défaut mesuré au §17 — les 224 octets de cadre
+jamais rendus par `sub_83030C88` — était bien ce qui arrêtait le jeu à l'écran de sauvegarde. Le
+jeu va désormais jusqu'au **chargement d'un match**, ce qui franchit la navigation, la sélection
+des équipes et le lancement.
+
+**Ce que cela ne clôt pas** : le premier match jouable n'est pas atteint ; les saccades
+subsistent ; une **nouvelle frontière** apparaît au chargement, et elle n'est pas présumée de la
+même famille — mesure au rapport §18.
+
+### Point remarquable pour la suite
+
+Le porteur distingue **menus fluides** et **vidéo saccadée**. C'est une observation que la mesure
+doit respecter : les deux ne peuvent pas avoir la même explication si l'un est fluide et l'autre
+non.
