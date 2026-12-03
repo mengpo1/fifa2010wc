@@ -2936,3 +2936,67 @@ instructions, que le §32 a par ailleurs lavée de tout soupçon sur ce point.
 C'est la raison pour laquelle le correctif 0031 ne cherche pas seulement *si* les valeurs sont
 déjà invalides, mais **quelles plages** les portent et **quand** elles le deviennent pour la
 première fois : c'est l'instant de la première apparition qui désignera l'étape manquante.
+
+## 36. Lot C : comment démontrer la lecture, et pourquoi l'instrument n'est pas écrit cette nuit
+
+Le mandat demande d'établir « dans la mesure du possible » si les sept familles suspectes **lisent
+effectivement** les constantes non finies, et de **distinguer une corrélation forte d'une causalité
+démontrée**. Voici où en est cette distinction, et l'instrument qui la trancherait.
+
+### 36.1 L'état exact de la preuve
+
+**Corrélation forte, établie** : les sept familles indexent leurs constantes à l'exécution sur
+chacun de leurs dessins ; la bande `c64-c191` qu'elles peuvent atteindre est remplie de
+non-nombres à 96-100 % par le titre lui-même ; **toutes** les familles visibles déclarent leurs
+constantes statiquement et n'en déclarent aucune dans la bande ; et les neuf autres mécanismes
+d'invisibilité sont fermés par mesure.
+
+**Causalité, non démontrée** : aucune mesure prise jusqu'ici ne dit qu'un de ces shaders a lu une
+constante non finie. `float_dynamic_addressing` signifie précisément que rien de statique ne le
+dira — « peut lire n'importe laquelle » n'est pas « lit celle-ci ».
+
+### 36.2 L'instrument qui le démontrerait, et il existe déjà à moitié
+
+Le SDK porte un **interprète de shaders** côté processeur, `src/gpu/xenos/pipeline/shader/
+interpreter.{h,cpp}`, aujourd'hui employé par le seul estimateur d'étendue de dessin. Son
+interface donne exactement ce qu'il faut :
+
+```cpp
+ShaderInterpreter(const xenos::RegisterFile& register_file, IPhysicalMemory& memory);
+static bool CanInterpretShader(const Shader& shader);  // refuse les lectures de texture
+void SetShader(const Shader& shader);
+void Execute();
+// et, en privé, le point de lecture cherché :
+const std::array<f32, 4> GetFloatConstant(u32 address, bool is_relative, ...);
+```
+
+**Conception du correctif 0032**, à écrire : une fois par seconde, pour **un** dessin de chaque
+famille, exécuter le shader de sommet dans l'interprète sur le registre et la mémoire du moment, et
+enregistrer dans `GetFloatConstant` chaque indice de constante **réellement lu**, avec la forme de
+sa valeur. Une famille qui lit une constante de la bande, et dont cette constante est un
+non-nombre, **démontre** la causalité pour ce shader. Une famille qui ne lit que des constantes
+finies la réfute, et l'enquête repart.
+
+Coût : une exécution de shader par famille et par seconde, soit une quarantaine, contre les 43 000
+dessins par seconde du match. Négligeable, et borné par construction.
+
+Trois réserves à porter dans l'en-tête du correctif quand il sera écrit :
+
+1. l'interprète exécute **un** sommet ; l'indice `a0` d'un autre sommet du même maillage peut
+   différer, donc une lecture non observée ne prouve pas l'absence de lecture ;
+2. `CanInterpretShader` refuse un shader portant des résultats de lecture de texture — rare pour un
+   étage de sommet, mais une famille refusée devra être **dite**, non omise ;
+3. interpréter est une seconde exécution du shader, côté processeur : ce qu'elle lit est ce que
+   *cette* exécution lit, et l'égalité avec l'exécution GPU repose sur l'interprète, pas sur une
+   observation du GPU.
+
+### 36.3 Pourquoi il n'est pas écrit cette nuit
+
+Le correctif 0031 attend déjà un match pour parler, et le mandat dit de préparer le binaire puis de
+s'arrêter. Écrire 0032 maintenant ajouterait un second instrument **non éprouvé** au même essai,
+sans pouvoir le confronter à une exécution : si ses chiffres étaient surprenants, je ne saurais pas
+distinguer un défaut de l'instrument d'un fait sur le titre. C'est précisément l'erreur commise
+avec les compteurs de région de 0029, qui ont mesuré deux chemins sur plusieurs et se sont lus
+comme un fait.
+
+Ordre proposé : 0031 d'abord, lu sur un match ; puis 0032, écrit en sachant ce que 0031 aura dit.
