@@ -2344,16 +2344,83 @@ Le correctif **0028** relève par famille onze registres bruts — `PA_SU_SC_MOD
 d'une interprétation. Un registre qui diffère entre le terrain visible et les familles de 44 est
 un candidat ; un registre qui concorde n'en est pas.
 
-### 27.4 Le ballon apparu, et ce que je n'attribue pas encore
+### 27.4 Le ballon : observation retirée par le porteur
 
-Le porteur rapporte qu'au dernier essai **le ballon est affiché**, ce qui n'était pas le cas
-auparavant. Entre les deux essais, seul du code de mesure a été ajouté : il n'écrit aucun registre
-mais il **coûte du temps** dans le chemin de dessin — un millier de tests entiers par dessin
-soumis, soit environ 42 millions par seconde. Trois lectures tiennent, et aucune n'est tranchée :
+J'avais consigné que le porteur rapportait le ballon affiché au dernier essai, et ouvert trois
+lectures dont une sensibilité au temps du titre. **Le porteur est revenu sur cette observation :
+il n'est plus sûr d'avoir vu le ballon.** L'observation est donc retirée, rien n'est construit
+dessus, et l'hypothèse d'une sensibilité au temps perd sa base. Elle n'est ni retenue ni écartée :
+elle n'a jamais eu de fait à l'appui.
 
-1. une sensibilité au **temps** de ce que le titre affiche, ce qui serait un fait important ;
-2. un match différent (équipes, stade, caméra) ;
-3. un objet déjà présent, remarqué cette fois.
+Ce qui reste vrai et vérifiable : entre les deux essais, seul du code de mesure a changé. Il
+n'écrit aucun registre, et il coûte environ 42 millions de tests entiers par seconde dans le
+chemin de dessin.
 
-Les deux dernières se tranchent par une question au porteur, sans nouvelle mesure. Je n'attribue
-rien avant sa réponse.
+## 28. 0028 : les cinq mécanismes de rastérisation sont fermés, et une correction de ma part
+
+Run `j407-raster-201531Z`, match atteint, 715,3 dessins par trame, 19 états de rastérisation
+distincts sur 41 familles.
+
+### 28.1 La comparaison pour laquelle le correctif a été écrit
+
+| Registre | Terrain, 54 dessins, **visible** | Familles joueur, 44 dessins |
+|---|---|---|
+| Découpage des faces | `00018002` | `00018002` |
+| Contrôle de profondeur | `00700766` | `00700766` |
+| Ciseau, bas-droite | `02d00280` | `02d00280` |
+| Fenêtre de vue, les quatre valeurs | `44200000 44200000 c3b40000 43b40000` | identiques |
+| Mélange | `07060706` | **`00010001`** |
+| Masque de couleur | `00000007` | **`0000000f`** |
+
+Les deux seuls écarts vont dans le sens **contraire** d'une explication : `00010001` est
+« source × 1 + destination × 0 », soit un remplacement opaque — un mélange qui ne peut rien
+effacer —, et `0000000f` écrit quatre canaux là où le terrain visible n'en écrit que trois.
+
+**Élimination, découpage, profondeur, mélange, ciseau et fenêtre de vue : écartés.** Les
+joueurs sont rastérisés dans les mêmes conditions que la géométrie que le porteur voit.
+
+### 28.2 Correction du §27 : ce n'est pas la forme du bloc qui compte, c'est qui le lit
+
+J'avais écarté le bloc de constantes au §27 parce que sa disposition est identique dans toutes les
+familles. La disposition l'est. **Qui lit quoi ne l'est pas.**
+
+| Famille | Constantes déclarées statiquement | Dont non finies | Indexation dynamique |
+|---|---|---|---|
+| Terrain, 54 dessins, visible | **216** | **0** | non |
+| Interface, 72 dessins, visible | 288 | 0 | non |
+| Les **sept** familles joueur | 0 | — | **oui, sur tous leurs dessins** |
+
+Le terrain ne lit **que** des constantes finies, et c'est démontré par son propre `float_bitmap`.
+Les sept familles joueur indexent à l'exécution : la bande `c64-c191`, entièrement non finie, est
+**dans** ce qu'elles peuvent lire. Écrire « le bloc est écarté » a effacé cette asymétrie, et
+c'est la seule qui reste debout. La correction est mienne.
+
+### 28.3 La question qui en découle, et le correctif 0029
+
+Le titre écrit-il jamais cette bande ? Il n'a que deux moyens :
+
+| Chemin | Paquet | Usage typique | Sortie silencieuse ? |
+|---|---|---|---|
+| En ligne dans le tampon d'anneau | `SET_CONSTANT` | transformation d'une géométrie statique | non |
+| Depuis la mémoire invitée | `LOAD_ALU_CONSTANT` | envoi d'un tableau de matrices d'os | **oui** |
+
+Le second chemin, dans `ExecutePacketType3_LOAD_ALU_CONSTANT` :
+
+```cpp
+u32* xlat_address = GetPhysicalForWrite<u32>(physical_memory_, address, size_dwords * sizeof(u32));
+if (!xlat_address) {
+  return true;      // le chargement entier est jeté, succès rendu, aucune trace
+}
+```
+
+**Un envoi d'os perdu et un titre qui n'écrit jamais la bande sont indiscernables dans le fichier
+de registres, et signifient le contraire.** Le correctif 0029 compte les deux chemins par région de
+32 constantes, les chargements par type, et ceux jetés faute de traduction d'adresse, en gardant la
+première adresse et sa taille.
+
+Le rapport est émis depuis le chemin d'anneau **en plus** du paquet de chargement : sinon un titre
+qui n'emploie jamais `LOAD_ALU_CONSTANT` ne produirait aucune ligne, et le silence d'un instrument
+ne se distingue pas d'un instrument en panne.
+
+La sortie silencieuse n'est **pas** touchée. Si le compte s'avère élevé, ce qu'il convient d'en
+faire est une décision du porteur, non l'effet de bord d'une mesure.

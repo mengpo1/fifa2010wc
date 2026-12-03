@@ -192,6 +192,11 @@ llvmPackages_20.stdenv.mkDerivation {
     # the player-shaped families draw into the same target as the visible pitch, with
     # the same block layout.
     ../patches/rexglue-sdk/0028-raster-state.patch
+    # 0029: whether the title ever writes the band of constants that are not finite, by
+    # either path -- inline from the ring, or from guest memory by LOAD_ALU_CONSTANT,
+    # whose address translation failure drops the whole load in silence (D-025, J4-07;
+    # diagnostic). 0028 closed all five rasterization mechanisms.
+    ../patches/rexglue-sdk/0029-constant-write-paths.patch
   ];
 
   nativeBuildInputs = [
