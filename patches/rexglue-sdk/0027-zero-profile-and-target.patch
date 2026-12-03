@@ -1,0 +1,103 @@
+fifa2010wc patch 0027 for ReXGlue v0.11.0 (a3e1d82): where a family's real data is, and which target it draws into
+
+Need (D-025, J4-07). Patch 0026 answered its question and the answer refuted the simple reading I
+had in mind, so it is written down before the next step rather than quietly dropped.
+
+The constants that are not finite are **not** an untouched tail. Per draw of a match, c64 to c191
+are entirely not finite, c192 to c223 nearly so, while **c224 to c255 is entirely finite** and so
+is c0 to c11. A band in the middle, with sound data below it and above it.
+
+And the presence of values that are not finite among the low constants does not separate what is
+visible from what is not. The family of 54 draws at 4334 indices each -- the largest geometry of
+the frame, and the owner sees the pitch -- has its lowest constant that is not finite at c4, with
+about five such constants a draw in c0 to c31. A family that renders perfectly well carries the
+same shape as the families that do not appear. So that shape is not the cause, and patch 0026's
+profile is what showed it.
+
+What has not been located is the **zeros**. About 44 constants a draw are zero, and zeros matter
+as much as values that are not finite: a transform of zeros folds every vertex of a mesh onto one
+point, with no NaN anywhere. A region of zeros in one family exactly where another family carries
+finite data is the comparison that can separate "its transform was never uploaded" from "its
+transform is sound and the geometry goes somewhere else".
+
+Change, diagnostic only, two measurements rather than one, because each trial costs the owner a
+navigation to a match and two independent discriminators in one run are worth the lines.
+
+First: the zeros get the same profile over eight regions of 32 the constants that are not finite
+already have. With both, and the draw count, the finite count of each region follows by
+subtraction, so the layout of every family's block can be read side by side.
+
+Second: each family records the three registers that say where it draws -- RB_SURFACE_INFO,
+RB_COLOR_INFO and RB_DEPTH_INFO, raw. If the families whose shape is a player's write to a
+different EDRAM base than the families that are visible, the geometry is being rendered somewhere
+that never reaches the screen, and that is a wholly different cause from a bad transform. The
+values are reported raw and undecoded: naming a field is a claim, and the comparison between
+families needs no claim.
+
+Nothing is bound, dropped, reordered or decided from these numbers, and no draw changes. The
+registers are read, never written.
+
+No test, like the other diagnostic patches of this series.
+
+Provenance: written for this project.
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -101,8 +101,12 @@
+   u64 declared_zero[kCensusShaderSlots];
+   u64 dynamic_draws[kCensusShaderSlots];
+   u64 nonfinite_in_region[kCensusShaderSlots][kCensusRegions];
++  u64 zero_in_region[kCensusShaderSlots][kCensusRegions];
+   u32 lowest_nonfinite[kCensusShaderSlots];
+   u32 highest_finite[kCensusShaderSlots];
++  u32 surface_info[kCensusShaderSlots];
++  u32 colour_info[kCensusShaderSlots];
++  u32 depth_info[kCensusShaderSlots];
+   u32 shader_pairs;
+   u64 shader_overflow_draws;
+ 
+@@ -161,7 +165,11 @@
+       census.dynamic_draws[slot] = 0;
+       for (u32 region = 0; region < kCensusRegions; ++region) {
+         census.nonfinite_in_region[slot][region] = 0;
++        census.zero_in_region[slot][region] = 0;
+       }
++      census.surface_info[slot] = regs[std::to_underlying(xenos::Register::RB_SURFACE_INFO)];
++      census.colour_info[slot] = regs[std::to_underlying(xenos::Register::RB_COLOR_INFO)];
++      census.depth_info[slot] = regs[std::to_underlying(xenos::Register::RB_DEPTH_INFO)];
+       census.lowest_nonfinite[slot] = 256;
+       census.highest_finite[slot] = 256;
+       ++census.shader_pairs;
+@@ -207,6 +215,7 @@
+       }
+       if (all_zero) {
+         census.zero_constants[slot] += 4;
++        ++census.zero_in_region[slot][c / kCensusRegionSize];
+       } else if (any_nonfinite) {
+         census.nonfinite_constants[slot] += 4;
+         ++census.nonfinite_in_region[slot][c / kCensusRegionSize];
+@@ -303,17 +312,23 @@
+         "frame census shaders vs {:016x} ps {:016x}: {} draws, {} guest indices, of {} "
+         "constant dwords {} zero and {} not finite, largest exponent {}; declares {} constants "
+         "of which {} not finite and {} zero, {} draws index constants dynamically; "
+-        "lowest constant not finite {}, highest finite {}, not finite by region of 32 "
++        "lowest constant not finite {}, highest finite {}, surface {:08x} colour {:08x} "
++        "depth {:08x}, not finite by region of 32 {} {} {} {} {} {} {} {}, zero by region "
+         "{} {} {} {} {} {} {} {}",
+         last.vertex_shader[slot], last.pixel_shader[slot], last.draws[slot], last.indices[slot],
+         last.draws[slot] * kCensusConstantDwords, last.zero_constants[slot],
+         last.nonfinite_constants[slot], last.largest_exponent[slot],
+         last.declared_constants[slot], last.declared_nonfinite[slot], last.declared_zero[slot],
+         last.dynamic_draws[slot], last.lowest_nonfinite[slot], last.highest_finite[slot],
++        last.surface_info[slot], last.colour_info[slot], last.depth_info[slot],
+         last.nonfinite_in_region[slot][0], last.nonfinite_in_region[slot][1],
+         last.nonfinite_in_region[slot][2], last.nonfinite_in_region[slot][3],
+         last.nonfinite_in_region[slot][4], last.nonfinite_in_region[slot][5],
+-        last.nonfinite_in_region[slot][6], last.nonfinite_in_region[slot][7]);
++        last.nonfinite_in_region[slot][6], last.nonfinite_in_region[slot][7],
++        last.zero_in_region[slot][0], last.zero_in_region[slot][1],
++        last.zero_in_region[slot][2], last.zero_in_region[slot][3],
++        last.zero_in_region[slot][4], last.zero_in_region[slot][5],
++        last.zero_in_region[slot][6], last.zero_in_region[slot][7]);
+   }
+   if (last.shader_overflow_draws) {
+     REXGPU_INFO("frame census: {} draws past the {} shader slots", last.shader_overflow_draws,

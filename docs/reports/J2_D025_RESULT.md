@@ -2228,3 +2228,66 @@ Au lanceur, le bloc est **propre** : 0 % de mots non finis dans les six familles
 1 006 mots sur 1 024 à zéro. Dans le match, 59,8 % à 66,8 % selon la famille. Le fichier de
 registres du SDK étant initialisé à zéro, la conclusion tient : **c'est pendant le match que le
 titre écrit ces valeurs non finies**, elles ne sont pas un résidu de démarrage.
+
+## 26. La disposition du bloc, et une lecture de moi qu'elle réfute
+
+Run `j407-layout-183522Z`, match atteint et laissé tourner, 693,6 dessins par trame.
+
+### 26.1 Les valeurs non finies forment une bande centrale, pas une queue
+
+Par dessin, pour une famille représentative de 46 dessins :
+
+| Région | c0-31 | c32-63 | c64-95 | c96-127 | c128-159 | c160-191 | c192-223 | c224-255 |
+|---|---|---|---|---|---|---|---|---|
+| Constantes non finies | 3 | 8 | **32** | **32** | **32** | **32** | 28 | **0** |
+
+`c64` à `c191` sont **entièrement** non finies, `c192-223` presque, et **`c224-255` ne l'est pas du
+tout**. Les constantes `c0` à `c11` sont finies dans la plupart des familles. Des données saines
+en dessous de la bande **et** au-dessus.
+
+Cela élimine l'explication commode « le titre remplit un préfixe et laisse une queue intacte » :
+une queue intacte serait en haut, et le haut est propre.
+
+### 26.2 Et ce motif ne sépare pas le visible de l'absent
+
+| Famille | Dessins | Index/dessin | Plus basse constante non finie | Non finies en c0-31, par dessin |
+|---|---|---|---|---|
+| `d2bd5bc0 / cdf2d23f` | 54 | 4 334 | **c4** | ~5,5 |
+| `81c916b8 / 4e2a8fa3` | 46 | 1 389 | c12 | 3 |
+| `cb7723b7 / 7abdfefb` | 72 | 6 | c64 | 0 |
+
+La famille de 54 dessins à 4 334 index est la plus grosse géométrie de la trame — et le porteur
+**voit le terrain**. Elle porte pourtant des constantes non finies plus bas encore que les familles
+en forme de joueur. **Une famille qui s'affiche porte la même forme que celles qui n'apparaissent
+pas.**
+
+**Conclusion, contre ma propre hypothèse** : la présence de valeurs non finies dans les constantes
+basses n'est pas la cause de l'absence des joueurs. C'est le profil de 0026 qui l'a montré, et
+c'est exactement pourquoi la limite avait été posée d'avance plutôt que la conclusion tirée de
+0024.
+
+### 26.3 Ce qui n'a pas été localisé : les zéros
+
+Environ 44 constantes par dessin sont nulles, et leur position n'a jamais été relevée. Un bloc de
+zéros replie tous les sommets d'un maillage sur un point, sans aucun NaN : c'est un mécanisme
+d'invisibilité au moins aussi plausible, et non mesuré.
+
+La comparaison qui tranche ne demande aucune connaissance des indices d'un shader : **une région
+de zéros chez une famille, là où une famille visible porte des données finies**, sépare « sa
+transformation n'a jamais été chargée » de « sa transformation est saine ».
+
+### 26.4 Le correctif 0027 : deux discriminants dans une seule construction
+
+Chaque essai coûte au porteur une navigation jusqu'à un match, donc 0027 mesure deux choses
+indépendantes :
+
+1. **Les zéros reçoivent le même profil par région** que les non finis. Avec les deux et le nombre
+   de dessins, le compte de finis se déduit par soustraction, et la disposition du bloc de chaque
+   famille se lit côte à côte.
+2. **Chaque famille enregistre `RB_SURFACE_INFO`, `RB_COLOR_INFO` et `RB_DEPTH_INFO`**, bruts. Si
+   les familles en forme de joueur écrivent dans une base EDRAM différente de celles qui sont
+   visibles, leur géométrie est rendue là où rien n'atteint l'écran — cause entièrement différente
+   d'une transformation fausse. Les valeurs sortent **non décodées** : nommer un champ serait une
+   affirmation, et la comparaison entre familles n'en a pas besoin.
+
+Les registres sont lus, jamais écrits. Aucun dessin ne change.

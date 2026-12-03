@@ -181,6 +181,11 @@ llvmPackages_20.stdenv.mkDerivation {
     # wrong values among the low constants mean opposite things (D-025, J4-07;
     # diagnostic).
     ../patches/rexglue-sdk/0026-constant-block-layout.patch
+    # 0027: the zeros get the same per-region profile, and each family records the three
+    # registers that say which EDRAM target it draws into (D-025, J4-07; diagnostic).
+    # 0026 refuted the reading that values which are not finite separate the visible
+    # from the absent: a visible family carries the same shape.
+    ../patches/rexglue-sdk/0027-zero-profile-and-target.patch
   ];
 
   nativeBuildInputs = [
