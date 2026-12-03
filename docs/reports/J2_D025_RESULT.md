@@ -2854,3 +2854,62 @@ le titre émet. Le correctif 0031 la capture — comptes agrégés, plages de de
 première apparition bornée à huit mots — mais il faut un match pour qu'il parle.
 
 C'est la limite de la nuit. Tout ce qui pouvait être établi sans lancer le jeu l'a été.
+
+## 35. Protocole de validation du binaire instrumenté 0031
+
+Préparé la nuit du 3 au 4 décembre, à exécuter quand le porteur sera disponible. Le mandat
+interdisait de lancer le jeu cette nuit ; le binaire est prêt et ce protocole dit quoi en faire.
+
+### 35.1 Ce que le binaire mesure, et ce qu'il ne touche pas
+
+Il porte les correctifs 0001 à 0031. Le seul ajout par rapport au binaire du §30 est le correctif
+0031 : la classification des valeurs **dans la mémoire d'où elles viennent**, avant écriture, pour
+la bande `c64-c191`. Rien n'est écrit, rien n'est remplacé, **aucun NaN n'est substitué par un zéro
+ni par une matrice identité** — le mandat l'interdit et cela détruirait la mesure.
+
+### 35.2 Ce que le porteur doit faire
+
+1. Je lance la fenêtre (préflight CP-4, journal dans un dossier de run daté).
+2. **Atteindre un match et le laisser tourner une minute**, sans interaction particulière.
+3. Me le dire. Je relève, puis **j'arrête la fenêtre immédiatement** — le manquement du §31.3 ne
+   se répétera pas.
+
+L'injection clavier n'atteint pas le titre tant qu'une manette physique occupe l'utilisateur 0
+(`/dev/input/js0` présent). Débrancher la manette me permettrait de naviguer moi-même et
+supprimerait cet aller-retour ; ce n'est pas nécessaire au protocole.
+
+### 35.3 Ce que je relèverai, et ce que chaque réponse signifie
+
+Ligne agrégée, une par seconde :
+
+```
+constants c64-c191 in the memory they come from: N writes, M dwords, X NaN, Y infinities,
+Z finite, W zero; K destination ranges, V writes past the bound
+```
+
+| Observation | Lecture |
+|---|---|
+| `X + Y` proche de `M` | les valeurs sont **déjà** non finies dans la mémoire source : le titre les calcule, et tout le chemin GPU est définitivement hors de cause |
+| `X + Y` nul alors que 0030 compte des non finis au registre | les valeurs deviendraient non finies **entre** la lecture et l'écriture, ce qui désignerait le SDK et non le titre — je ne m'y attends pas, et c'est précisément pourquoi la mesure existe |
+| `Y` dominant (infinis) | une division ou une réciproque de zéro en amont ; cherchez un `vrsqrtefp` ou un `vrefp` sur une norme nulle |
+| `X` dominant (NaN) | un `0 × ∞`, un `∞ − ∞` ou une racine de négatif ; l'infini serait déjà né plus tôt |
+| `K` petit et stable | peu de plages de destination, donc un petit nombre de tampons sources à remonter |
+| `V` non nul | plus de 16 plages distinctes : la borne est dépassée et le dit, et il faudra l'élargir |
+
+Lignes par plage, et la capture unique de la première écriture non finie avec huit mots, qui donne
+la constante de destination et la forme exacte des premières valeurs fautives.
+
+### 35.4 Différences entre phases, que le même journal donnera
+
+Le mandat demande de comparer menus, cinématiques, chargement et match. Le journal étant horodaté
+et le rapport émis chaque seconde, les quatre phases se lisent sur la même trace sans instrument
+supplémentaire : au lanceur, 0030 a déjà montré des écritures dans toutes les régions et **zéro**
+valeur non finie. Il suffira donc de relever la seconde où `X + Y` cesse d'être nul : c'est la
+**première apparition**, et le mandat la demande explicitement.
+
+### 35.5 Retour en arrière
+
+Aucune donnée originale n'est touchée, aucune régénération n'a eu lieu, et les huit jalons sont
+restaurables. Revenir à l'état validé G-8 se fait par
+`python3 -I tools/milestone.py restore --name j4-g8-match-2026-12-03 --confirm`, qui remet la
+configuration, l'arbre généré et les binaires validés, sans reconstruction.

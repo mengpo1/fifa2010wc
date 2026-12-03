@@ -58,6 +58,11 @@ Nothing is dropped, added or reordered, no packet changes, and no value is modif
 no NaN is replaced by a zero or by an identity matrix: the mandate forbids it, and masking the
 defect would destroy the measurement.
 
+A second defect of my own, found by my own test, which is the better outcome. The straddling case
+asserted that eight dwords from constant 62 reach constants 64 and 65. They do not: eight dwords
+from constant 62 are constants 62 and 63, both outside the window. The test failed, the code was
+right, and the case now uses sixteen dwords and really does straddle the boundary it claims to.
+
 A defect of my own, found by the first build and written down rather than quietly fixed: the
 header first declared namespace rex::gpu::xenos. That shadows rex::xenos for every translation
 unit under src/gpu, which resolves xenos::RegisterFile from rex::gpu, and the whole GPU library
@@ -416,7 +421,7 @@ Provenance: written for this project.
    gpu/vblank_pacing_test.cpp
 --- /dev/null
 +++ b/tests/unit/gpu/constant_watch_test.cpp
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,192 @@
 +/**
 + * @file        tests/unit/gpu/constant_watch_test.cpp
 + *
@@ -509,15 +514,21 @@ Provenance: written for this project.
 +REX_TEST_CASE("only the dwords inside the window are classified", "[gpu]") {
 +  ConstantLoadWatch watch;
 +  watch.Watch(64, 192);
-+  // Eight dwords from constant 62: constants 62 and 63 are outside, 64 and 65 inside.
-+  const u32 values[8] = {kQuietNaN, kQuietNaN, kQuietNaN, kQuietNaN,
-+                         kQuietNaN, kPlusInfinity, kOne, 0};
-+  watch.Record(62 * 4, values, 8);
++  // Sixteen dwords from constant 62, four dwords to a constant: the first eight are constants 62
++  // and 63, outside the window, and the last eight are constants 64 and 65, inside it. The first
++  // version of this case used eight dwords and claimed to straddle the boundary, which it did not
++  // -- eight dwords from constant 62 never leave constants 62 and 63. The test failed and the
++  // code was right, which is the whole point of having the test.
++  const u32 values[16] = {kQuietNaN, kQuietNaN, kQuietNaN, kQuietNaN,
++                          kQuietNaN, kQuietNaN, kQuietNaN, kQuietNaN,
++                          kQuietNaN, kPlusInfinity, kOne, 0,
++                          kOne, kOne, kOne, kOne};
++  watch.Record(62 * 4, values, 16);
 +  CHECK(watch.writes() == 1);
-+  CHECK(watch.dwords() == 4);
++  CHECK(watch.dwords() == 8);
 +  CHECK(watch.nan() == 1);
 +  CHECK(watch.infinity() == 1);
-+  CHECK(watch.finite() == 1);
++  CHECK(watch.finite() == 5);
 +  CHECK(watch.zero() == 1);
 +}
 +
