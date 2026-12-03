@@ -1275,3 +1275,60 @@ Les trois occurrences connues :
 
 **Le premier match jouable, non l'exhaustivité du contrôle statique.** L'énumération sert à
 borner un lot de corrections, pas à produire un audit complet du module.
+
+## G-8 — Dérogation locale à C-a : rattachement des fragments de `sub_833AD4C8`
+
+**Statut** : **autorisée par le porteur le 2026-12-03**, au titre du repli sur l'option A prévu
+par D-035, **exclusivement pour cette région**. Même forme que G-6 et G-7, troisième et dernière
+région autorisée à ce jour. Dérogation **locale** à C-a, limitée à
+`0x833AD4C8`–`0x833AD590`.
+
+### Pourquoi
+
+Le jeu atteint désormais le chargement d'un match (D-034) et s'y arrête : lecture de l'adresse
+invitée `0x00000009` dans `sub_833AD590`, qui calcule `(valeur << 2) + r31` où `r31` devrait être
+la base d'une table de pointeurs de fonctions (`0x8356C8FC`, posée par la fonction elle-même) et
+vaut **1**. Entre cette pose et la lecture fautive il y a **un seul appel** : `bl 0x833ad4c8`.
+Donc `sub_833AD4C8` n'a pas rendu `r31` ; au plantage `r30 = 5` et `r31 = 1`, les valeurs de
+travail d'une boucle.
+
+La fonction d'origine sauvegarde `r30` et `r31` à l'entrée, mais ses sorties sont réparties sur
+deux fragments, et les morceaux `0x833AD520` et `0x833AD504` **se renvoient l'un à l'autre** : la
+boucle de la fonction d'origine est devenue un **cycle de sauts en queue**. `sub_833AD520` ne
+porte que des restaurations et dépend de la sauvegarde faite par le parent. Sur le chemin
+emprunté, la main revient sans elles. Rapport §18.4 et §19.
+
+### Origine des fragments, établie
+
+| adresse | origine |
+|---|---|
+| `0x833AD4C8` | découverte par le générateur : vrai début de fonction |
+| `0x833AD504` | **notre propre surcharge autofix** (étape `seed`/`bound` de J2–J3) |
+| `0x833AD520` | moisson de pointeurs, `# code lis @0x83318440` — plausiblement une cible indirecte |
+
+Les trois fragments **pavent exactement** la région : 60 + 28 + 112 = **200 octets**.
+
+### Ce qui est déclaré
+
+```toml
+0x833AD4C8 = { end = 0x833AD590, name = "sub_833AD4C8" }
+0x833AD504 = { name = "sub_833AD504", parent = 0x833AD4C8 }
+0x833AD520 = { name = "sub_833AD520", parent = 0x833AD4C8 }
+```
+
+**Aucune amorce supprimée.** Les deux morceaux gardent leur corps et leur enregistrement : le
+branchement direct vers `0x833AD504` devient un saut interne partageant le cadre, et
+`0x833AD520` reste résoluble pour un appel indirect.
+
+### Ce que la décision n'autorise pas
+
+Aucune autre région, aucune optimisation, aucune suppression d'amorce, aucune modification du
+générateur, aucun correctif SDK compensant le défaut. L'option B reste un **chantier
+complémentaire**, pas un préalable.
+
+### Conditions de validation
+
+Conservation effective de `r30` et `r31` ; équilibre du pointeur de pile ; restitution de la
+boucle d'origine ; sauts en queue devenus branchements internes ; épilogues accessibles ; entrées
+indirectes conservées ; aucune sortie prématurée nouvelle ; différences de code généré hors
+région ; contrôles B2, suite SDK et CI GitHub sur le SHA soumis.
