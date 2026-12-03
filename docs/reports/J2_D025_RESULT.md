@@ -1410,3 +1410,81 @@ Aucune des deux n'est mesurée aujourd'hui.
 | alimentation des tampons audio et synchronisation | **non mesurée** |
 
 Aucune optimisation n'est engagée : il n'y a rien à optimiser avant d'avoir distingué ces axes.
+
+### 18.4 L'origine de `r31 = 1`, établie statiquement [V]
+
+La sonde étendue n'a rien dit sur la chaîne de chargement : ses quatre crochets ajoutés ne
+vérifiaient rien, parce que la vérification n'était armée que pendant le passage de
+`sub_83038050`. **C'est un défaut de la sonde, pas une absence de défaut du titre** ; il est
+corrigé — ce qu'un appelé doit à son appelant (le pointeur de pile et r28 à r31 tels qu'il les a
+reçus) est dû sur tous les chemins, donc vérifié sur tous les chemins.
+
+La question se résout cependant **sans nouvelle exécution**, par lecture du code généré.
+
+**`sub_833AD590` pose `r31` elle-même** :
+
+```
++0x014  lis  r11,-31849        ; r11 = 0x83570000
++0x018  addi r31,r11,-14084    ; r31 = 0x8356C8FC  -- la base d'une table de pointeurs
++0x020  lwzx r8,r9,r31         ; lit l'entrée [index*4 + base]
++0x050  bl 0x833ad4c8          ; *** le seul appel avant la faute ***
++0x05c  lwzx r9,r10,r31        ; <-- FAUTE : r31 vaut 1, plus 0x8356C8FC
++0x064  bctrl                  ; l'appel indirect que la table sert
+```
+
+Entre la pose de `r31` et la lecture fautive il y a **un seul appel**, `bl 0x833ad4c8`. Donc
+**`sub_833AD4C8` n'a pas rendu `r31`**. Au plantage, `r30 = 5` et `r31 = 1` : les valeurs de
+travail d'une boucle, pas celles qui avaient été sauvegardées.
+
+**Pourquoi**, lu dans la région :
+
+| morceau | étendue | instr. | écrit | sauvegarde pile | restaure pile | saut en queue |
+|---|---|---|---|---|---|---|
+| `sub_833AD4C8` | 60 o | 20 | r30, r31 | `std r30,-16(r1)`, `std r31,-8(r1)` | `ld r30`, `ld r31` | → `sub_833AD504` |
+| `sub_833AD504` | 28 o | 7 | — | — | — | → `sub_833AD520` |
+| `sub_833AD520` | 112 o | 28 | r30, r31 | **aucune** | `ld r30,-16(r1)`, `ld r31,-8(r1)` | → `sub_833AD504` |
+
+Une seule fonction d'origine va de `0x833AD4C8` à `0x833AD590`. Elle sauvegarde `r30`/`r31` à
+l'entrée et les restaure à ses sorties — mais **ses sorties sont réparties sur deux fragments**,
+et les fragments sont des fonctions C++ distinctes reliées par des sauts en queue. Mieux : les
+morceaux `520` et `504` se renvoient l'un à l'autre, c'est-à-dire que **la boucle de la fonction
+d'origine est devenue un cycle de sauts en queue**. `sub_833AD520` ne porte que des
+*restaurations* : il dépend de la sauvegarde faite par `4C8`. Sur le chemin emprunté, la main
+revient à l'appelante **sans que ces restaurations aient été exécutées**.
+
+**Même famille que J3 et G-7, dans une nouvelle région**, et le découpage vient encore d'une
+amorce : `0x833AD520` est déclarée dans le fichier des pointeurs (`# code lis @0x83318440`).
+`0x833AD504` n'y est pas.
+
+**Et l'audit par chaîne ne signale aucun des trois morceaux** (« continué dans, ou propre »),
+tandis qu'il classe l'appelante `sub_833AD590` en « indéterminé ». C'est la **deuxième fois** que
+le vrai défaut se trouve hors du seau des violations : la consigne du porteur — ne tenir aucune
+fonction pour innocente sur l'absence de signalement — se vérifie à nouveau.
+
+### 18.5 La correction, et un choix de méthode à arbitrer
+
+**Correction minimale pour cette région**, même forme que G-7, **non appliquée** :
+
+```toml
+0x833AD4C8 = { end = 0x833AD590, name = "sub_833AD4C8" }
+0x833AD504 = { name = "sub_833AD504", parent = 0x833AD4C8 }
+0x833AD520 = { name = "sub_833AD520", parent = 0x833AD4C8 }
+```
+
+Elle exige **une nouvelle régénération**, donc un arbitrage. Deux méthodes s'offrent :
+
+**(a) Région par région.** Appliquer ces trois lignes, régénérer, valider. Simple, borné,
+mais chaque nouvelle frontière de la même famille coûtera une régénération.
+
+**(b) Énumérer d'abord la forme, puis une seule régénération.** La forme est désormais précise :
+*une chaîne de fragments où la sauvegarde d'un registre non volatil est dans un morceau et sa
+restauration dans un autre, les morceaux étant reliés par des sauts en queue, avec au moins une
+sortie qui ne passe pas par la restauration.* C'est exactement ce que `chain_audit` saurait
+énumérer **une fois les réserves S1, S2 et S4 traitées** (chaque chemin de sortie considéré, le
+déplacement de pile suivi, toutes les sorties examinées). Je produirais la liste **avec ses
+preuves**, le porteur arbitrerait l'ensemble, et une seule régénération couvrirait les régions
+retenues — sans transformation massive, puisque chaque entrée serait justifiée par la même mesure.
+
+**Recommandation : (b)**, parce que la frontière actuelle n'est pas la dernière de cette famille
+et que chaque régénération demande un bureau au repos. Mais (a) est plus rapide si l'objectif est
+de voir le premier match aujourd'hui.
