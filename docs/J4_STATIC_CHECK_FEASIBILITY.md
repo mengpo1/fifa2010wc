@@ -1,7 +1,9 @@
 # Étude de faisabilité — un contrôle statique général des fonctions recompilées
 
-Demandée par le porteur le 2026-12-03 (D-032, C). **Aucune implémentation, aucune transformation,
-aucune régénération** : ce document mesure, délimite, chiffre, et présente les arbitrages.
+Demandée par le porteur le 2026-12-03 (D-032, C), puis **arbitrée** le même jour : D-033 retient
+C1 à C5 en A. L'outil existe désormais — `tools/chain_audit.py`, 19 tests synthétiques — et le
+§8 donne ses résultats réels sur le module. **Aucune transformation, aucune régénération, aucune
+modification du générateur, aucun seuil bloquant.**
 
 ## 1. Pourquoi la question se pose
 
@@ -97,21 +99,85 @@ Trois mécanismes, par ordre d'effet :
 | Intégration | un contrôle `nix flake check` sur les arbres synthétiques ; la passe sur le module reste manuelle, le code généré étant privé |
 | Maintenance | l'outil suit le format du code généré : chaque changement de codegen peut le casser, comme pour `seed_audit.py` |
 
-## 7. Arbitrages à rendre avant toute implémentation
+## 7. Arbitrages rendus (D-033)
 
-1. **Périmètre.** Les six propriétés, ou d'abord les deux qui ont réellement planté (conservation
-   des registres non volatils et équilibre de pile) ? *Recommandation : les deux, par chaîne.*
-2. **Usage.** Outil d'investigation (comme `seed_audit.py`, sans autorité) ou barrière de
-   non-régression en mode différentiel ? *Recommandation : investigation d'abord ; barrière
-   seulement une fois la liste courte stabilisée.*
-3. **Où vit la vérité des chaînes.** Reconstruire les chaînes depuis le texte généré, ou demander
-   au générateur de les **émettre** (une table « ce corps appartient à telle fonction ») ?
-   La seconde voie est plus sûre et plus stable, mais c'est un correctif de codegen, donc une
-   régénération — **exclue à ce stade** par le mandat.
-4. **Seuil de signalement.** Avec ~15 000 candidats bruts, aucune barrière n'est possible sans le
-   mode différentiel. Faut-il accepter de ne jamais traiter le stock et de ne surveiller que le
-   flux ? *Recommandation : oui, explicitement, et le dire dans le rapport plutôt que de laisser
-   croire à une couverture.*
-5. **Faux négatifs assumés.** Appels indirects et branchements calculés resteront hors portée.
-   Le contrôle doit **dire** ce qu'il ne regarde pas, à chaque passe, sous peine de rassurer à
-   tort.
+1. **Périmètre** → **C1 : A**, les deux propriétés qui ont réellement planté — conservation des
+   registres non volatils et équilibre de pile — **par chaîne**.
+2. **Usage** → **C2 : A**, outil d'investigation d'abord, sans autorité. Toute promotion en
+   barrière demandera un arbitrage distinct.
+3. **Où vit la vérité des chaînes** → **C3 : A**, reconstruction depuis le code généré existant.
+   Le générateur n'est pas modifié. La limite de ce choix est assumée : les chaînes sont
+   **inférées**, et les cas où l'inférence ne décide pas sont rangés comme tels, non devinés.
+4. **Seuil de signalement** → **C4 : A**, conserver le stock, prioriser les chemins exécutés,
+   surveiller les nouvelles anomalies. Le mode différentiel est **informatif** et ne bloque rien.
+5. **Faux négatifs assumés** → **C5 : A**, accepter et **documenter explicitement** les chemins
+   non analysables. L'outil les compte et les nomme à chaque passe : voir §8.
+
+## 8. Ce que l'outil donne réellement (D-033, C1 à C5)
+
+`tools/chain_audit.py`, une passe sur le module `fifadllzf`, en lecture seule. Les résultats
+détaillés restent dans le dossier privé ; les nombres ci-dessous sont des métadonnées.
+
+### 8.1 Couverture de la passe
+
+| | |
+|---|---|
+| amorces enregistrées | 103 964 |
+| corps générés | 103 679 |
+| **chaînes reconstituées** | **89 673** |
+| liens : continuations **démontrées** | 13 069 |
+| liens : **vrais sauts en queue** vers une autre fonction | 9 104 |
+| liens : **rattachements ambigus** | 2 234 |
+| liens : aucune continuation | 79 272 |
+| chaînes **cycliques** | 56 |
+| chaînes propres (aucun corps suspect) | 63 425 |
+
+### 8.2 Classification des candidats
+
+| Catégorie | Nombre |
+|---|---|
+| 1. **candidats bruts** (ce qu'un détecteur corps par corps signalerait) | **26 012** |
+| 2. **violations démontrées dans le modèle analysé** | **102** |
+| 3. **faux positifs démontrés** | **1 389** |
+| 4. **chemins indéterminés** | **24 521** |
+| 5. **chemins non analysables** | **0** |
+
+**C'est le résultat de l'étude** : l'analyse par chaîne ramène 26 012 candidats bruts à **102
+violations démontrées** — une liste traitable — et refuse de se prononcer sur 24 521 chemins
+qu'elle nomme au lieu de les ranger du bon côté. Les 1 389 faux positifs démontrés le sont parce
+qu'une continuation **démontrée** rétablit la restauration ou l'équilibre ; aucun saut en queue
+n'est compté comme une continuation sans preuve, et les 2 234 rattachements ambigus tombent en
+catégorie 4, pas en 3.
+
+Cela corrige aussi l'estimation du §3, qui extrapolait ~14 900 candidats « registres » depuis un
+échantillon de 60 fichiers. Le chiffre réel, par chaîne et sur la totalité du module, est d'un
+autre ordre : l'extrapolation d'un détecteur naïf ne prédit pas le résultat d'un détecteur par
+chaîne, et le §3 doit être lu comme ce qu'il était — la mesure de ce qu'il **fallait éviter**.
+
+### 8.3 Ce que la passe dit du plantage de J4
+
+Sans que cela ait été cherché pour lui :
+
+- **`sub_82FFA5E0`** — la fonction coupée en deux, soupçonnée au §13.4 — est classée **faux
+  positif démontré** : sa chaîne de deux corps restaure ses registres et équilibre son cadre.
+  **L'outil ne l'incrimine pas.**
+- `sub_83038050`, `sub_83035C50`, `sub_83036F90` et `sub_82F01328` ne sont **même pas candidats** :
+  aucun de leurs corps ne paraît suspect, ni seul ni en chaîne.
+
+Dans ce modèle, donc, **aucune des fonctions du chemin de plantage reconstruit statiquement ne
+perd de registre**. Trois lectures restent ouvertes, et la sonde privée est ce qui les séparera :
+un appelé **transitif** hors de ce chemin ; un **appel indirect**, hors de portée du modèle ; ou
+un chemin exécuté **différent** de celui reconstruit.
+
+### 8.4 Limites de cette passe, explicitement
+
+- **Les 24 521 indéterminés** ne sont pas « probablement sains » : ils portent un rattachement
+  ambigu, un cycle, ou une sortie que le modèle ne suit pas (`bctr`, appel par registre).
+- **Le croisement avec les chemins exécutés est faible aujourd'hui** : les seules preuves
+  dynamiques disponibles sont des rapports de plantage, qui ne nomment qu'une poignée d'adresses
+  invitées. Aucune des 102 violations n'est marquée « exécutée » avec ces sources. Les journaux
+  de sonde, quand ils existeront, changeront cela — et c'est la seule façon de rendre la
+  priorisation de C4 effective.
+- **Le modèle ne valide pas le générateur** : un code cohérent mais faux passe.
+- **Une violation « démontrée » l'est dans le modèle analysé**, pas dans l'exécution : elle dit
+  qu'aucune sortie suivie ne restaure, pas que le chemin est pris.

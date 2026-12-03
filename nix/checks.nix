@@ -592,6 +592,34 @@ in
     ${python}/bin/python3 -I ${self}/tools/seed_audit.py --help > "$out/help.txt"
   '';
 
+  # Register preservation and stack balance are properties of a *chain* -- a head body and the
+  # fragments that continue it -- not of a body alone: judging bodies alone raised some fifteen
+  # thousand candidates on one module, almost all structural noise (D-033, C1 to C5). This runs
+  # the tool's synthetic tests only; it reads no generated code and sets no threshold on any
+  # module.
+  chain-audit-selftest = pkgs.runCommand "chain-audit-selftest" { } ''
+    set -euo pipefail
+    mkdir -p "$out"
+    ${python}/bin/python3 -I ${self}/tools/test_chain_audit.py > "$out/selftest.txt" 2>&1 \
+      || { cat "$out/selftest.txt"; exit 1; }
+    tail -n 3 "$out/selftest.txt"
+    for t in test_a_balanced_function_is_not_a_candidate \
+             test_a_non_volatile_register_never_restored_is_a_violation \
+             test_a_frame_never_released_is_a_violation \
+             test_a_chain_of_fragments_that_balances_is_a_demonstrated_false_positive \
+             test_a_chain_whose_exit_is_wrong_is_a_violation \
+             test_a_shared_epilogue_reached_by_a_call_is_a_tail_call_not_a_continuation \
+             test_a_legitimate_tail_call_stops_the_chain \
+             test_an_indirect_exit_leaves_the_chain_undetermined \
+             test_an_ambiguous_attachment_is_not_a_verdict \
+             test_a_closed_cycle_is_undetermined_and_does_not_hang \
+             test_a_new_anomaly_a_gone_one_and_a_reclassification_are_told_apart \
+             test_the_generated_tree_is_not_touched; do
+      grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
+    done
+    ${python}/bin/python3 -I ${self}/tools/chain_audit.py --help > "$out/help.txt"
+  '';
+
   # A milestone the owner validated by looking at the screen is not reproducible from the
   # repository alone: the generated code comes from a B2 run over the game's own files. This
   # tool keeps that state and puts it back (D-031, J4-01), and its tests check that it never
