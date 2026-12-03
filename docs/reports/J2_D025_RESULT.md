@@ -964,3 +964,126 @@ quelques milliers de fois : environ 290 Ko pour la vie de ce processus. C'est le
 et c'est un test.
 
 **Correctif : aucun.** La borne est documentée dans le code et ici. Aucune libération introduite.
+
+## 14 bis. Les trois réserves suivantes, et la CI qui en a tranché une (D-032, D)
+
+**La CI GitHub nº 142 au commit `c94fa68` a démontré R2.** Run 47066310417, test 1931,
+`overlapped_test.cpp:174`, expansion **`0 == 997`**. L'assertion était
+`CHECK(result == IO_PENDING)` : le travail différé **avait déjà abouti** et écrit succès (`0`) là
+où le test attendait « en attente » (`997`). La course était réelle. Le même échec est aussi la
+preuve que le délai retiré par 0020 a bien disparu — sans lui, l'assertion passait.
+
+C'est la deuxième fois qu'un de mes tests échoue en CI en passant localement. La leçon est la
+même : **un contrôle local vert ne vaut pas preuve**, et un test sensible au temps ne devient
+fiable qu'en cessant de mesurer le temps.
+
+### R1-b — la différence de deux mesures reste sensible à l'ordonnancement [fondée]
+
+**Verdict : fondée.** `fast_ms + 100 <= slow_ms` compare deux mesures qui portent chacune leur
+propre retard d'ordonnancement ; rien ne borne leur écart sur une machine chargée.
+
+**Correctif minimal, déterministe** : ne plus mesurer de temps. Le répartiteur **compte les
+millisecondes qu'il demande à dormir**, dans un compteur déclaré dans l'en-tête **privé**
+`src/kernel/dispatcher.h` — aucune interface publique ne bouge — et le test affirme ce nombre
+**exactement** : zéro par défaut, sept quand le réglage dit sept. Aucun ordonnancement ne peut
+rendre cette réponse fausse. C'est une couture de test dans du code de production : c'est le prix
+du déterminisme, et il est explicite.
+
+### R2-b — un `REQUIRE` pouvait laisser le travail différé sur une pile morte [fondée, défaut réel]
+
+**Verdict : fondée, et c'était un vrai défaut de mon test.** Le travail capturait les drapeaux
+**par référence** ; un `REQUIRE` en échec déroulait la portée et laissait le fil de dépêche
+tourner sur un cadre de pile détruit — une utilisation après libération dans le test lui-même.
+
+**Correctif minimal** : la barrière est détenue par un `shared_ptr` que le travail capture **par
+valeur**, donc elle survit à la portée ; et un garde l'ouvre **dans son destructeur**, donc tout
+chemin de sortie — échec d'assertion compris — libère le travail sur de la mémoire vivante.
+
+### R3-b — le compteur de changements était partagé et écrasé [fondée, défaut réel]
+
+**Verdict : fondée, et c'était un vrai défaut.** `observed_changes.store(changes)` : chaque
+lecteur **écrasait** le compteur avec son propre total, donc un seul lecteur chanceux pouvait
+satisfaire une assertion censée valoir pour tous.
+
+**Correctif minimal** : un compteur **par lecteur**, et le test vérifie le **minimum** — donc la
+participation effective de chacun. La campagne de reconfiguration est de plus **bornée** par un
+plafond de vingt fois le nombre demandé, en plus de son échéance, et la façon dont elle s'est
+terminée est rapportée au lieu d'être cachée.
+
+### R4 — conditions de validité de la borne [documentée]
+
+La borne de quatre ancrages par lancement vaut **tant que** : les seuls appelants des quatre
+mutateurs restent les trois lignes de `TitleState::CreateSubsystems` ; `SetGuestSystemTime` n'a
+pas d'appelant ; `NtSetSystemTime` reste une souche et aucun autre export ne se met à appeler un
+mutateur ; un seul titre est lancé par processus (chaque relance en ajoute trois) ; et rien
+n'appelle un mutateur par trame, par vblank ou par fil invité. Rompre l'une de ces conditions
+rompt la borne : un appelant par trame ajouterait soixante ancrages par seconde, environ 13 Ko
+par minute — lent, mais plus constant. **Aucune libération introduite** : libérer un ancrage
+qu'un lecteur détient encore rétablirait l'utilisation après libération que ce fichier évite.
+
+## 15. Le correctif 0020, évalué pour lui-même (D-032, E)
+
+Le porteur demande, puisque 0020 n'est pas la résolution du plantage, d'en évaluer séparément la
+justification, les effets sur les autres opérations différées et l'intérêt du délai nul par
+défaut. Sans le retirer ni le reconfigurer.
+
+### 15.1 Les opérations concernées, énumérées
+
+`CompleteDeferred` a exactement **quatre** appelants dans le SDK :
+
+| Appelant | Opération du titre |
+|---|---|
+| `XAMDispatchPrompt` (deux sites) | afficher un dialogue système : message, sélecteur de périphérique, clavier |
+| `XAMDispatchHeadless` | le même, répondu d'office en mode sans affichage |
+| `EnumerateItems` | énumérer du contenu ou des périphériques (`XamEnumerate`) |
+| `CreateAndMountContent` | créer ou ouvrir un contenu, et monter sa racine |
+
+Le délai de 100 ms s'appliquait **à chacune**, inconditionnellement.
+
+### 15.2 Justification, indépendante du plantage [V]
+
+Elle tient sans invoquer le plantage :
+
+- **Le délai était du temps mort pur.** Il ne faisait partie d'aucun contrat : le résultat est
+  posé à `IO_PENDING` **avant** la mise en file, donc un titre qui scrute voit « en attente » quel
+  que soit le délai. Le délai ne décidait que du moment où l'opération *avait lieu*.
+- **Son coût est mesuré.** La création de contenu est passée de **115 ms à 1 ms**, puis à la même
+  milliseconde. Et l'énumération se paie à chaque lot : une exécution d'essai en porte **quatre**,
+  donc ~400 ms de pure attente au seul démarrage, pour des opérations qu'un titre attend avant de
+  continuer.
+- **Le mode sans affichage était particulièrement absurde** : `XAMDispatchHeadless` existe pour
+  répondre d'office, et il dormait 100 ms avant de le faire.
+
+### 15.3 Effets sur les autres opérations différées [V] pour la forme, [H] pour le ressenti
+
+- **Énumération** : elle devient immédiate. C'est l'effet le plus large, et il va dans le sens du
+  comportement console, où une énumération locale prend des millisecondes.
+- **Dialogues** : un dialogue réellement montré à un humain prend le temps de l'humain ; le délai
+  ne jouait que pour les réponses automatiques. Aucun effet négatif identifié. [H] faute d'avoir
+  observé un dialogue dans un essai.
+- **Création de contenu** : mesurée, décrite au §13.
+- **Risque théorique inverse** : un titre qui compterait sur l'opération pour **ne pas** encore
+  avoir eu lieu. Le sens dangereux est l'autre — achever **plus tard** que le titre ne l'attend —
+  et c'est celui que l'ancien défaut aggravait. Aucun titre connu ne dépend de l'absence
+  d'achèvement, et le contrat `IO_PENDING` synchrone tient toujours.
+- **Seule conséquence observée du défaut nul** : l'échec du test 1931 en CI nº 142, c'est-à-dire
+  un artefact de test — et la preuve que le délai a bien disparu.
+
+### 15.4 Intérêt de conserver, et ce qui reste à arbitrer
+
+**Recommandation : conserver 0020 avec le défaut nul.** Il retire un temps mort mesuré de quatre
+opérations, ne modifie aucun contrat, et se révoque par une ligne de configuration sans
+reconstruction — ce qui est précisément ce qui le rend acceptable.
+
+Arbitrages, à rendre par le porteur :
+
+1. **Le délai doit-il rester un réglage global**, ou devenir propre à chaque famille d'opération
+   (dialogue, énumération, contenu) ? *Recommandation : global, jusqu'à preuve qu'un titre
+   demande autrement.*
+2. **Faut-il un délai non nul pour les dialogues**, pour forcer les titres dans leur chemin
+   asynchrone ? *Recommandation : non. Le contrat `IO_PENDING` synchrone suffit à les y forcer.*
+3. **Faut-il consigner le réglage dans la configuration de lancement**, pour que l'état soit
+   explicite dans chaque journal plutôt qu'implicite dans le défaut ? *Recommandation : oui.*
+
+**Ce que 0020 ne fait pas, et doit continuer de ne pas faire** : il ne monte rien de force, ne
+simule aucun succès et n'ajoute aucun délai arbitraire. Il en retire un.

@@ -80,13 +80,32 @@ inside the same process, and nothing a guest does adds any. The one place the co
 SDK's own test binary, where the concurrency test reconfigures the clock some five thousand
 times: about 290 KB for the life of that process. No reclamation is introduced.
 
+Fourth revision, after a second independent review (D-025, J4 points R3-b and R4).
+
+R3-b was right, and it was a real defect of the test: the shared counter of observed changes was
+written with `store`, so every reader *overwrote* it with its own total and one lucky reader could
+satisfy an assertion meant for all of them. Each reader now keeps its own counts, the test checks
+the **least** of them -- so every reader is known to have taken part -- and the reconfiguration
+campaign is bounded by a hard ceiling of twenty times the asked-for writes as well as by its
+deadline, with the ending reported rather than hidden.
+
+R4 accepted the anchors for this perimeter and asked for the conditions the bound of four rests
+on. They are now written beside it: the only callers of the setters are three lines of
+TitleState::CreateSubsystems, Clock::SetGuestSystemTime has no caller, NtSetSystemTime stays a
+stub, one title is launched per process, and nothing calls a setter per frame, per vblank or per
+guest thread. Break any of those and the count stops being four -- a per-frame caller would add
+sixty anchors a second, about 13 KB a minute -- and whoever adds a caller owns that line of the
+arithmetic. Still no reclamation: freeing an anchor a reader may hold is the use-after-free this
+file exists to avoid.
+
 Tests (tests/unit/base/clock_test.cpp, run in checkPhase): the tick count never goes backwards
 over twenty thousand reads; the ratio follows the frequency and the scalar exactly; none of the
 four setters moves time backwards; and readers hammering the tick count, the frequency and the
 system time while a writer reconfigures the clock -- four readers against two hundred
 reconfigurations, then eight against five thousand -- see no reading go backwards and never a
-frequency that was not set, every reader reads at least twice, and the readers see the frequency
-change under them so the overlap is demonstrated.
+frequency that was not set, every reader reads at least twice, **every** reader sees the
+frequency change under it so the overlap is demonstrated for all of them, and the campaign ends
+within its bounds.
 
 Second revision, after an independent review found the CI red on this test (D-025, J4 review
 point B). The failure was `CHECK(reads.load() > 0)` with `0 > 0`: not a defect of this patch, and
@@ -107,7 +126,7 @@ Provenance: written for this project. Upstream v0.11.0 keeps the accumulating fo
 from Xenia (src/base/clock.cc, BSD-3), as does the file's header.
 diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
 --- a/src/base/clock.cpp	2026-12-02 21:58:22.702372250 +0100
-+++ b/src/base/clock.cpp	2026-12-03 09:50:35.964594033 +0100
++++ b/src/base/clock.cpp	2026-12-03 10:27:25.981584030 +0100
 @@ -10,9 +10,11 @@
   */
  
@@ -120,7 +139,7 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
  
  #include <rex/chrono.h>
  #include <rex/math.h>
-@@ -42,79 +44,201 @@
+@@ -42,79 +44,213 @@
  
  constexpr u64 kFileTimeTicksPerSecond = 10000000;
  
@@ -169,6 +188,18 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
 + * The one place the count grows is the SDK's own test binary, which calls the setters in a loop:
 + * the concurrency test alone reconfigures the clock some five thousand times, about 290 KB for
 + * the life of that process. That is the measured worst case, and it is a test, not a title.
++ *
++ * That bound of four is a statement about this code as it stands, so here is exactly what it
++ * rests on. It holds while, and only while:
++ *   - the only callers of the four setters are the three lines of TitleState::CreateSubsystems;
++ *   - Clock::SetGuestSystemTime keeps having no caller;
++ *   - NtSetSystemTime -- the one export through which a title could reach the clock -- stays a
++ *     stub, and no other export starts calling a setter;
++ *   - one title is launched per process; each relaunch inside the same process adds three;
++ *   - nothing starts calling a setter per frame, per vblank or per guest thread.
++ * Break any of those and the count stops being four: a per-frame caller would add sixty anchors
++ * a second, about 13 KB a minute, which is still slow but no longer a constant. Whoever adds a
++ * caller owns that line of the arithmetic (D-025, J4 review point R4).
 + */
 +struct ClockAnchor {
 +  u64 host_ticks = 0;            /**< Host tick count this anchor was made at. */
@@ -369,7 +400,7 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
  }
  
  void Clock::SetGuestTimeScalar(f64 scalar) {
-@@ -123,45 +247,50 @@
+@@ -123,45 +259,50 @@
    }
  
    std::lock_guard<std::mutex> lock(g_tick_mutex);
@@ -437,7 +468,7 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
  }
  
  u64 Clock::QueryGuestSystemTime() {
-@@ -169,8 +298,9 @@
+@@ -169,8 +310,9 @@
      return Clock::QueryHostSystemTime();
    }
  
@@ -449,7 +480,7 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
  }
  
  u32 Clock::GetGuestUptimeMillis() {
-@@ -183,8 +313,10 @@
+@@ -183,8 +325,10 @@
      return;
    }
  
@@ -462,7 +493,7 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
  }
  
  u32 Clock::ScaleGuestDurationMillis(u32 guest_ms) {
-@@ -211,11 +343,14 @@
+@@ -211,11 +355,14 @@
    if (!guest_file_time) {
      return 0;
    } else if (guest_file_time > 0) {
@@ -484,7 +515,7 @@ diff -ruN a/src/base/clock.cpp b/src/base/clock.cpp
          static_cast<i64>(static_cast<f64>(guest_file_time) * GetGuestTimeScalar());
 diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
 --- a/tests/unit/base/clock_test.cpp	2026-12-02 21:58:22.705747446 +0100
-+++ b/tests/unit/base/clock_test.cpp	2026-12-03 09:49:49.264188428 +0100
++++ b/tests/unit/base/clock_test.cpp	2026-12-03 10:27:09.187275679 +0100
 @@ -10,6 +10,10 @@
  
  #include "rex_test.h"
@@ -496,7 +527,7 @@ diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
  #include <rex/chrono.h>
  
  namespace {
-@@ -49,3 +53,188 @@
+@@ -49,3 +53,205 @@
    rex::Clock::SetGuestTickFrequency(frequency);
    rex::Clock::SetGuestSystemTimeBase(base);
  }
@@ -546,17 +577,19 @@ diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
 +
 +struct ConcurrentReadOutcome {
 +  rex::u64 reads;
-+  rex::u64 least_reads;      /**< Fewest reads any one reader made. */
-+  rex::u64 observed_changes; /**< Reconfigurations the readers actually saw land. */
++  rex::u64 least_reads;   /**< Fewest reads any one reader made. */
++  rex::u64 least_changes; /**< Fewest reconfigurations any one reader saw land. */
++  rex::u64 writes;        /**< Reconfigurations the writer actually performed. */
++  bool bounded;           /**< False when the campaign hit its ceiling or its deadline. */
 +  int backwards;
 +  int unknown_frequency;
 +};
 +
 +/**
 + * Reads the guest clock from several threads while a writer reconfigures it, and answers what
-+ * the readers saw.
++ * each reader saw.
 + *
-+ * The protocol matters as much as the body, and two versions of it were wrong.
++ * The protocol matters as much as the body, and three versions of it were wrong.
 + *
 + * The first let the readers start and ran the writer at once. The writer's two hundred
 + * reconfigurations take some forty microseconds, far less than starting four threads, so on a
@@ -565,12 +598,15 @@ diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
 + * here, and how it tested nothing at all when it passed (D-025, J4 review point B).
 + *
 + * The second waited for every reader to enter its loop and had each read at least once. That
-+ * makes an empty run impossible, but it still does not *demonstrate* that any read overlapped a
-+ * reconfiguration: a reader could do its one read before the first write and its last after the
-+ * last (D-025, J4 review point R3). So the writer now keeps reconfiguring until every reader has
-+ * read at least twice *and* the readers have seen the frequency change under them, and the test
-+ * asserts both. The overlap the test is about is then a fact of the run, not a hope about the
-+ * scheduler.
++ * makes an empty run impossible but does not demonstrate that any read overlapped a
++ * reconfiguration (R3).
++ *
++ * The third kept one shared counter of observed changes that every reader *overwrote* with its
++ * own total, so a single lucky reader could satisfy an assertion meant for all of them, and the
++ * writer had no ceiling other than a deadline (R3-b). Now each reader keeps its own counts, the
++ * test checks the least of them -- so every reader is known to have taken part -- and the
++ * campaign is bounded by a hard ceiling as well as a deadline, with `bounded` saying which
++ * ending it had.
 + */
 +ConcurrentReadOutcome ReadWhileReconfiguring(int readers_count, int reconfigurations,
 +                                             rex::u64 first, rex::u64 second) {
@@ -578,18 +614,20 @@ diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
 +  std::atomic<int> ready{0};
 +  std::atomic<int> backwards{0};
 +  std::atomic<int> unknown_frequency{0};
-+  std::atomic<rex::u64> observed_changes{0};
 +  std::vector<std::atomic<rex::u64>> counts(static_cast<size_t>(readers_count));
-+  for (std::atomic<rex::u64>& one : counts) {
-+    one.store(0, std::memory_order_relaxed);
++  std::vector<std::atomic<rex::u64>> changes(static_cast<size_t>(readers_count));
++  for (int i = 0; i < readers_count; ++i) {
++    counts[static_cast<size_t>(i)].store(0, std::memory_order_relaxed);
++    changes[static_cast<size_t>(i)].store(0, std::memory_order_relaxed);
 +  }
 +  std::vector<std::thread> readers;
 +  for (int i = 0; i < readers_count; ++i) {
 +    readers.emplace_back([&, i] {
++      const size_t mine = static_cast<size_t>(i);
 +      rex::u64 previous = 0;
 +      rex::u64 previous_frequency = 0;
 +      rex::u64 count = 0;
-+      rex::u64 changes = 0;
++      rex::u64 seen_changes = 0;
 +      ready.fetch_add(1, std::memory_order_release);
 +      do {
 +        const rex::u64 now = rex::Clock::QueryGuestTickCount();
@@ -602,37 +640,42 @@ diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
 +          unknown_frequency.fetch_add(1, std::memory_order_relaxed);
 +        }
 +        if (previous_frequency && seen != previous_frequency) {
-+          ++changes;
++          ++seen_changes;
++          changes[mine].store(seen_changes, std::memory_order_relaxed);
 +        }
 +        previous_frequency = seen;
 +        (void)rex::Clock::QueryGuestSystemTime();
 +        ++count;
-+        counts[static_cast<size_t>(i)].store(count, std::memory_order_relaxed);
-+        observed_changes.store(changes, std::memory_order_relaxed);
++        counts[mine].store(count, std::memory_order_relaxed);
 +      } while (!stop.load(std::memory_order_relaxed));
-+      counts[static_cast<size_t>(i)].store(count, std::memory_order_release);
++      counts[mine].store(count, std::memory_order_release);
++      changes[mine].store(seen_changes, std::memory_order_release);
 +    });
 +  }
 +  while (ready.load(std::memory_order_acquire) < readers_count) {
 +    std::this_thread::yield();
 +  }
++  // Every reader has read at least twice and seen at least one change, or the campaign ends on
++  // its own terms: a ceiling of twenty times the asked-for writes, and a deadline of five
++  // seconds. Both endings are reported rather than hidden.
++  const int ceiling = reconfigurations * 20;
 +  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-+  const auto enough = [&] {
-+    if (observed_changes.load(std::memory_order_relaxed) == 0) {
-+      return false;
-+    }
-+    for (const std::atomic<rex::u64>& one : counts) {
-+      if (one.load(std::memory_order_relaxed) < 2) {
++  const auto every_reader_took_part = [&] {
++    for (int i = 0; i < readers_count; ++i) {
++      if (counts[static_cast<size_t>(i)].load(std::memory_order_relaxed) < 2 ||
++          changes[static_cast<size_t>(i)].load(std::memory_order_relaxed) < 1) {
 +        return false;
 +      }
 +    }
 +    return true;
 +  };
 +  int written = 0;
-+  while (written < reconfigurations || !enough()) {
++  bool bounded = true;
++  while (written < reconfigurations || !every_reader_took_part()) {
 +    rex::Clock::SetGuestTickFrequency(written % 2 ? first : second);
 +    ++written;
-+    if (std::chrono::steady_clock::now() > deadline) {
++    if (written >= ceiling || std::chrono::steady_clock::now() > deadline) {
++      bounded = false;
 +      break;
 +    }
 +  }
@@ -641,14 +684,17 @@ diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
 +    one.join();
 +  }
 +  rex::u64 total = 0;
-+  rex::u64 least = ~rex::u64{0};
-+  for (const std::atomic<rex::u64>& one : counts) {
-+    const rex::u64 value = one.load(std::memory_order_acquire);
-+    total += value;
-+    least = std::min(least, value);
++  rex::u64 least_reads = ~rex::u64{0};
++  rex::u64 least_changes = ~rex::u64{0};
++  for (int i = 0; i < readers_count; ++i) {
++    const rex::u64 read = counts[static_cast<size_t>(i)].load(std::memory_order_acquire);
++    total += read;
++    least_reads = std::min(least_reads, read);
++    least_changes =
++        std::min(least_changes, changes[static_cast<size_t>(i)].load(std::memory_order_acquire));
 +  }
-+  return {total, least, observed_changes.load(std::memory_order_relaxed), backwards.load(),
-+          unknown_frequency.load()};
++  return {total,  least_reads,       least_changes, static_cast<rex::u64>(written),
++          bounded, backwards.load(), unknown_frequency.load()};
 +}
 +
 +}  // namespace
@@ -669,9 +715,10 @@ diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
 +  CHECK(few.reads > 0);
 +  // Every reader read at least twice, so an empty run is a defect of the test, not a result.
 +  CHECK(few.least_reads >= 2);
-+  // And the readers saw the clock change under them, so the reads and the reconfigurations
-+  // really did overlap.
-+  CHECK(few.observed_changes > 0);
++  // And *every* reader saw the clock change under it, so the reads and the reconfigurations
++  // really did overlap, for all of them and not for one lucky thread.
++  CHECK(few.least_changes >= 1);
++  CHECK(few.bounded);
 +
 +  // The same under more pressure: the window in which a reader holds an anchor the writer has
 +  // already superseded is short, and only many readers against many reconfigurations open it
@@ -680,7 +727,8 @@ diff -ruN a/tests/unit/base/clock_test.cpp b/tests/unit/base/clock_test.cpp
 +  CHECK(many.backwards == 0);
 +  CHECK(many.unknown_frequency == 0);
 +  CHECK(many.least_reads >= 2);
-+  CHECK(many.observed_changes > 0);
++  CHECK(many.least_changes >= 1);
++  CHECK(many.bounded);
 +
 +  rex::Clock::SetGuestTimeScalar(scalar);
 +  rex::Clock::SetGuestTickFrequency(frequency);

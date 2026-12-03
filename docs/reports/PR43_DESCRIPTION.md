@@ -31,8 +31,9 @@ doit pas le faire : l'y faire entrer serait une donnée propriétaire (D-007).
 
 **Jalon J3 validé** sur cette base (D-031). L'objectif devient le premier match jouable.
 
-**L'essai utilisateur du 2026-12-03 n'est pas terminé.** **Onze fenêtres** ouvertes à l'heure de
-cette rédaction, **dix plantages interactifs** — un rapport de plantage par fenêtre, registres identiques à chaque fois.
+**L'essai utilisateur du 2026-12-03 n'est pas terminé.** **Treize fenêtres** ouvertes à l'heure de
+cette rédaction, **douze plantages interactifs** (une fenêtre encore ouverte), comptés par rapport
+de plantage — un rapport de plantage par fenêtre, registres identiques à chaque fois.
 La navigation, la sélection des équipes, le chargement d'un match, l'audio et la fluidité réelle
 **restent à valider**.
 
@@ -87,7 +88,7 @@ même fenêtre de 80 s :
 | **Temps invité qui recule** : un lecteur détenant l'ancien ancrage calculait avec l'ancien rapport. | Banc de charge : 16 lecteurs contre 2 000 reconfigurations, trois répétitions — **37, 45 et 34 occurrences avant, 0 après**. | **0012 révisé** : compteur de génération, impair avant la lecture d'horloge du rédacteur. |
 | **`KeTimeStampBundle` à moitié entretenue** : temps d'interruption et temps système à zéro pour la vie du titre. | Lecture du code, deux tests. | **0018**. |
 
-## 4. Le stockage : ce qui est établi, et ce qui reste
+## 4. Le stockage : ce qui est démontré, et ce qui ne l'est pas
 
 **La chaîne de stockage du SDK fonctionne.** Ordre réel, mesuré à la milliseconde (§13) :
 
@@ -99,19 +100,37 @@ même fenêtre de 80 s :
 ~.33  titre     SIGSEGV, lecture de l'adresse invitée 0 dans sub_83036F90 +0x78
 ```
 
-- **L'échec d'ouverture n'est pas la cause** : il précède de 19 ms la demande du titre.
-- **Le plantage suit une création *et* une fermeture réussies** : **0020 ne résout pas le
-  défaut**, comme le porteur l'avait relevé.
-- **Ce que le pointeur nul est** : le site d'appel calcule `r3 = r28 + 20` ; au plantage `r3`,
-  `r29` et `r30` sont nuls. Un registre non volatil a été perdu entre le prologue et l'appel —
-  **la famille de défauts de J3**, non le stockage. Le site exact demande une exécution
-  instrumentée, écrite mais non construite (l'essai interdit la reconstruction).
-- **`XamContentOpenFile` n'est jamais appelé** par ce titre, sur les deux fenêtres où la trace
-  était active. C'est une lacune réelle du SDK — il rend « fichier introuvable » quoi qu'on lui
-  demande — mais pas sur ce chemin.
-- **Persistance : observée sur le disque, lecture non validée.** Deux conteneurs écrits par le jeu
-  le 2026-12-02 à 20:27:36 et 20:51:41 existent dans le dossier privé ; aucun conteneur neuf
-  pendant les essais du 2026-12-03, et rien ne démontre que le jeu relit le sien.
+**Opérations effectivement démontrées** — et rien au-delà :
+
+- La **sonde** d'un volume non monté échoue, et elle **précède de 19 ms la demande du titre** :
+  son échec est le comportement attendu, pas un défaut.
+- `XamContentCreateEx` appelé avec `OPEN_EXISTING` sur un conteneur qui existe **réussit**
+  (`0x00000000`), choisit la disposition « ouverture », et **monte la racine** `rmcsave:` — dans
+  la même milliseconde que l'entrée de l'appel, avec 0020.
+- `XamContentClose` sur cette racine **réussit** (`0x00000000`).
+- `XamContentCreateEnumerator` est appelé quatre fois par exécution et répond.
+
+**Opérations non démontrées** : l'écriture d'une sauvegarde par le jeu, sa relecture, et donc la
+persistance de bout en bout. Deux conteneurs écrits par le jeu le 2026-12-02 à 20:27:36 et
+20:51:41 existent dans le dossier privé — **la persistance côté disque est observée** — mais
+**aucun conteneur neuf n'a été écrit pendant les essais du 2026-12-03**, et rien n'établit que le
+jeu relit le sien. `XamContentOpenFile` **n'est jamais appelé** par ce titre : c'est une lacune
+réelle du SDK — il rend « fichier introuvable » quoi qu'on lui demande — mais pas sur ce chemin.
+
+**Le plantage suit une création *et* une fermeture réussies** : **0020 ne résout pas le défaut**,
+comme le porteur l'avait relevé. Les modifications supplémentaires de la couche de stockage sont
+**suspendues** faute de preuve qui les justifie.
+
+**Suspicion de corruption de registre, et ce qui la sépare d'une cause** : le site d'appel calcule
+`r3 = r28 + 20`, et au plantage `r3`, `r29` et `r30` sont nuls — donc un registre non volatil a
+été perdu entre la sauvegarde du prologue et l'appel, **ou** le chemin exécuté n'est pas celui
+reconstruit statiquement. C'est une **suspicion étayée**, de la même famille que les défauts de
+J3 ; **la cause exacte n'est pas établie** : ni la fonction fautive, ni l'instant de la perte, ni
+le rôle du découpage de `sub_82FFA5E0` — qui est sur ce chemin et dont la seconde moitié porte la
+libération du cadre, ce qui **ne suffit pas à l'incriminer**. L'instrumentation qui tranchera est
+écrite (sonde privée, six points : registres avant et après chaque appel, `r3` à l'entrée,
+première divergence, équilibre de pile, chemin exécuté, rôle du découpage) et **non construite** :
+l'essai en cours interdit la reconstruction.
 
 ## 5. Réserves de la relecture indépendante (R1–R4)
 
@@ -124,20 +143,30 @@ n'est pas vérifiée.
 | **R1** | 0020 : seuil absolu de 60 ms dans le test | **fondée** — la durée mesurée comprend la mise en file, le réveil du fil et la boucle d'attente, qu'aucun réglage ne borne | n'affirmer que la **différence** : `slow >= 100` et `fast + 100 <= slow` ; le seuil absolu disparaît |
 | **R2** | 0020 : course entre la complétion et l'assertion `IO_PENDING` | **fondée** — sans délai, le travail peut s'achever entre deux instructions du test | le travail est retenu dans une **barrière que le test ouvre** ; l'observation devient déterministe |
 | **R3** | 0012 : le chevauchement lecture/reconfiguration n'était pas démontré | **fondée** — un lecteur pouvait lire avant la première écriture et après la dernière | le rédacteur reconfigure jusqu'à ce que chaque lecteur ait lu **deux fois** et ait **vu la fréquence changer** ; les deux sont affirmés |
+| **R1-b** | 0020 : la différence de deux mesures d'horloge reste sensible à l'ordonnancement | **fondée** | la politique est vérifiée **sans mesurer de temps** : le répartiteur compte les millisecondes qu'il *demande* à dormir, dans un en-tête privé, et le test affirme ce nombre exactement — zéro par défaut, sept quand le réglage dit sept |
+| **R2-b** | 0020 : un `REQUIRE` pouvait interrompre le test avant l'ouverture de la barrière, laissant le travail différé sur une pile morte | **fondée, défaut réel du test** | la barrière est détenue par un `shared_ptr` que le travail capture **par valeur**, et un garde l'ouvre dans son destructeur : tout chemin de sortie, échec d'assertion compris, libère le travail sur de la mémoire vivante |
+| **R3-b** | 0012 : le compteur de changements était partagé et **écrasé** par chaque lecteur | **fondée, défaut réel du test** | un compteur **par lecteur**, le test vérifie le **minimum** — donc la participation de chacun — et la campagne de reconfiguration est bornée par un plafond en plus de l'échéance |
 | **R4** | 0012 : croissance des `ClockAnchor` | **fondée comme devoir de documentation** ; ne pas libérer est juste | borne **comptée** : **4 ancrages, ~224 octets, par lancement de titre** ; seuls appelants = 3 lignes de `CreateSubsystems` ; `SetGuestSystemTime` sans appelant ; `NtSetSystemTime` est une souche ; pire cas = le binaire de test (~290 Ko). **Aucune libération introduite.** |
 
 ## 6. État de l'intégration continue — à ne pas confondre
 
 - **Contrôle Nix local** : `nix flake check` → **all checks passed**, au commit `ec3c1f3`.
-- **CI GitHub au même commit `ec3c1f3`** : **en échec**. Run 46992130901, job `linux-x86_64`,
+- **CI GitHub nº 138 au commit `ec3c1f3`** : **en échec**. Run 46992130901, job `linux-x86_64`,
   2 269 tests sur 2 270 ; test 2086 « Many threads read the guest clock while it is
   reconfigured », `CHECK( reads.load() > 0 )` → `0 > 0`.
+- **CI GitHub nº 142 au commit `c94fa68`** : **en échec également**. Run 47066310417, test 1931,
+  `overlapped_test.cpp:174`, expansion **`0 == 997`**. L'assertion était
+  `CHECK(result == IO_PENDING)` : le travail différé **avait déjà abouti** et écrit succès (0) là
+  où le test attendait « en attente » (997). **La réserve R2 est donc démontrée
+  expérimentalement** — et le même échec prouve que le délai retiré par 0020 a bien disparu.
+- **CI GitHub nº 145 au commit `c144a27`** : encore en cours lors de la consultation.
 - **Les deux ne se contredisent pas** : le test était sensible à l'ordonnancement. Il passait ici
   et échouait là, et il ne testait presque rien dans les deux cas — un tour descendu à **quatre
   lectures**. Épinglé sur un seul processeur, il est vide **39 fois sur 40**. **Un contrôle local
   vert n'est donc pas une preuve que la CI passe.**
-- **Au sommet actuel `f711eac`** : le correctif du protocole est en place, mais les amendements
-  R1–R3 **ne sont pas compilés**. L'état réel de la CI GitHub à ce commit **n'est pas connu de
+- **Au sommet actuel** : les amendements R1–R3 puis R1-b–R3-b sont écrits et **ne sont pas
+  compilés** — l'essai utilisateur interdit la reconstruction, et une assertion qui n'a pas tourné
+  n'est pas une assertion vérifiée. L'état réel de la CI GitHub **n'est pas connu de
   l'assistant**, qui n'a pas d'accès à l'API GitHub. **À vérifier avant publication.**
 
 ## 7. Défauts résiduels
