@@ -31,9 +31,9 @@ doit pas le faire : l'y faire entrer serait une donnée propriétaire (D-007).
 
 **Jalon J3 validé** sur cette base (D-031). L'objectif devient le premier match jouable.
 
-**L'essai utilisateur du 2026-12-03 n'est pas terminé.** **Treize fenêtres** ouvertes à l'heure de
-cette rédaction, **douze plantages interactifs** (une fenêtre encore ouverte), comptés par rapport
-de plantage — un rapport de plantage par fenêtre, registres identiques à chaque fois.
+**L'essai utilisateur du 2026-12-03 n'est pas terminé.** **Quatorze fenêtres** ouvertes à l'heure
+de cette rédaction, **treize plantages interactifs** (une fenêtre encore ouverte), comptés par
+rapport de plantage — un rapport de plantage par fenêtre, registres identiques à chaque fois.
 La navigation, la sélection des équipes, le chargement d'un match, l'audio et la fluidité réelle
 **restent à valider**.
 
@@ -159,7 +159,15 @@ n'est pas vérifiée.
   `CHECK(result == IO_PENDING)` : le travail différé **avait déjà abouti** et écrit succès (0) là
   où le test attendait « en attente » (997). **La réserve R2 est donc démontrée
   expérimentalement** — et le même échec prouve que le délai retiré par 0020 a bien disparu.
-- **CI GitHub nº 145 au commit `c144a27`** : encore en cours lors de la consultation.
+- **CI GitHub nº 145 au commit `c144a27`** : **en échec**. Run 47071224680, test 1398,
+  `clock_test.cpp:227`, `CHECK(few.observed_changes > 0)` → `0 > 0`. Cause : le compteur de
+  changements était **partagé et écrasé** par chaque lecteur, donc un lecteur n'ayant rien vu
+  effaçait un lecteur ayant vu. **La réserve R3-b est démontrée expérimentalement.**
+- **Trois échecs CI, trois causes dans mes propres tests**, non dans le code mesuré, et toutes de
+  même nature : une propriété de concurrence ou de temporisation vérifiée en espérant un
+  entrelacement. Les correctifs cessent d'espérer : la temporisation est vérifiée **sans mesurer
+  de temps**, et le chevauchement par un **test déterministe** qui place le lecteur dans la fenêtre
+  au lieu d'attendre qu'il y tombe.
 - **Les deux ne se contredisent pas** : le test était sensible à l'ordonnancement. Il passait ici
   et échouait là, et il ne testait presque rien dans les deux cas — un tour descendu à **quatre
   lectures**. Épinglé sur un seul processeur, il est vide **39 fois sur 40**. **Un contrôle local
@@ -169,11 +177,36 @@ n'est pas vérifiée.
   n'est pas une assertion vérifiée. L'état réel de la CI GitHub **n'est pas connu de
   l'assistant**, qui n'a pas d'accès à l'API GitHub. **À vérifier avant publication.**
 
+## 6 bis. Décisions validées, et ce qu'elles ont produit (D-033)
+
+Huit arbitrages validés par le porteur le 2026-12-03, consignés en **D-033** : C1 à C5 (contrôle
+statique par chaîne ; outil d'investigation ; reconstruction depuis le code généré ; conserver le
+stock et prioriser les chemins exécutés ; documenter les chemins non analysables) et E1 à E3
+(réglage global ; délai nul par défaut ; réglage inscrit dans la configuration et les journaux).
+
+**Produit depuis** :
+
+- `tools/chain_audit.py` — audit **par chaîne** de la conservation des registres non volatils et
+  de l'équilibre des cadres de pile, en lecture seule, 19 tests synthétiques couvrant les douze
+  cas demandés. Une passe sur le module : **26 012 candidats bruts → 102 violations démontrées,
+  1 389 faux positifs démontrés, 24 521 indéterminés, 0 non analysable**, sur **89 673 chaînes**
+  (13 069 continuations démontrées, 9 104 vrais sauts en queue, 2 234 rattachements ambigus,
+  56 cycles fermés). Aucun saut en queue n'est compté comme une continuation sans preuve ; les
+  ambigus tombent en indéterminé, **jamais** en faux positif. Mode différentiel informatif,
+  **aucun seuil bloquant**, aucune transformation d'amorce, aucune modification du générateur.
+- **Ce que cet audit dit du plantage** : `sub_82FFA5E0` — la fonction coupée en deux que la
+  section 4 soupçonnait — est un **faux positif démontré** (sa chaîne restaure et équilibre), et
+  les autres fonctions du chemin ne sont **même pas candidates**. La suspicion n'est pas
+  confirmée, et n'est pas reportée comme si elle l'était.
+- 0020 conservé : réglage **inscrit** dans la configuration de lancement du dossier privé et
+  **journalisé une fois par titre**. Le comportement antérieur se retrouve en portant la valeur à
+  **100**, sans reconstruction.
+
 ## 7. Défauts résiduels
 
 | Défaut | État |
 |---|---|
-| **Sauvegarde** | Neuf plantages interactifs au même point. La chaîne XAM est correcte ; le pointeur nul vient d'un registre non volatil perdu. **Non résolu.** |
+| **Sauvegarde** | **Treize** plantages interactifs au même point. La chaîne XAM est correcte. Le pointeur nul **reste inexpliqué** : l'audit par chaîne ne trouve aucune perte de registre sur le chemin reconstruit, donc la cause est un appelé transitif, un appel indirect, ou un chemin d'exécution différent de celui reconstruit. **Non résolu, cause non établie.** |
 | **Fluidité perçue** | 10 images/s à l'œil contre 61 produites et 60 présentées ; creux mesuré à 51,3/s, p95 33,6 ms. Reste à distinguer présentation, renouvellement du contenu, cadence des animations et cadence de simulation. |
 | **Audio déformé** | Cause inconnue ; hypothèse AST écartée ; un registre XMA inconnu ignoré. En attente d'écoute. |
 | **Constantes de texture** | Deux constantes, cohérentes sauf leurs bits de type, au **créneau 0** ; texture non liée sur ces dessins. **Producteur non identifié.** |
