@@ -1557,3 +1557,77 @@ ajustement.
 Le porteur a prévu ce cas. **Je recommande l'option A, limitée à G-8**, pour atteindre le premier
 match, et de garder l'énumération comme travail suivant — avec un moteur dont la justesse sera
 démontrée sur les trois cas de référence J3, G-7 et G-8 **avant** de produire une liste.
+
+## 20. G-8 appliquée : validation technique point par point (D-025, mandat C)
+
+### 20.1 La configuration, et son étendue finale [V]
+
+Méthode de G-7, dans l'ordre qui compte : **fragments d'abord**, parent ensuite. Les deux passes
+rapportent **« 0 ends lowered »** — la normalisation enjambe les *chunks* du même parent, ce
+qu'un ordre inverse ne donnait pas. Étendue finale écrite : `end = 0x833AD590`, exacte au pavage
+des trois fragments (60 + 28 + 112 = 200 octets). **Aucune amorce supprimée.**
+
+### 20.2 Le code régénéré, propriété par propriété [V]
+
+| exigence du mandat | constat |
+|---|---|
+| **conservation de `r30` et `r31`** | le parent **sauvegarde** (`std r30,-16(r1)`, `std r31,-8(r1)`) **et restaure** (`ld r30`, `ld r31`) dans le même corps |
+| **équilibre du pointeur de pile** | la fonction n'allouait pas de cadre (`stwu` absent) : elle sauvegarde dans la zone de son appelant, et l'équilibre est trivialement tenu |
+| **restitution de la boucle d'origine** | `bdnz` est devenu **`if (ctx.ctr.u32 != 0) goto loc_833AD4DC;`** — un branchement interne, dans le même corps |
+| **sauts en queue devenus branchements internes** | le parent passe de **1 saut en queue à 0**, et de **0 à 7 étiquettes internes** ; 50 instructions contre 20 |
+| **accessibilité des épilogues** | la seule instruction de sortie du corps est `blr`, atteinte après les deux restaurations |
+| **aucune sortie prématurée nouvelle** | un seul `return;` nu, **légitime** : il suit immédiatement `ld r30` / `ld r31` / `blr` |
+| **conservation des entrées indirectes** | les deux morceaux gardent leur corps et leur enregistrement ; leurs corps sont **inchangés au bit près** (§20.3) |
+
+### 20.3 Les différences hors de la région [V]
+
+Comparaison **fonction par fonction** des deux arbres générés, avant et après :
+
+```
+corps : 103 679 avant, 103 679 après
+seulement avant : 0
+seulement après : 0
+changés        : 1  —  sub_833AD4C8
+```
+
+**Un seul corps a changé sur 103 679.** Les 676 fichiers qui diffèrent sur 687 ne sont que du
+**repartitionnement** (`codegen.partition.json`, les en-têtes `wc2010_funcs.N.h`) : la comparaison
+par fichier est trompeuse, la comparaison par fonction est la bonne.
+
+### 20.4 Le différentiel, et le signal nouveau qu'il faut expliquer [V]
+
+Même moteur des deux côtés, l'arbre d'avant conservé et relu :
+
+```
+pre-existing: 24981
+new: 1: sub_833AD504
+gone: 1: sub_833AD4C8
+reclassified: 0
+```
+
+**La disparition** est celle attendue : la chaîne de `sub_833AD4C8`, « indéterminée » sur trois
+corps, devient une chaîne propre d'un seul corps.
+
+**L'apparition demande une explication, et elle en a une** : le parent ne saute plus en queue vers
+`sub_833AD504`, donc ce morceau n'est plus « continué dans » et devient **une tête de chaîne à
+lui seul** (`504` → `520`, avec le cycle). Jugé **hors contexte**, un *chunk* ne peut pas être
+équilibré : son corps dépend du cadre de son parent par construction. Et son corps est
+**inchangé au bit près** — la comparaison par fonction le prouve. Rien n'a empiré ; seul le
+contexte de classement a changé.
+
+**Ce que cela révèle, et qui va au chantier de l'option B** : `chain_audit` **ne lit pas les
+déclarations `parent` de la configuration**. Il juge donc un *chunk* isolément alors que le
+modèle juste le rattacherait à la chaîne de son parent. C'est une lacune à combler avec S1 à S6,
+et elle produira ce signal à chaque rattachement futur.
+
+### 20.5 Ce qui reste à constater
+
+- **Contrôles B2** : deux constats, **les mêmes qu'avant G-8** — `guard-written-outside` (44, le
+  cache du navigateur) et `c21-not-met` avec **4 messages du constructeur et 2 sites, inchangés**.
+  `entry_diagnostics` passe de 49 à 51, soit exactement les deux entrées déclarées.
+- **Suite SDK** : inchangée, 2 273 tests verts à la dernière construction du SDK ; cette passe
+  n'a reconstruit que l'hôte.
+- **CI GitHub sur le SHA soumis** : **non vérifiée par moi** — je n'ai pas d'accès à l'API.
+- **Validation fonctionnelle** : le binaire instrumenté est prêt
+  (`libwc2010_fifadllzf.so` `601facce…`) ; il faut une reproduction du parcours jusqu'au
+  chargement du match.
