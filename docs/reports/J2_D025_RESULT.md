@@ -2386,9 +2386,14 @@ familles. La disposition l'est. **Qui lit quoi ne l'est pas.**
 
 | Famille | Constantes déclarées statiquement | Dont non finies | Indexation dynamique |
 |---|---|---|---|
-| Terrain, 54 dessins, visible | **216** | **0** | non |
-| Interface, 72 dessins, visible | 288 | 0 | non |
+| Terrain, 54 dessins, visible | **4 par dessin** | **0** | non |
+| Interface, 72 dessins, visible | 4 par dessin | 0 | non |
 | Les **sept** familles joueur | 0 | — | **oui, sur tous leurs dessins** |
+
+*Correction (§30)* : cette ligne portait d'abord 216 et 288, qui sont les **agrégats** sur les
+dessins de la famille (54 × 4 et 72 × 4), et non des comptes par dessin. Par dessin, le terrain
+déclare quatre constantes, soit une matrice. La conclusion est inchangée et renforcée : aucune
+famille à déclaration statique ne déclare une constante non finie.
 
 Le terrain ne lit **que** des constantes finies, et c'est démontré par son propre `float_bitmap`.
 Les sept familles joueur indexent à l'exécution : la bande `c64-c191`, entièrement non finie, est
@@ -2485,3 +2490,92 @@ signature de la famille de plantage 0x04 au démarrage, tenue à part depuis D-0
 pas au correctif — le code ajouté tourne sur le fil GPU, le plantage est dans un fil du titre —
 mais je consigne la récurrence. Le second lancement, binaires identiques, a démarré normalement.
 Cette famille reste ouverte, et trois non-reproductions ne prouvent toujours rien.
+
+## 30. La cause : le titre écrit des non-nombres dans la bande que les joueurs indexent
+
+Run `j407-allwrites-205558Z`, match atteint, 697,4 dessins par trame, **840 fenêtres** d'une
+seconde. Compteur posé dans `CommandProcessor::WriteRegister`, point unique que tous les chemins
+d'écriture traversent.
+
+### 30.1 Ce que le titre écrit, et sous quelle forme
+
+Écritures dans le bloc des constantes flottantes de sommet, par seconde dans le match :
+
+| Région | Mots écrits | Dont **non finis** | Part |
+|---|---|---|---|
+| c0-31 | 223 680 | 7 980 | 3,6 % |
+| c32-63 | 77 760 | 5 760 | 7,4 % |
+| **c64-95** | 2 724 224 | **2 611 904** | **95,9 %** |
+| **c96-127** | 1 904 384 | **1 904 384** | **100 %** |
+| **c128-159** | 1 643 264 | **1 643 264** | **100 %** |
+| **c160-191** | 771 808 | **771 808** | **100 %** |
+| c192-223 | 343 680 | 340 800 | 99,2 % |
+| c224-255 | 93 120 | 8 640 | 9,3 % |
+
+Même tableau sur les 840 fenêtres. Au **lanceur**, le même compteur donne des écritures dans
+toutes les régions et **zéro** valeur non finie.
+
+Ce que cela établit, et qui ferme la question posée au §29 : la bande `c64-c191` n'est pas une
+zone périmée qu'on ne rafraîchit plus. **Le titre y écrit activement des millions de mots par
+seconde, et pratiquement aucun n'est un nombre.** Ce n'est pas un chargement perdu — 0029 a montré
+qu'aucun n'est jeté — c'est un calcul qui produit des non-nombres.
+
+### 30.2 La séparation est exacte
+
+Par dessin, dans le même match :
+
+| Famille | Dessins | Index/dessin | Constantes déclarées | Dont non finies | Indexation dynamique |
+|---|---|---|---|---|---|
+| `bc1af300 / beb2cba6` | 640 | 4 | 28 | **0** | non |
+| `ed858b5d / 501530d6` | 640 | 165 | 31 | **0** | non |
+| `d092884d / 718c2db7` | 232 | 146 | 10 | **0** | non |
+| `d2bd5bc0 / cdf2d23f` | 158 | 2 618 | 4 | **0** | non |
+| `7ac29c8a / 135fb50f` | 150 | 3 688 | 9 | **0** | non |
+| `892b2463 / 5036fff3` | 1 006 | 508 | — | — | **oui, les 1 006** |
+| `8e38357d / 9239e423` | 202 | 1 192 | — | — | **oui** |
+| `efe6df8c / dd509301` | 202 | 297 | — | — | **oui** |
+| `00abc7af / a4dd768f` | 44 | 588 | — | — | **oui** |
+
+**Toute** famille à déclaration statique déclare **zéro** constante non finie : aucune ne lit la
+bande, et toutes celles-là sont de la géométrie que le porteur voit. **Toute** famille à
+indexation dynamique peut l'atteindre — et c'est là que vivent les sept familles en forme de
+joueur, 42 à 44 dessins chacune, sept tailles de maillage distinctes.
+
+### 30.3 La cause, et ce qu'elle n'est pas
+
+**Le chemin GPU est innocent.** Par mesure et par élimination :
+
+| Mécanisme | Verdict |
+|---|---|
+| Dessins non soumis, sortie muette de `IssueDraw` | écarté (0 dans le match) |
+| Constantes de sommet invalides | écarté (0 avertissement) |
+| Textures au type perdu | écarté par expérience |
+| Shader jamais employé | écarté (80 créés, 80 dessinés) |
+| Cible de rendu | écarté (même cible que le terrain visible) |
+| Découpage, profondeur, mélange, masque, ciseau, fenêtre de vue | écartés tous les six |
+| Chargement de constantes perdu en silence | écarté (0 jeté sur 744 fenêtres) |
+
+Ce qui reste est **en amont du GPU** : le code invité qui calcule les constantes de transformation
+de la géométrie à squelette produit des valeurs qui ne sont pas des nombres, et les envoie dans la
+région que ces shaders indexent. Un sommet transformé par un non-nombre donne un triangle que le
+GPU élimine : le dessin est soumis, rien n'apparaît. Le terrain et l'interface, qui déclarent
+quatre à trente et une constantes dans les régions basses et saines, s'affichent.
+
+C'est la famille de défauts que ce projet poursuit depuis J3 : un calcul invité qui rend des
+flottants corrompus. Le registre `r31 = 0x3F7FFFF9` du §11 en était déjà un motif.
+
+### 30.4 Ce qui n'est pas encore établi
+
+Que les sept familles **lisent** effectivement une constante non finie. Leur shader indexe à
+l'exécution, et aucune mesure statique ne donnera l'indice ; seul le shader en cours d'exécution
+le détient. Ce qui est établi est que la région qu'elles peuvent atteindre est remplie de
+non-nombres à 96-100 %, que toutes les familles visibles lisent ailleurs, et que tous les autres
+mécanismes sont fermés.
+
+Que le défaut vienne du découpage des fonctions, d'une corruption de registre ou d'un calcul
+légitime sur des données déjà fausses. Rien ici ne le dit.
+
+**Prochaine étape proposée, non engagée** : `LOAD_ALU_CONSTANT` porte l'**adresse invitée** qu'il
+lit. Relever les adresses sources des écritures qui tombent dans `c64-c191` nomme le tampon
+mémoire du titre où ces non-nombres sont déjà présents ; la sonde privée peut alors établir quel
+code invité les y écrit. Cela reste du diagnostic, sans régénération.
