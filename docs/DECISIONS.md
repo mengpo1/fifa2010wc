@@ -1091,3 +1091,55 @@ hypothèses, validations utilisateur et défauts résiduels. Conserver les trois
 restaurables et les protections des données privées. Aucune nouvelle génération, aucune
 modification des données originales, aucun affaiblissement du harnais, aucune fusion sur `main`,
 PR 43 en brouillon.
+
+## D-033 — Arbitrages J4 : contrôle statique par chaîne et politique de temporisation 0020
+
+**Statut** : **validés par le porteur le 2026-12-03** ; mise en œuvre et validation technique
+à réaliser. Dans le cadre de D-025 et D-032. Les identifiants C1–C5 et E1–E3 sont ceux
+du formulaire d'arbitrage du porteur ; ils ne remplacent pas les travaux C-1 à C-5 de D-032.
+
+Sources : `docs/J4_STATIC_CHECK_FEASIBILITY.md`, §7 ; `docs/reports/J2_D025_RESULT.md`, §15.4 ;
+validation explicite du porteur après revue indépendante de `770d569`.
+
+### C — Contrôle statique général
+
+| N° | Choix validé | État |
+|---|---|---|
+| C1 | A — Registres non volatils et équilibre de pile, par chaîne | à mettre en œuvre |
+| C2 | A — Outil d'investigation dans un premier temps | à mettre en œuvre |
+| C3 | A — Reconstruction depuis le code généré existant | à mettre en œuvre |
+| C4 | A — Conserver le stock, prioriser les chemins exécutés et surveiller les nouvelles anomalies | à mettre en œuvre |
+| C5 | A — Accepter et documenter explicitement les chemins non analysables | à mettre en œuvre |
+
+L'analyse est en lecture seule sur le code généré existant, avec tests synthétiques publics
+et résultats spécifiques au titre conservés en privé. Elle distingue les candidats bruts,
+les violations démontrées dans le modèle analysé, les faux positifs démontrés et les chemins
+indéterminés ; elle ne confond pas un saut en queue avec une restauration prouvée.
+Le classement par chemin exécuté sert à prioriser, non à déclarer le reste sain.
+Le suivi différentiel est informatif ; aucun nouveau seuil bloquant ni transformation massive
+du stock n'est autorisé par cette décision. Toute promotion en barrière de non-régression,
+extension du périmètre ou modification du générateur demande un arbitrage distinct.
+
+### E — Correctif 0020
+
+| N° | Choix validé | État |
+|---|---|---|
+| E1 | A — Réglage global | retenu ; validation technique à compléter |
+| E2 | A — Délai nul par défaut | retenu ; validation technique à compléter |
+| E3 | A — Inscrire explicitement le réglage dans la configuration de lancement et les journaux | à mettre en œuvre |
+
+Conserver 0020 et le réglage global `kernel.deferred_overlapped_delay_ms`, à zéro par défaut,
+y compris pour les dialogues, sans délai particulier par famille. Préserver la possibilité
+de restaurer l'ancien délai de 100 ms par configuration. Tracer la valeur effective sans
+données privées. Ce choix ne vaut ni validation du contrat complet de complétion asynchrone,
+ni résolution du plantage interactif, ni validation de la sauvegarde de bout en bout.
+
+### Périmètre et gouvernance
+
+Ces huit décisions ne valent pas autorisation de reconstruire le SDK, de relier l'hôte,
+de lancer une campagne de charge pendant l'essai utilisateur ou de régénérer le code invité.
+L'autorisation de reprendre les constructions reste distincte. Préserver les quatre jalons
+restaurables, D-007, les protections du harnais, les données originales et privées,
+la PR 43 en brouillon et l'absence de fusion sur `main`. J4 reste non validé ;
+le premier match jouable reste la priorité. Les réserves de la revue indépendante et la sonde
+privée des registres restent à traiter selon les mandats correspondants.
