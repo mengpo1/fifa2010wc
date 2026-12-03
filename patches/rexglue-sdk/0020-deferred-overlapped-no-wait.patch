@@ -1,0 +1,155 @@
+fifa2010wc patch 0020 for ReXGlue v0.11.0 (a3e1d82): a deferred overlapped does not wait 100 ms
+before it works
+
+Need (D-025, J4 point A, §2). The owner's user trial dies at the save, five windows out of five,
+with the same registers each time. The content trace of 0019 says what happens, to the
+millisecond:
+
+    09:01:54.215  no mount covers 'rmcsave:'
+    09:01:54.215  NtCreateFile failed path='rmcsave:\' -> 0xc0000034
+    09:01:54.330  content root 'rmcsave:' linked to \Device\Content\1\
+    09:01:54.330  content: create root 'rmcsave' flags 0x33 name 'WCSettings0 20261202205141'
+                  type 0x1 title 0x454108e4 disposition 2 -> 0x00000000
+    09:01:54.390  content: close root 'rmcsave' -> 0x00000000
+
+The content call **succeeds**: it opens the container the title wrote the day before and links
+the save volume. It just arrives 115 ms after the title opened that volume by name and read
+through the nothing it got back. 115 ms is no accident: `Dispatcher::CompleteDeferred` slept a
+hard-coded `kDeferredOverlappedDelayMillis = 100` before running the work it had queued.
+
+The wait is latency emulation, not part of the contract. The overlapped result is set to
+IO_PENDING synchronously, before the work is even queued, so a title that polls sees pending
+whatever the wait is; the wait only decides how long the operation takes to actually happen. A
+hundred milliseconds is long enough for a title to act on an operation it believes has finished.
+
+Change. The wait becomes a kernel setting, `kernel.deferred_overlapped_delay_ms`, default **0**:
+no wait, the work runs as soon as the dispatch thread picks it up. The old behaviour is one line
+of configuration away, which is what makes this reversible without a rebuild.
+
+What this patch does not claim. That the save now works. It removes a 115 ms window in which the
+title acted on a volume that was not yet there; whether the title's save then completes is for
+the owner's next trial to say, and it is reported with that trial, not before.
+
+Tests (tests/unit/kernel/overlapped_test.cpp, run in checkPhase): a deferred overlapped is
+IO_PENDING the moment the call returns, runs its work and completes in well under the 100 ms that
+used to be unconditional; and with the setting raised to 150 ms it takes at least 100, so the
+setting is honoured and the old behaviour is recoverable.
+
+Provenance: written for this project. The constant is upstream.
+diff -ruN a/include/rex/kernel/kernel_settings.h b/include/rex/kernel/kernel_settings.h
+--- a/include/rex/kernel/kernel_settings.h	2026-12-03 09:05:52.457869111 +0100
++++ b/include/rex/kernel/kernel_settings.h	2026-12-03 09:06:25.704970262 +0100
+@@ -26,6 +26,8 @@
+   REX_SETTING(u32, license_mask, 0, "Content license mask", kUntilLaunch);
+   REX_SETTING(std::string, command_line, "", "Arguments the title sees after default.xex",
+               kUntilLaunch);
++  REX_SETTING(u32, deferred_overlapped_delay_ms, 0,
++              "Milliseconds a deferred overlapped waits before it runs its work");
+ 
+   KernelSettings();
+ };
+diff -ruN a/src/kernel/dispatcher.cpp b/src/kernel/dispatcher.cpp
+--- a/src/kernel/dispatcher.cpp	2026-12-03 09:05:52.459797815 +0100
++++ b/src/kernel/dispatcher.cpp	2026-12-03 09:06:25.705020755 +0100
+@@ -39,13 +39,13 @@
+ #include <rex/kernel/object/object.h>
+ #include <rex/kernel/object/kernel_thread.h>
+ #include <rex/utility.h>
++#include <rex/kernel/kernel_settings.h>
+ #include "kernel/title_state.h"
+ 
+ namespace rex::kernel {
+ 
+ namespace {
+ 
+-constexpr u32 kDeferredOverlappedDelayMillis = 100;
+ constexpr u32 kDPCStackSize = 64 * 1024;
+ constexpr u32 kDPCStackTopReserve = 0x100;
+ constexpr u32 kDPCListEntryOffset = 4;
+@@ -152,9 +152,18 @@
+     if (pre) {
+       pre();
+     }
+-    REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping {}ms", overlapped,
+-                 kDeferredOverlappedDelayMillis);
+-    rex::platform::SleepFor(std::chrono::milliseconds(kDeferredOverlappedDelayMillis));
++    // The wait is latency emulation, not part of the contract: the result is already set to
++    // IO_PENDING synchronously above, before this ever runs, so a title that polls sees pending
++    // whatever this is. It used to be a hard-coded 100 ms, and 100 ms is enough for a title to
++    // act on an operation it believes finished: one asks XamContentCreateEx for its save over an
++    // overlapped, opens the volume by name, and reads through the nothing it gets back because
++    // the mount appears 115 ms later (D-025, J4, the user trial). Now a setting, default none,
++    // so the old behaviour is one line of configuration away.
++    if (const u32 delay =
++            StateOf(runtime_).GetKernelSettings().deferred_overlapped_delay_ms.Get()) {
++      REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping {}ms", overlapped, delay);
++      rex::platform::SleepFor(std::chrono::milliseconds(delay));
++    }
+     REXSYS_DEBUG("Deferred overlapped {:08X}: running completion", overlapped);
+     const CompletionOptions options = work();
+     REXSYS_DEBUG("Deferred overlapped {:08X}: completing with result {:08X}", overlapped,
+diff -ruN a/tests/unit/kernel/overlapped_test.cpp b/tests/unit/kernel/overlapped_test.cpp
+--- a/tests/unit/kernel/overlapped_test.cpp	2026-12-03 09:05:52.461847722 +0100
++++ b/tests/unit/kernel/overlapped_test.cpp	2026-12-03 09:09:45.089904459 +0100
+@@ -149,3 +149,61 @@
+     CHECK(unset == 0);
+   });
+ }
++
++REX_TEST_CASE("A deferred overlapped runs its work without waiting, unless asked to wait",
++              "[kernel]") {
++  // The wait before a deferred overlapped runs is latency emulation, and 100 ms of it is enough
++  // for a title to act on an operation it believes has finished: one asks XamContentCreateEx for
++  // its save, opens the volume by name, and reads through the nothing it gets because the mount
++  // appears 115 ms later (D-025, J4, the user trial). The result is IO_PENDING from the moment
++  // the call returns either way, which is the part a title may rely on.
++  KernelFixture fixture;
++  fixture.RunOnGuestThread([](Caller& c) {
++    auto& settings = StateOf(c.GetRuntime()).GetKernelSettings();
++    const rex::u32 previous = settings.deferred_overlapped_delay_ms.Get();
++
++    const u32 overlapped = c.Alloc(sizeof(XOVERLAPPED));
++    std::atomic<bool> ran{false};
++    const auto queued = std::chrono::steady_clock::now();
++    StateOf(c.GetRuntime()).GetOverlappedDispatcher().CompleteDeferred(overlapped, [&ran] {
++      ran.store(true, std::memory_order_release);
++      return rex::kernel::CompletionOptions{.result = rex::kernel::X_ERROR_SUCCESS, .length = 1};
++    });
++    // Pending the moment the call returns, before the work has had a chance to run.
++    CHECK(c.LoadAcquire32(overlapped + offsetof(XOVERLAPPED, result)) ==
++          rex::kernel::X_ERROR_IO_PENDING);
++    const auto deadline = queued + std::chrono::seconds(5);
++    while (c.LoadAcquire32(overlapped + offsetof(XOVERLAPPED, result)) ==
++               rex::kernel::X_ERROR_IO_PENDING &&
++           std::chrono::steady_clock::now() < deadline) {
++      std::this_thread::yield();
++    }
++    const auto completed = std::chrono::steady_clock::now();
++    CHECK(ran.load(std::memory_order_acquire));
++    CHECK(c.LoadAcquire32(overlapped + offsetof(XOVERLAPPED, result)) ==
++          rex::kernel::X_ERROR_SUCCESS);
++    // No wait by default: well inside the 100 ms that used to be unconditional.
++    CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(completed - queued).count() < 60);
++
++    // And the setting is honoured when a title needs the old behaviour.
++    REQUIRE(settings.deferred_overlapped_delay_ms.Set(150));
++    const u32 slow = c.Alloc(sizeof(XOVERLAPPED));
++    const auto slow_queued = std::chrono::steady_clock::now();
++    StateOf(c.GetRuntime()).GetOverlappedDispatcher().CompleteDeferred(slow, [] {
++      return rex::kernel::CompletionOptions{.result = rex::kernel::X_ERROR_SUCCESS, .length = 1};
++    });
++    const auto slow_deadline = slow_queued + std::chrono::seconds(5);
++    while (c.LoadAcquire32(slow + offsetof(XOVERLAPPED, result)) ==
++               rex::kernel::X_ERROR_IO_PENDING &&
++           std::chrono::steady_clock::now() < slow_deadline) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(5));
++    }
++    const auto slow_completed = std::chrono::steady_clock::now();
++    CHECK(c.LoadAcquire32(slow + offsetof(XOVERLAPPED, result)) ==
++          rex::kernel::X_ERROR_SUCCESS);
++    CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(slow_completed - slow_queued)
++              .count() >= 100);
++
++    CHECK(settings.deferred_overlapped_delay_ms.Set(previous));
++  });
++}

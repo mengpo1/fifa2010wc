@@ -152,6 +152,9 @@ llvmPackages_20.stdenv.mkDerivation {
     # 0019: what the title asks of the content calls, and when a save volume becomes openable --
     # the save step of the user trial dies on a volume that is not mounted (D-025, J4; diagnostic).
     ../patches/rexglue-sdk/0019-content-trace.patch
+    # 0020: a deferred overlapped stops waiting 100 ms before it runs its work -- the window in
+    # which the title opened a save volume that was not mounted yet (D-025, J4).
+    ../patches/rexglue-sdk/0020-deferred-overlapped-no-wait.patch
   ];
 
   nativeBuildInputs = [

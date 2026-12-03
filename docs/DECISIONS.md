@@ -1014,3 +1014,80 @@ libération absente du SDK.
 | J4-08 | Analyser les **12 608 signalements** de constante de texture invalide : origine, fréquence réelle, conséquences ; **ne pas masquer** les avertissements pour gagner de la vitesse | ouvert |
 | J4-09 | Poursuivre chunks, retours muets et corruptions de registres **quand ils affectent des chemins exécutés** ; relectures contradictoires et tests de non-régression | ouvert, permanent |
 | J4-10 | Gouvernance : harnais, données d'origine intactes, données privées hors du dépôt, périmètre juridique, commits publiés, PR 43 en brouillon, **aucune fusion sur `main`** | tenu, permanent |
+
+## D-032 — Essai utilisateur J4, anomalie CI, et travaux à instruire
+
+**Statut** : mandat du porteur du 2026-12-03, dans le cadre de D-025. Numérotation de
+l'assistant.
+
+### A — Essai utilisateur autorisé
+
+Lancement autorisé du binaire corrigé **au commit `ec3c1f3`**, fenêtre laissée ouverte, pour
+vérifier : disparition du message de stockage ; création, chargement et persistance d'une
+sauvegarde ; fluidité réelle des animations ; qualité audio ; présence des éléments graphiques ;
+navigation et commandes ; sélection des équipes ; chargement et déroulement d'un premier match.
+Diagnostics conservés, sans instrumentation excessive. **Binaire non modifié pendant l'essai.**
+
+Empreintes de l'essai, vérifiées : `wc2010` `3f63c34e501d6c3a…`, `libwc2010_fifadllzf.so`
+`6d8c1355dd9bb84d…`, identiques au jalon `j4-draws-2026-12-03`.
+
+**Ce que l'essai a donné** : quatre fenêtres, quatre plantages au **même point**, registres
+identiques à chaque fois (`r1 0x7018D610`, `lr 0x830380A8`, `r3 = 0`, lecture de l'adresse
+invitée 0 dans `sub_83036F90 +0x78`), deux secondes après
+
+```
+E filesystem no mount covers 'rmcsave:'
+W kernel     NtCreateFile failed path='rmcsave:\' -> 0xc0000034
+```
+
+Le titre ouvre son volume de sauvegarde par son nom, rien n'y est monté, l'ouverture ne rend
+rien, et il lit à travers. Aucun conteneur de sauvegarde n'a été créé pendant l'essai, donc
+`CreateContent` n'a jamais été atteint. **La validation fonctionnelle du stockage est donc
+bloquée par ce défaut**, qui n'est pas celui corrigé par 0016 : aucun échec de zone de travail
+n'apparaît dans ces journaux.
+
+### B — Anomalie CI, tranchée avec preuves
+
+Échec signalé par la revue indépendante sur le SHA `ec3c1f39…` : CI nº 138, run 46992130901,
+job `linux-x86_64`, 2 269 tests sur 2 270, test 2086 « Many threads read the guest clock while
+it is reconfigured », `clock_test.cpp:143`, `CHECK( reads.load() > 0 )` → `0 > 0`.
+
+**Cause établie : le protocole de mon propre test**, ni l'ordonnancement comme hasard, ni un
+défaut de 0012. Le test lançait quatre lecteurs puis le rédacteur aussitôt ; les deux cents
+reconfigurations du rédacteur durent 42 à 78 µs sur cette machine, bien moins que le démarrage
+de quatre fils. Reproduit par un banc autonome sur le même code : libre sur tous les cœurs, 0
+tour vide sur 40 mais **un tour descendu à quatre lectures** — le test ne testait presque rien
+même quand il passait ; **épinglé sur un seul processeur, 39 tours vides sur 40**.
+
+**Correctif minimal** : le rédacteur attend que chaque lecteur soit entré dans sa boucle, et
+chaque lecteur lit au moins une fois. Résultat : 0 tour vide sur 40 dans les deux
+configurations, 48 178 lectures au pire sur un seul processeur. **Aucune assertion affaiblie,
+aucun test désactivé** : `reads > 0` demeure, et `reads >= une par lecteur` est ajouté.
+
+**Et le banc a trouvé un défaut réel de 0012 que le test ne voyait pas.** Un rédacteur se
+réancre sur l'instant où il passe ; un lecteur qui détenait l'ancien ancrage et lit l'horloge
+hôte après cet instant calcule avec l'ancien rapport — et si le nouveau rapport est le plus
+lent, sa réponse est en avance sur toutes les lectures suivantes : le temps invité **recule**.
+La forme accumulative que 0012 remplace ne pouvait pas le faire. Seize lecteurs contre deux
+mille reconfigurations, trois répétitions : **37, 45 et 34 occurrences avant, 0 après**.
+Correctif : un compteur de génération porté à une valeur impaire **avant** que le rédacteur lise
+l'horloge et à une valeur paire après publication, le lecteur recommençant s'il bouge. Le chemin
+de lecture n'écrit toujours rien de partagé.
+
+### C — Travaux à instruire
+
+| N° | Arbitrage | État |
+|---|---|---|
+| C-1 | **Textures** : remonter au producteur des deux constantes et établir l'origine des bits de type anormaux ; §6 reste partiellement ouvert | ouvert |
+| C-2 | **Performances** : distinguer fréquence de présentation, renouvellement effectif du contenu, cadence des animations et cadence de simulation ; **les 60 images présentées ne valent pas validation de la fluidité** | ouvert |
+| C-3 | **Audio** : poursuivre après le retour utilisateur | en attente du retour |
+| C-4 | **G-5** : le coût non isolé reste consigné comme dette technique | consigné |
+| C-5 | **`db16cyc`** : régénération **reportée** jusqu'à un mandat explicite et une fenêtre de disponibilité de la machine | reporté |
+
+### D — Gouvernance
+
+Description de la PR 43 à actualiser (elle présente encore l'état J3). Distinguer faits mesurés,
+hypothèses, validations utilisateur et défauts résiduels. Conserver les trois jalons
+restaurables et les protections des données privées. Aucune nouvelle génération, aucune
+modification des données originales, aucun affaiblissement du harnais, aucune fusion sur `main`,
+PR 43 en brouillon.
