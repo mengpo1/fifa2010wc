@@ -1332,3 +1332,35 @@ Conservation effective de `r30` et `r31` ; équilibre du pointeur de pile ; rest
 boucle d'origine ; sauts en queue devenus branchements internes ; épilogues accessibles ; entrées
 indirectes conservées ; aucune sortie prématurée nouvelle ; différences de code généré hors
 région ; contrôles B2, suite SDK et CI GitHub sur le SHA soumis.
+
+## D-036 — Validation humaine G-8 : le premier chargement de match est franchi
+
+**Statut** : **validation humaine du porteur, 2026-12-03**, après G-8. Rapportée telle quelle ;
+l'assistant n'a pas regardé l'image (D-007).
+
+### Ce que le porteur a constaté
+
+- **Le match démarre.**
+- Nombreux **glitches graphiques**, notamment des **clignotements dans les tribunes**.
+- Un **écran noir** pendant la séquence d'introduction — soupçon de la séquence où les entraîneurs
+  se serrent la main, **sans certitude**.
+- **Le terrain apparaît**, caméra au centre au moment de l'engagement.
+- **Les minutes du match défilent.**
+- **Rien ne bouge sur le terrain.**
+- Les commandes ne produisent **aucun effet observable**.
+- Les saccades audio persistent.
+
+### Ce que cela établit
+
+G-8 a franchi le chargement du match : la perte de `r30`/`r31` par `sub_833AD4C8` était bien ce
+qui arrêtait le jeu. **Vérifié dans les traces** : la sonde, désormais armée sur tous les chemins,
+ne rapporte **aucune perte de registre** et **aucun déséquilibre** autre que le couple bénin déjà
+connu ; `sub_833AD4C8` n'apparaît **pas une seule fois** dans ses signalements.
+
+### Ce que cela ne clôt pas
+
+**J4 n'est pas validé.** Le chargement est franchi, le match **n'est pas jouable**. Trois chantiers
+ouverts, mesurés au rapport §21 : la simulation figée (priorité absolue), les clignotements des
+tribunes, et l'écran noir avec les saccades audio.
+
+Jalon restaurable créé après G-8 : `j4-g8-match-2026-12-03`.

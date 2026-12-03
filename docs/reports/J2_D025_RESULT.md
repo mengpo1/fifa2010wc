@@ -1631,3 +1631,75 @@ et elle produira ce signal à chaque rattachement futur.
 - **Validation fonctionnelle** : le binaire instrumenté est prêt
   (`libwc2010_fifadllzf.so` `601facce…`) ; il faut une reproduction du parcours jusqu'au
   chargement du match.
+
+## 21. Le match figé : ce que la mesure établit, et ce qu'elle élimine (D-036, mandat B)
+
+Mesures prises **sur le processus vivant**, pendant que le match du porteur restait figé — une
+occasion qui aurait coûté une manipulation de plus si je l'avais laissée passer.
+
+### 21.1 Conservation de `r30` et `r31` après G-8 [V]
+
+La sonde vérifie désormais le pointeur de pile et `r28`–`r31` **sur tous les chemins**, et non plus
+seulement pendant le passage d'une chaîne. Sur cette session :
+
+- **aucun** signalement « did not give rXX back » ;
+- aucun déséquilibre autre que le couple bénin `sub_82FFA610 +96` (4 400 occurrences, c'est un
+  chemin chaud) ;
+- **`sub_833AD4C8` n'apparaît pas une seule fois** dans les signalements.
+
+### 21.2 Les cinq grandeurs du mandat, mesurées séparément
+
+| grandeur | mesure |
+|---|---|
+| **images présentées** | **61,0 par seconde**, temps de trame 16,7 ms médian, p95 17,3 ms |
+| **appels de dessin** | **872,5 par trame** — contre 56 aux menus et 2 927/4 021 pendant le chargement |
+| **variation du contenu dessiné** | le nombre de dessins est **constant à 0,3 près** pendant des minutes |
+| **chronomètre du match** | avance (observation du porteur) |
+| **positions et animations** | **aucun mouvement** (observation du porteur) |
+
+### 21.3 Les fils, leur activité et leurs attentes [V]
+
+66 fils. Sur 6 secondes de mesure, et confirmé par un profil `perf` de 45 s :
+
+| fil | CPU | état | où |
+|---|---|---|---|
+| RenderThread | **99,8 %** | **R** | 31 % des échantillons dans `sub_82724130` — l'**attente temporisée** (repli `db16cyc`, seuil 5000) |
+| Main XThread | **99,3 %** | **R** | ~22 % en lecture d'horloge ; **4,9 % dans `sub_826C09F0`** |
+| GPU Commands | 34,8 % | S | écritures de registres Xenos — **contre 2 à 4 % aux menus** |
+| RwAudioCore Dac | 15,8 % | S | `sub_82F97B98` |
+| Job Manager ×4 | **13 % au total** | S | quasi inactifs |
+| InputThread | 0,5 % | S | — |
+
+### 21.4 Ce que cela élimine, et ce qui reste
+
+| hypothèse du mandat | état |
+|---|---|
+| **simulation des joueurs inactive** | **écartée** : `sub_826C09F0`, 637 instructions, est du **calcul vectoriel** — `vmsum3fp128` 20, `vmulfp128` 24, `stvx128` 47, `lfs`/`stfs` 93, `fcmpu` 29 — sans aucun `db16cyc` : c'est du travail, pas une attente. Le fil principal l'exécute en continu. |
+| **simulation active mais rendu figé** | **écartée** : 61 images/s et **872,5 appels de dessin par trame**. Le rendu n'est pas figé ; il soumet une scène complète. |
+| **fil de simulation en attente** | **partiellement écartée** : le fil principal n'attend pas (il calcule) ; le fil de rendu attend, mais son attente **aboutit normalement** — `sub_82735D80`, le chemin de dépassement du seuil 5000, est **absent du profil** (0 échantillon). |
+| **commandes non transmises à la simulation** | **mesurée comme sans effet** : injection du stick gauche (A/D/W/S) et du bouton A dans le match figé — dessins par trame **872,2 → 872,6**, aucun changement. |
+| **événement d'engagement non déclenché** | **ouverte, et la plus compatible** avec un nombre de dessins constant à 0,3 près : la même scène est soumise à chaque trame. |
+| **système d'animation bloqué** | **ouverte** |
+| **état interne incohérent** | **ouverte** |
+| **défaut de synchronisation ou de temporisation** | **ouverte**, mais pas du côté du rendu |
+
+**Fonctions non implémentées pendant le match : aucune.** Les quatre seules du journal sont au
+démarrage (`IoDismountVolumeByFileHandle`, `XeKeysConsolePrivateKeySign`, `XLiveBaseUnk58046`,
+`XamBackgroundDownloadSetMode`). **Aucune anomalie de registre ni de pile.** Les 41 échecs
+d'ouverture de fichier sont tous du motif « surcharge libre » déjà établi au §12.2 — dont un
+`d:\data\sceneassets\hirezcrowd\`, à rapprocher des clignotements de tribunes.
+
+### 21.5 Ce qu'il faut mesurer ensuite, et pourquoi cela demande une reproduction
+
+Il manque des **cadences**, que ni `perf` ni `/proc` ne donnent : combien de fois par seconde la
+simulation est appelée, combien de fois l'attente du rendu est satisfaite, et **si le titre
+interroge les manettes**. Deux instruments sont donc préparés :
+
+- la sonde privée compte, **une fois par seconde**, les appels à `sub_826C09F0` (le calcul),
+  `sub_82724130` et `sub_82735D80` (l'attente et son dépassement), `sub_82732790` (l'appelante) ;
+- un correctif de diagnostic du SDK compte les appels à `XamInputGetState` — si le titre
+  n'interroge pas les manettes, « commandes non transmises » cesse d'être une hypothèse.
+
+Le mode piles d'appel de `perf` refuse de s'ouvrir sur cette machine (le mode plat fonctionne), ce
+qui prive d'une voie moins coûteuse. Ces compteurs exigent une reconstruction, donc **une
+reproduction du parcours** une fois le binaire prêt.
