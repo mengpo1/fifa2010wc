@@ -92,17 +92,18 @@ données propriétaires, ne regardait **pas une seule fois** les processus qu'il
 ### 4. Correction apportée
 
 `tools/harness/drive_guard.sh`, vérifié par `tools/harness/drive_guard_test.sh` et par le contrôle
-`drive-guard-selftest` de `nix flake check` — **douze cas, tous des chemins d'échec**.
+`drive-guard-selftest` de `nix flake check` — **31 cas, tous des chemins d'échec**, plus un test de
+confinement réel par cgroup exécuté hors bac à sable (§12).
 
 | Exigence du porteur | Mise en œuvre |
 |---|---|
 | supprimer les attentes se détectant elles-mêmes | aucune fonction d'attente ne prend un motif de nom de processus ; elles prennent un PID exact, un fichier ou une commande. `guard_pattern_is_self` existe pour le cas où un motif est inévitable, et un cas de test vérifie que le propre nom du script est reconnu. Un cas de test refuse toute boucle `until`/`while` sur `pgrep` dans la bibliothèque. |
-| suivre les PID exacts | `guard_spawn` enregistre `$!` dans un registre par session |
+| suivre les PID exacts | `guard_spawn` enregistre le PID que son enveloppe rapporte avant son `exec`, donc le processus final et non le lanceur ; `$!` n'est qu'un dernier recours |
 | délais maximaux partout | `guard_wait_pid`, `guard_wait_until`, `guard_wait_file` rendent **124** à expiration, comme `timeout(1)` |
 | nettoyage en sortie normale, en erreur, en interruption | gestionnaires sur `EXIT`, `INT`, `TERM` ; `guard_kill` descend l'arbre des descendants, les plus profonds d'abord, avec un second balayage |
-| encadrer `ydotoold` | démarré par le garde seulement, arrêté par lui, et **refusé** sans `GUARD_ALLOW_YDOTOOL=1` |
+| encadrer `ydotoold` | **supprimé**, avec ses fonctions et la variable qui pouvait le rallumer. Le refus est l'absence du mécanisme, pas un drapeau à zéro |
 | vérifier sockets et mémoire partagée | `guard_report_leftovers` les énumère et rend un code non nul s'il en reste |
-| interdire une injection non vérifiable | `guard_target_is_verified` exige que le processus du jeu soit vivant **et** que la fenêtre focalisée lui appartienne ; sans commande de focus, la réponse est non |
+| interdire une injection non vérifiable | il n'y a plus d'injection du tout : `guard_refuse_injection` rend 2 et renvoie au pilote privé. Le contrôle de focus est **supprimé** parce qu'il était une course par construction (H6) |
 
 ### 5. Trois défauts trouvés par ces tests, et non par relecture
 
@@ -112,7 +113,9 @@ relecture ne trouve pas.
 1. **`setsid` dédouble le PID.** Il bifurque quand l'appelant est déjà chef de groupe ; `$!` nomme
    alors un processus qui sort aussitôt, pendant que le véritable enfant reçoit un autre PID. Le
    registre aurait contenu un PID déjà mort et l'enfant aurait été l'orphelin que ce fichier existe
-   pour empêcher. `setsid` a été retiré.
+   pour empêcher. Résolu non pas en retirant `setsid` — il reste le chemin de repli, et c'est lui
+   qui donne au processus son propre groupe — mais en lui faisant exécuter une **enveloppe** qui
+   rapporte son propre PID avant son `exec`. Le PID enregistré est donc le processus final.
 2. **Un enfant d'arrière-plan maintient ouvert le tube d'une substitution de commande.**
    `pid=$(guard_spawn …)` bloquait jusqu'à la fin de l'enfant : un lanceur qui attend exactement
    aussi longtemps que ce qu'il lance. D'où l'argument de journal obligatoire de `guard_spawn`.
@@ -179,3 +182,66 @@ réellement exercée et non seulement écrite.
 
 Les deux derniers sont des défauts de mes tests, pas du code ; ils sont consignés parce qu'un test
 faux donne une assurance fausse.
+
+### 10. Réserves H8 à H14 de la seconde revue indépendante
+
+Le texte numéroté des réserves ne m'a pas été transmis ; la correspondance ci-dessous est donc
+**ma lecture** des six puces du mandat et de la contrainte sur le cgroup, et elle est écrite pour
+être contestée. La revue menée en parallèle a produit les mêmes constats, ce qui conforte la lecture.
+
+| Réserve | Ce qui n'allait pas | Ce qui le remplace | Cas |
+|---|---|---|---|
+| **H8** vérification de l'identité avant signalement | l'identité pouvait valoir `-`, et `guard_kill` **sautait alors le contrôle** et signalait quand même le groupe — la faille que le contrôle existe pour fermer, réouverte par sa propre valeur de repli | une identité inconnue vaut `unknown`, et `unknown` **interdit** tout signalement (code 3) | 14 |
+| **H9** maîtrise de l'identité des groupes | un `pgid` est recyclé comme un PID ; le groupe était signalé même quand son chef était mort, donc sans preuve qu'il fût le nôtre | un groupe n'est signalé **que** tant que son chef est vivant et vérifié, et le `pgid` n'est plus deviné par `ps` mais égal au PID par construction de `setsid` | 15, 16 |
+| **H10** nettoyage des descendants des prédicats | seul le sous-shell était tué ; ce qu'il avait engendré devenait orphelin, non enregistré, signalé par rien | l'arbre des descendants est parcouru et tué du plus profond au plus haut, avec un second balayage | 18 |
+| **H11** persistance des identifiants de cgroups | les noms d'unités vivaient dans une **variable shell**, donc `pid=$(guard_spawn …)` — l'écriture documentée — les perdait, et le sous-arbre survivait en silence | `guard.scopes` sur disque | 21 |
+| **H12** conservation du registre | partiellement fait ; les formes de lignes différaient entre ce qu'écrivait `guard_spawn` et ce que réécrivait le nettoyage, et une seconde lecture les analysait de travers | un fichier par nature, une forme par fichier, vérifiée par un cas | 19, 29 |
+| **H13** refus d'ouvrir sur un registre non résolu | `guard_begin` tronquait le registre, oubliant des processus encore vivants | il **refuse** (code 2) et renvoie à `guard_resolve`, étape explicite | 20 |
+| **H14** cgroup obligatoire, sans repli silencieux | le test de disponibilité était calculé puis **jeté**, donc la branche cgroup était prise sans gestionnaire de session, `systemd-run` échouait et le registre enregistrait le lanceur mort | `GUARD_SCOPE=require` est le défaut ; un scope impossible **fait échouer** l'allumage (code 3). `off` doit être demandé par son nom | 22 |
+
+Quatre réserves de la revue parallèle, hors de cette liste, sont également traitées : les gestionnaires
+de signaux sont **réarmés** après un nettoyage, faute de quoi une session en deux phases perdait toute
+protection pour la seconde (cas 23) ; une commande qui ne peut pas s'exécuter **fait échouer**
+l'allumage au lieu de renvoyer un succès (cas 24) ; les sockets sont enfin **enregistrées**, la règle
+les concernant étant jusque-là vide de contenu puisque rien n'écrivait la liste que le nettoyage
+lisait (cas 25) ; et une étiquette contenant une espace ou une barre oblique est refusée, car elle
+produisait un nom d'unité impossible à arrêter (cas 26).
+
+### 11. Quatre défauts de plus, trouvés par l'exécution
+
+1. **`systemd-run` fait passer la commande par l'expansion de systemd**, où `$$` signifie un dollar
+   littéral. Le fichier de PID contenait donc `$`, et le registre enregistrait `$` comme PID. Trouvé
+   par le test de confinement réel, pas par relecture. L'enveloppe est désormais un **fichier**, que
+   systemd ne relit pas, et un PID non numérique fait échouer l'allumage.
+2. **Un chef de groupe éphémère perdait son `pgid`** : il était demandé à `ps` après la mort du
+   processus, donc enregistré `unknown` — précisément quand un descendant réadopté avait le plus
+   besoin d'être atteint.
+3. **Mon propre cas H3 était devenu creux.** En exécutant le prédicat par `exec` dans un bash neuf,
+   une fonction shell n'existait plus : elle échouait aussitôt au lieu de bloquer, et le cas passait
+   pour la mauvaise raison. Il exige maintenant une preuve que le prédicat a bien tourné.
+4. **Mon cas H9 traitait un code de retour normal comme un échec** : `guard_members` rend le statut
+   de `pgrep`, qui vaut 1 quand un groupe est vide.
+
+### 12. Confinement réel par cgroup, mesuré
+
+`tools/harness/drive_guard_cgroup_test.sh`, exécuté sur la machine du porteur avec des **processus
+synthétiques seulement**, aucun lancement du jeu. Hors `nix flake check`, le bac à sable n'ayant pas
+de gestionnaire de session utilisateur ; la branche est couverte par un gestionnaire simulé au cas 21.
+
+Le sujet est l'**échappé** : un processus que son parent place dans sa propre session par `setsid`,
+donc hors du groupe du chef. C'est le cas résiduel de H2, celui qu'un groupe de processus ne peut pas
+retenir.
+
+```
+ok   a dedicated scope was created: wc2010-drive-...-escapee-...scope
+ok   the escapee left the leader's process group
+ok   the escapee is inside the scope's cgroup
+ok   the escapee was killed by stopping the scope, which a process group could not have done
+ok   the scope is gone after the cleanup
+ok   nothing is left behind
+9 passed, 0 failed
+```
+
+**Le confinement est donc démontré, et non supposé.** C'est ce qui justifie que le cgroup soit le mode
+obligatoire. Reste à valider en conditions réelles, avec le jeu, ce qui attend l'autorisation du
+porteur.

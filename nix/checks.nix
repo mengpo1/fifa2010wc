@@ -624,9 +624,13 @@ in
   # repository alone: the generated code comes from a B2 run over the game's own files. This
   # tool keeps that state and puts it back (D-031, J4-01), and its tests check that it never
   # copies a file of the game.
+  # The real cgroup confinement test needs a systemd user session, which this sandbox has none of,
+  # so it is not a flake check: it is run on the owner's machine and its result recorded in
+  # docs/INCIDENTS.md. What runs here is the mocked branch, case 21 below.
+  #
   # Incident INC-001 (docs/INCIDENTS.md): four shells and an input daemon outlived their session,
   # two of them waiting on a process-name pattern their own command line contained. The guard of
-  # tools/harness/drive_guard.sh answers that, and this runs its twelve scenario cases. They are
+  # tools/harness/drive_guard.sh answers that, and this runs its 32 scenario cases. They are
   # failure-path cases on purpose: a wait with no deadline is invisible on the run that works, so
   # each case drives the guard into a state it must refuse and checks that it refuses. Three real
   # defects were found by these cases and not by reading -- setsid splitting the recorded pid, a
@@ -660,7 +664,7 @@ in
         ${pkgs.bash}/bin/bash ${self}/tools/harness/drive_guard_test.sh > "$out/selftest.txt" 2>&1 \
           || { cat "$out/selftest.txt"; exit 1; }
         tail -n 2 "$out/selftest.txt"
-        grep -q "^20 passed, 0 failed$" "$out/selftest.txt" \
+        grep -q "^32 passed, 0 failed$" "$out/selftest.txt" \
           || { echo "the case count changed; update this check"; cat "$out/selftest.txt"; exit 1; }
         for c in "gives up with 124" \
                  "does not kill it" \
@@ -678,16 +682,27 @@ in
                  "H1 a reused pid is refused" \
                  "H2 a reparented grandchild" \
                  "H3 a predicate that blocks" \
-                 "H4 a survivor stays in the registry" \
                  "H7 the guard claims no reserve" \
-                 "H7 the registry writes as many fields" \
-                 "dedicated cgroup scope"; do
+                 "H7 each registry file writes as many fields" \
+                 "H8 a process with no recorded identity" \
+                 "H9 a group is signalled only while its leader" \
+                 "H10 a predicate that forks" \
+                 "H11 a cgroup unit is recorded on disk" \
+                 "H12 a survivor stays in the registry" \
+                 "H13 a new session is refused" \
+                 "H14 a required cgroup that cannot be created" \
+                 "does not disarm the traps" \
+                 "fails the spawn instead of reporting success" \
+                 "registered socket is removed at cleanup" \
+                 "label with a space or a slash is refused" \
+                 "leaves none of the processes it spawned" \
+                 "name no function the guard lacks"; do
           grep -q "^ok   .*$c" "$out/selftest.txt" || { echo "case not run: $c"; exit 1; }
         done
         # Restriction E stands in the code, not only in a document: nothing may start an input
-        # daemon or inject without the owner setting GUARD_ALLOW_YDOTOOL.
         # H5: the refusal is the absence of the mechanism, not a flag defaulted off. Comments are
-        # stripped so the guard may still explain what was withdrawn and why.
+        # stripped so the guard may still explain what was withdrawn and why. The old variable name
+        # is checked for as well, since it was the backdoor.
         if ${pkgs.gnused}/bin/sed 's/#.*//' ${self}/tools/harness/drive_guard.sh \
              | grep -qE 'GUARD_ALLOW_YDOTOOL|ydotoold|ydotool'; then
           echo "a path to global input injection is back in the guard"; exit 1

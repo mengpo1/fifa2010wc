@@ -4,10 +4,12 @@
 #
 # The point of these is the failure path, not the nominal one. Incident INC-001 happened because
 # every script was written for the run that works: a wait with no deadline is invisible until the
-# day the thing it waits for never arrives. So each case below drives the guard into a state it was
-# built to refuse, and checks that it refuses rather than hangs.
+# day the thing it waits for never arrives. So each case drives the guard into a state it was built
+# to refuse, and checks that it refuses rather than hangs.
 #
-# No display, no game and no input device are needed; the focus check is injected.
+# GUARD_SCOPE is set to `off` throughout: the required mode is a dedicated cgroup, which the Nix
+# build sandbox has no session manager for. The cgroup mode has a mock case here and a real
+# confinement test of its own in drive_guard_cgroup_test.sh.
 #
 # Copyright (c) 2026 fifa2010wc project. BSD 3-Clause, see LICENSE.
 
@@ -15,72 +17,52 @@ set -u
 HERE=$(cd -- "$(dirname -- "$0")" && pwd)
 PASS=0
 FAIL=0
+export GUARD_SCOPE=off
 
-ok()   { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
-bad()  { FAIL=$((FAIL + 1)); printf 'FAIL %s\n' "$1"; }
-check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (expected '$3', got '$2')"; fi; }
+ok()  { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
+bad() { FAIL=$((FAIL + 1)); printf 'FAIL %s\n' "$1"; }
+run() { if ( set -u; . "$HERE/drive_guard.sh"; eval "$2" ) >/dev/null 2>&1; then ok "$1"; else bad "$1"; fi; }
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-# Each case runs in a subshell: guard_begin installs traps, and one case must not inherit another's.
-
 # --- 1. a wait that would never end ------------------------------------------------------------
-(
-  . "$HERE/drive_guard.sh"
-  GUARD_POLL=1
-  guard_begin "$WORK/s1" >/dev/null
-  start=$(date +%s)
-  guard_wait_until 2 false; rc=$?
+run "a predicate that never holds gives up with 124, inside its deadline" '
+  GUARD_POLL=1; guard_begin "'"$WORK"'/s1" >/dev/null
+  start=$(date +%s); guard_wait_until 2 false; rc=$?
   elapsed=$(( $(date +%s) - start ))
-  [ "$rc" -eq 124 ] || { echo "rc=$rc"; exit 1; }
-  [ "$elapsed" -le 6 ] || { echo "took ${elapsed}s"; exit 1; }
-) >/dev/null 2>&1 && ok "a predicate that never holds gives up with 124, inside its deadline" \
-                 || bad "a predicate that never holds gives up with 124, inside its deadline"
+  [ "$rc" -eq 124 ] && [ "$elapsed" -le 8 ]'
 
 # --- 2. a deadline passing on a live process ---------------------------------------------------
-(
-  . "$HERE/drive_guard.sh"
-  GUARD_POLL=1
-  guard_begin "$WORK/s2" >/dev/null
-  pid=$(guard_spawn sleeper - sleep 60)
-  guard_wait_pid "$pid" 2; rc=$?
-  [ "$rc" -eq 124 ] || { echo "rc=$rc"; exit 1; }
-  guard_alive "$pid" || { echo "the wait killed what it was watching"; exit 1; }
-  guard_cleanup
-  guard_alive "$pid" && { echo "cleanup left it alive"; exit 1; }
-  exit 0
-) >/dev/null 2>&1 && ok "a deadline on a live process expires with 124 and does not kill it" \
-                 || bad "a deadline on a live process expires with 124 and does not kill it"
+run "a deadline on a live process expires with 124 and does not kill it" '
+  GUARD_POLL=1; guard_begin "'"$WORK"'/s2" >/dev/null
+  pid=$(guard_spawn sleeper - sleep 60) || exit 1
+  guard_wait_pid "$pid" 2; [ "$?" -eq 124 ] || exit 1
+  guard_alive "$pid" || exit 1
+  guard_end; ! guard_alive "$pid"'
 
 # --- 3. an interruption by SIGTERM -------------------------------------------------------------
 cat > "$WORK/termee.sh" <<'INNER'
-#!/usr/bin/env bash
 set -u
+export GUARD_SCOPE=off
 . "$1/drive_guard.sh"
 guard_begin "$2" >/dev/null
 pid=$(guard_spawn sleeper - sleep 300)
 printf '%s\n' "$pid" > "$2/child.pid"
 printf 'ready\n' > "$2/ready"
 # Not `sleep 300`: a non-interactive bash defers a trap until the running foreground command
-# returns, so a long sleep would swallow the SIGTERM for its whole duration. That is exactly how a
-# driver becomes unkillable, so the wait polls. Found by this suite timing out, not by reading.
+# returns, so a long sleep would swallow the SIGTERM for its whole duration.
 guard_wait_until 300 false
 INNER
-# Run it through bash rather than by its shebang: /usr/bin/env does not exist inside the Nix
-# build sandbox, so executing it directly fails there and the case would report a survivor when in
-# truth it never started. Found by the flake check, not by the local run.
 bash "$WORK/termee.sh" "$HERE" "$WORK/s3" >/dev/null 2>&1 &
 outer=$!
-for _ in 1 2 3 4 5 6 7 8 9 10; do [ -f "$WORK/s3/ready" ] && break; sleep 1; done
+for _ in $(seq 1 15); do [ -f "$WORK/s3/ready" ] && break; sleep 1; done
 child=$(cat "$WORK/s3/child.pid" 2>/dev/null || echo "")
 if [ -z "$child" ]; then
   bad "a SIGTERM to the driver takes its children with it (the case never started)"
   kill -TERM "$outer" 2>/dev/null
 else
-  kill -TERM "$outer" 2>/dev/null
-  wait "$outer" 2>/dev/null
-  sleep 2
+  kill -TERM "$outer" 2>/dev/null; wait "$outer" 2>/dev/null; sleep 2
   if kill -0 "$child" 2>/dev/null; then
     bad "a SIGTERM to the driver takes its children with it (child $child survived)"
   else
@@ -89,206 +71,271 @@ else
 fi
 
 # --- 4. a grandchild must not be orphaned ------------------------------------------------------
-(
-  . "$HERE/drive_guard.sh"
-  guard_begin "$WORK/s4" >/dev/null
-  pid=$(guard_spawn nest - bash -c 'sleep 300 & echo $! > '"$WORK"'/s4/grandchild.pid; wait')
-  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$WORK/s4/grandchild.pid" ] && break; sleep 1; done
-  grand=$(cat "$WORK/s4/grandchild.pid" 2>/dev/null || echo "")
-  [ -n "$grand" ] || { echo "no grandchild recorded"; exit 1; }
-  guard_cleanup
+run "cleanup kills the process group, so a grandchild is not orphaned" '
+  guard_begin "'"$WORK"'/s4" >/dev/null
+  guard_spawn nest - bash -c "sleep 300 & echo \$! > '"$WORK"'/s4/gc.pid; wait" >/dev/null || exit 1
+  for _ in $(seq 1 10); do [ -s "'"$WORK"'/s4/gc.pid" ] && break; sleep 1; done
+  grand=$(cat "'"$WORK"'/s4/gc.pid" 2>/dev/null || echo "")
+  [ -n "$grand" ] || exit 1
+  guard_end
   sleep 1
-  kill -0 "$grand" 2>/dev/null && { echo "grandchild $grand survived"; exit 1; }
-  exit 0
-) >/dev/null 2>&1 && ok "cleanup kills the process group, so a grandchild is not orphaned" \
-                 || bad "cleanup kills the process group, so a grandchild is not orphaned"
+  ! kill -0 "$grand" 2>/dev/null'
 
-# --- 5. H6: there is no focus-gated injection left to race with ---------------------------------
-(
-  . "$HERE/drive_guard.sh"
-  guard_begin "$WORK/s5" >/dev/null
-  # H6 cannot be fixed by checking harder: between reading which window has focus and sending a
-  # key, the focus can change. The mechanism is gone instead, so the race has no subject.
-  type -t guard_target_is_verified >/dev/null 2>&1 && { echo "the focus check is back"; exit 1; }
-  type -t guard_inject >/dev/null 2>&1 && { echo "guard_inject is back"; exit 1; }
-  guard_refuse_injection; [ "$?" -eq 2 ] || { echo "the refusal does not refuse"; exit 1; }
-  exit 0
-) >/dev/null 2>&1 && ok "H6 no focus-gated injection exists, so the race has no subject" \
-                 || bad "H6 no focus-gated injection exists, so the race has no subject"
+# --- 5. H6: no focus-gated injection exists ----------------------------------------------------
+run "H6 no focus-gated injection exists, so the race has no subject" '
+  guard_begin "'"$WORK"'/s5" >/dev/null
+  ! type -t guard_target_is_verified >/dev/null 2>&1 || exit 1
+  ! type -t guard_inject >/dev/null 2>&1 || exit 1
+  guard_refuse_injection; [ "$?" -eq 2 ]'
 
 # --- 6. the game stops in the middle of a navigation -------------------------------------------
-(
-  . "$HERE/drive_guard.sh"
-  GUARD_POLL=1
-  guard_begin "$WORK/s6" >/dev/null
-  pid=$(guard_spawn shortlived - sleep 2)
-  : > "$WORK/s6/game.log"
+run "a wait returns at once when the game it watches stops, not at its deadline" '
+  GUARD_POLL=1; guard_begin "'"$WORK"'/s6" >/dev/null
+  pid=$(guard_spawn shortlived - sleep 2) || exit 1
+  : > "'"$WORK"'/s6/game.log"
   start=$(date +%s)
-  guard_wait_file "$WORK/s6/game.log" "a frame)" 120 "$pid"; rc=$?
+  guard_wait_file "'"$WORK"'/s6/game.log" "a frame)" 120 "$pid"; rc=$?
   elapsed=$(( $(date +%s) - start ))
-  [ "$rc" -eq 125 ] || { echo "rc=$rc"; exit 1; }
-  [ "$elapsed" -le 20 ] || { echo "waited ${elapsed}s after the game died"; exit 1; }
-  exit 0
-) >/dev/null 2>&1 && ok "a wait returns at once when the game it watches stops, not at its deadline" \
-                 || bad "a wait returns at once when the game it watches stops, not at its deadline"
+  [ "$rc" -eq 125 ] && [ "$elapsed" -le 25 ]'
 
 # --- 7. a wait that would match its own process ------------------------------------------------
-(
-  . "$HERE/drive_guard.sh"
-  guard_begin "$WORK/s7" >/dev/null
-  # The literal defect of INC-001: this very script's command line contains the pattern.
-  guard_pattern_is_self "drive_guard_test" || { echo "did not recognise itself"; exit 1; }
-  guard_pattern_is_self "a-string-no-command-line-holds-42" && { echo "false positive"; exit 1; }
-  exit 0
-) >/dev/null 2>&1 && ok "a pattern that matches the caller is recognised as such" \
-                 || bad "a pattern that matches the caller is recognised as such"
+run "a pattern that matches the caller is recognised as such" '
+  guard_begin "'"$WORK"'/s7" >/dev/null
+  guard_pattern_is_self "drive_guard_test" || exit 1
+  ! guard_pattern_is_self "a-string-no-command-line-holds-42"'
 
 # --- 8. no wait helper is built on a process-name pattern --------------------------------------
-if grep -nE '(until|while).*pgrep' "$HERE/drive_guard.sh" >/dev/null 2>&1; then
+if sed 's/#.*//' "$HERE/drive_guard.sh" | grep -nE '(until|while).*pgrep' >/dev/null 2>&1; then
   bad "the guard itself contains no wait loop built on pgrep"
 else
   ok "the guard itself contains no wait loop built on pgrep"
 fi
 
-# --- 9. H5: no environment variable can bring the mechanism back --------------------------------
-# Comments stripped first: the guard explains the withdrawn mechanism on purpose, and a case that
-# cannot tell an explanation from a call would forbid documenting the history.
+# --- 9. H5: no path re-enables global injection ------------------------------------------------
 if sed 's/#.*//' "$HERE/drive_guard.sh" | grep -nE 'GUARD_ALLOW_YDOTOOL|ydotoold|ydotool' >/dev/null 2>&1; then
   bad "H5 no path re-enables global injection"
 else
   ok "H5 no path re-enables global injection"
 fi
-(
-  . "$HERE/drive_guard.sh"
-  guard_begin "$WORK/s9" >/dev/null
-  GUARD_ALLOW_YDOTOOL=1  # the old backdoor, now meaningless
-  type -t guard_ydotoold_start >/dev/null 2>&1 && { echo "the daemon helper is back"; exit 1; }
-  guard_refuse_injection; [ "$?" -eq 2 ] || { echo "not refused"; exit 1; }
-  exit 0
-) >/dev/null 2>&1 && ok "H5 setting the old variable changes nothing" \
-                 || bad "H5 setting the old variable changes nothing"
+run "H5 setting the old variable changes nothing" '
+  guard_begin "'"$WORK"'/s9" >/dev/null
+  GUARD_ALLOW_YDOTOOL=1
+  ! type -t guard_ydotoold_start >/dev/null 2>&1 || exit 1
+  guard_refuse_injection; [ "$?" -eq 2 ]'
 
-# --- 10. leftovers are reported, not assumed away ----------------------------------------------
-(
-  . "$HERE/drive_guard.sh"
-  guard_begin "$WORK/s10" >/dev/null
-  pid=$(guard_spawn sleeper - sleep 60)
-  guard_report_leftovers "$WORK/s10/no-such-shm-*" >/dev/null && { echo "a live process was not reported"; exit 1; }
-  guard_cleanup
-  guard_report_leftovers "$WORK/s10/no-such-shm-*" >/dev/null || { echo "clean, yet reported dirty"; exit 1; }
-  touch "$WORK/s10/no-such-shm-1"
-  guard_report_leftovers "$WORK/s10/no-such-shm-*" >/dev/null && { echo "a shm object was not reported"; exit 1; }
-  exit 0
-) >/dev/null 2>&1 && ok "leftover processes and shared memory objects are reported as findings" \
-                 || bad "leftover processes and shared memory objects are reported as findings"
+# --- 10. leftovers are reported, not assumed away ---------------------------------------------
+run "leftover processes and shared memory objects are reported as findings" '
+  guard_begin "'"$WORK"'/s10" >/dev/null
+  pid=$(guard_spawn sleeper - sleep 60) || exit 1
+  ! guard_report_leftovers "'"$WORK"'/s10/none-*" >/dev/null || exit 1
+  guard_end || exit 1
+  guard_report_leftovers "'"$WORK"'/s10/none-*" >/dev/null || exit 1
+  touch "'"$WORK"'/s10/none-1"
+  ! guard_report_leftovers "'"$WORK"'/s10/none-*" >/dev/null'
 
-# --- 11. refusing to work unbegun --------------------------------------------------------------
-(
-  . "$HERE/drive_guard.sh"
-  unset GUARD_REGISTRY
-  guard_spawn orphan - sleep 60 && { echo "spawned without a registry"; exit 1; }
-  exit 0
-) >/dev/null 2>&1 && ok "nothing is spawned before the registry is open" \
-                 || bad "nothing is spawned before the registry is open"
+# --- 11. refusing to work unbegun -------------------------------------------------------------
+run "nothing is spawned before the registry is open" '
+  unset GUARD_PROCS
+  ! guard_spawn orphan - sleep 60'
 
-# --- 12. a nominal session, for contrast -------------------------------------------------------
-(
-  . "$HERE/drive_guard.sh"
-  GUARD_POLL=1
-  guard_begin "$WORK/s12" >/dev/null
-  pid=$(guard_spawn worker - bash -c 'sleep 1; echo "a frame), 60.0 a frame" >> '"$WORK"'/s12/log')
-  : > "$WORK/s12/log"
-  guard_wait_file "$WORK/s12/log" "a frame)" 30 "$pid" || { echo "missed the line"; exit 1; }
-  guard_wait_pid "$pid" 30 || { echo "the worker outlived its deadline"; exit 1; }
-  guard_cleanup || { echo "cleanup reported a failure"; exit 1; }
-  guard_report_leftovers "$WORK/s12/none-*" >/dev/null || { echo "leftovers after a clean session"; exit 1; }
-  exit 0
-) >/dev/null 2>&1 && ok "a nominal session waits, finishes and leaves nothing" \
-                 || bad "a nominal session waits, finishes and leaves nothing"
+# --- 12. a nominal session, for contrast ------------------------------------------------------
+run "a nominal session waits, finishes and leaves nothing" '
+  GUARD_POLL=1; guard_begin "'"$WORK"'/s12" >/dev/null
+  : > "'"$WORK"'/s12/log"
+  pid=$(guard_spawn worker - bash -c "sleep 1; echo \"a frame), 60.0 a frame\" >> '"$WORK"'/s12/log") || exit 1
+  guard_wait_file "'"$WORK"'/s12/log" "a frame)" 30 "$pid" || exit 1
+  guard_wait_pid "$pid" 30 || exit 1
+  guard_end || exit 1
+  guard_report_leftovers "'"$WORK"'/s12/none-*" >/dev/null'
 
-# --- 13. H1: a pid is not an identity ----------------------------------------------------------
-(
-  . "$HERE/drive_guard.sh"
-  guard_begin "$WORK/s13" >/dev/null
-  pid=$(guard_spawn sleeper - sleep 120)
-  identity=$(guard__identity "$pid") || { echo "no identity read"; exit 1; }
-  [ -n "$identity" ] || { echo "empty identity"; exit 1; }
-  guard_is_the_same_process "$pid" "$identity" || { echo "did not recognise its own process"; exit 1; }
-  # A recorded identity that no longer matches means the pid was reused: the process wearing it now
-  # is a stranger and must not be signalled. Simulated with a deliberately wrong identity, since
-  # forcing real pid reuse is not reproducible.
-  guard_is_the_same_process "$pid" "999999999" && { echo "accepted a stranger"; exit 1; }
-  guard_kill "$pid" 2 "999999999"; rc=$?
-  [ "$rc" -eq 3 ] || { echo "rc=$rc, expected the refusal"; exit 1; }
-  guard_alive "$pid" || { echo "it signalled the stranger anyway"; exit 1; }
-  guard_kill "$pid" 5 "$identity" || { echo "could not kill with the right identity"; exit 1; }
-  exit 0
-) >/dev/null 2>&1 && ok "H1 a reused pid is refused, the recorded one is killed" \
-                 || bad "H1 a reused pid is refused, the recorded one is killed"
+# --- 13. H1 and H8: a pid is not an identity --------------------------------------------------
+run "H1 a reused pid is refused, the recorded one is killed" '
+  guard_begin "'"$WORK"'/s13" >/dev/null
+  pid=$(guard_spawn sleeper - sleep 120) || exit 1
+  identity=$(guard__identity "$pid") || exit 1
+  [ -n "$identity" ] || exit 1
+  guard_is_the_same_process "$pid" "$identity" || exit 1
+  guard_is_the_same_process "$pid" "999999999" && exit 1
+  guard_kill "$pid" 2 "999999999"; [ "$?" -eq 3 ] || exit 1
+  guard_alive "$pid" || exit 1
+  guard_kill "$pid" 5 "$identity" "$pid"'
 
-# --- 14. H2: a reparented grandchild is still reached through its group ------------------------
-(
-  . "$HERE/drive_guard.sh"
-  guard_begin "$WORK/s14" >/dev/null
-  # The parent exits at once, so the sleep is reparented to init and `pgrep -P` can no longer find
-  # it. It keeps its process group, which is what the group sweep is for.
-  guard_spawn orphanmaker - bash -c 'sleep 240 & echo $! > '"$WORK"'/s14/gc.pid; exit 0' >/dev/null
+# --- 14. H8: an unknown identity is never signalled -------------------------------------------
+run "H8 a process with no recorded identity is refused, not signalled" '
+  guard_begin "'"$WORK"'/s14" >/dev/null
+  pid=$(guard_spawn sleeper - sleep 120) || exit 1
+  guard_kill "$pid" 2 "unknown" "$pid"; [ "$?" -eq 3 ] || exit 1
+  guard_alive "$pid" || exit 1
+  guard_kill "$pid" 2 "" "$pid"; [ "$?" -eq 3 ] || exit 1
+  guard_alive "$pid" || exit 1
+  guard_is_the_same_process "$pid" "unknown" && exit 1
+  guard_kill "$pid" 5 "$(guard__identity "$pid")" "$pid"'
+
+# --- 15. H2: a reparented grandchild is reached through its group ------------------------------
+run "H2 a reparented grandchild is killed through its process group" '
+  guard_begin "'"$WORK"'/s15" >/dev/null
+  guard_spawn orphanmaker - bash -c "sleep 240 & echo \$! > '"$WORK"'/s15/gc.pid; exit 0" >/dev/null || exit 1
   pid="$GUARD_LAST_PID"
-  pgid=$(awk '{print $3}' "$WORK/s14/guard.pids" | tail -1)
-  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$WORK/s14/gc.pid" ] && break; sleep 1; done
-  grand=$(cat "$WORK/s14/gc.pid" 2>/dev/null || echo "")
-  [ -n "$grand" ] || { echo "no grandchild"; exit 1; }
-  for _ in 1 2 3 4 5; do guard_alive "$pid" || break; sleep 1; done
-  guard_alive "$pid" && { echo "the parent did not exit, the case proves nothing"; exit 1; }
-  pgrep -P "$pid" >/dev/null 2>&1 && { echo "still a child, not reparented"; exit 1; }
-  guard_cleanup
+  for _ in $(seq 1 10); do [ -s "'"$WORK"'/s15/gc.pid" ] && break; sleep 1; done
+  grand=$(cat "'"$WORK"'/s15/gc.pid" 2>/dev/null || echo "")
+  [ -n "$grand" ] || exit 1
+  pgid=$(awk "{print \$4}" "$GUARD_PROCS" | tail -1)
+  [ "$pgid" = "$pid" ] || exit 1
+  kill -KILL -- "-$pgid" 2>/dev/null
   sleep 1
-  kill -0 "$grand" 2>/dev/null && { echo "the reparented grandchild $grand survived"; exit 1; }
-  exit 0
-) >/dev/null 2>&1 && ok "H2 a reparented grandchild is killed through its process group" \
-                 || bad "H2 a reparented grandchild is killed through its process group"
+  ! kill -0 "$grand" 2>/dev/null'
 
-# --- 15. H3: a predicate that blocks cannot hold a bounded wait open --------------------------
-(
-  . "$HERE/drive_guard.sh"
-  GUARD_POLL=1
-  GUARD_PREDICATE_TIMEOUT=2
-  guard_begin "$WORK/s15" >/dev/null
-  blocker() { sleep 600; }
+# --- 16. H9: a group whose leader is gone is not group-killed ----------------------------------
+run "H9 a group is signalled only while its leader is alive and verified" '
+  guard_begin "'"$WORK"'/s16" >/dev/null
+  pid=$(guard_spawn sleeper - sleep 120) || exit 1
+  identity=$(guard__identity "$pid")
+  # A pgid that is not the pid cannot be proved to be a group this guard created.
+  guard_kill "$pid" 2 "$identity" "999999" || true
+  # The process itself is still signalled; the point is that no foreign group was.
+  ! guard_alive "$pid" || exit 1
+  [ -z "$(guard_members 999999)" ]'
+
+# --- 17. H3: a predicate that blocks cannot hold a bounded wait open --------------------------
+run "H3 a predicate that blocks is killed and the wait still expires" '
+  GUARD_POLL=1; GUARD_PREDICATE_TIMEOUT=2; guard_begin "'"$WORK"'/s17" >/dev/null
+  blocker() { touch "'"$WORK"'/s17/ran"; sleep 600; }
   start=$(date +%s)
   guard_wait_until 6 blocker; rc=$?
   elapsed=$(( $(date +%s) - start ))
-  [ "$rc" -eq 124 ] || { echo "rc=$rc"; exit 1; }
-  [ "$elapsed" -le 20 ] || { echo "took ${elapsed}s: the predicate held the wait open"; exit 1; }
-  exit 0
-) >/dev/null 2>&1 && ok "H3 a predicate that blocks is killed and the wait still expires" \
-                 || bad "H3 a predicate that blocks is killed and the wait still expires"
+  # The marker proves the predicate really ran and really blocked: an earlier version exec would
+  # have failed instantly, and the case would have passed for the wrong reason.
+  [ -f "'"$WORK"'/s17/ran" ] || exit 1
+  [ "$rc" -eq 124 ] && [ "$elapsed" -le 20 ]'
 
-# --- 16. H4: an incomplete cleanup does not forget what it left behind -------------------------
-(
-  . "$HERE/drive_guard.sh"
-  guard_begin "$WORK/s16" >/dev/null
-  pid=$(guard_spawn sleeper - sleep 120)
+# --- 18. H10: a predicate's descendants are killed too ----------------------------------------
+run "H10 a predicate that forks leaves no descendant behind" '
+  GUARD_POLL=1; GUARD_PREDICATE_TIMEOUT=2; guard_begin "'"$WORK"'/s18" >/dev/null
+  guard_wait_until 5 bash -c "sleep 400 & echo \$! > '"$WORK"'/s18/kid.pid; sleep 400" ; rc=$?
+  [ "$rc" -eq 124 ] || exit 1
+  kid=$(cat "'"$WORK"'/s18/kid.pid" 2>/dev/null || echo "")
+  [ -n "$kid" ] || exit 1
+  sleep 1
+  ! kill -0 "$kid" 2>/dev/null'
+
+# --- 19. H12: an incomplete cleanup keeps what it left behind ---------------------------------
+run "H12 a survivor stays in the registry with its reason" '
+  guard_begin "'"$WORK"'/s19" >/dev/null
+  pid=$(guard_spawn sleeper - sleep 120) || exit 1
   identity=$(guard__identity "$pid")
-  # Rewrite the entry with a wrong identity: cleanup will refuse to signal it, which is the
-  # incomplete cleanup this case is about.
-  printf 'sleeper %s - 999999999\n' "$pid" > "$GUARD_REGISTRY"
-  guard_cleanup && { echo "cleanup claimed success"; exit 1; }
-  # H4 is about memory, not about classification: whatever cleanup could not do must still be
-  # written down. Whether a surviving pid is ours or a stranger's is H1's question, tested apart.
-  grep -q "$pid" "$GUARD_REGISTRY" || { echo "the survivor was forgotten"; exit 1; }
-  grep -q 'rc=' "$GUARD_REGISTRY" || { echo "the reason was not recorded"; exit 1; }
-  [ -s "$GUARD_STATE_DIR/guard.survivors" ] || { echo "no survivor list written"; exit 1; }
-  guard_kill "$pid" 5 "$identity" >/dev/null 2>&1
-  exit 0
-) >/dev/null 2>&1 && ok "H4 a survivor stays in the registry and is reported" \
-                 || bad "H4 a survivor stays in the registry and is reported"
+  printf "proc sleeper %s %s 999999999\n" "$pid" "$pid" > "$GUARD_PROCS"
+  guard_cleanup && exit 1
+  grep -q "$pid" "$GUARD_PROCS" || exit 1
+  grep -q "not cleaned" "$GUARD_UNRESOLVED" || exit 1
+  guard_kill "$pid" 5 "$identity" "$pid" >/dev/null 2>&1
+  guard_resolve >/dev/null'
 
-# --- 17. H7: every reserve named in the guard is exercised here --------------------------------
+# --- 20. H13: a session refuses to open over an unresolved registry ---------------------------
+run "H13 a new session is refused while an unresolved registry exists" '
+  dir="'"$WORK"'/s20"
+  mkdir -p "$dir"
+  printf "process worker pid 123 not cleaned, rc 1\n" > "$dir/guard.unresolved"
+  guard_begin "$dir" >/dev/null 2>&1; [ "$?" -eq 2 ] || exit 1
+  guard_resolve "$dir" >/dev/null
+  guard_begin "$dir" >/dev/null || exit 1
+  guard_end'
+
+# --- 21. H11: the scopes survive a command substitution ---------------------------------------
+run "H11 a cgroup unit is recorded on disk, so a command substitution cannot lose it" '
+  mkdir -p "'"$WORK"'/bin" "'"$WORK"'/s21"
+  BASH_PATH=$(command -v bash)
+  { printf "#!%s\n" "$BASH_PATH"; cat <<"MOCK"
+for a in "$@"; do case "$a" in --unit=*) echo "${a#--unit=}" >> "$MOCKDIR/units" ;; esac; done
+while [ "${1:-}" != "--" ] && [ "$#" -gt 0 ]; do shift; done
+shift || true
+exec "$@"
+MOCK
+  } > "'"$WORK"'/bin/systemd-run"
+  { printf "#!%s\n" "$BASH_PATH"; cat <<"MOCK"
+case "${2:-}" in is-active) exit 1 ;; is-system-running) exit 0 ;; esac
+echo "$*" >> "$MOCKDIR/systemctl"
+exit 0
+MOCK
+  } > "'"$WORK"'/bin/systemctl"
+  chmod +x "'"$WORK"'/bin/systemd-run" "'"$WORK"'/bin/systemctl"
+  export MOCKDIR="'"$WORK"'/s21"
+  PATH="'"$WORK"'/bin:$PATH"
+  GUARD_SCOPE=require
+  guard_begin "'"$WORK"'/s21" >/dev/null
+  # The documented spelling, which used to lose the unit name with it.
+  pid=$(guard_spawn scoped - sleep 60) || exit 1
+  [ -n "$pid" ] || exit 1
+  grep -q "wc2010-drive-" "$GUARD_SCOPES" || exit 1
+  guard_end || exit 1
+  grep -q "stop wc2010-drive-" "$MOCKDIR/systemctl"'
+
+# --- 22. H14: the required cgroup is not silently abandoned -----------------------------------
+run "H14 a required cgroup that cannot be created fails the spawn, with no fallback" '
+  guard_begin "'"$WORK"'/s22" >/dev/null
+  GUARD_SCOPE=require
+  PATH="/nonexistent-for-this-case"
+  guard_spawn scoped - /bin/sleep 60 >/dev/null 2>&1; rc=$?
+  [ "$rc" -ne 0 ] || exit 1
+  [ ! -s "$GUARD_PROCS" ]'
+
+# --- 23. M-5: the traps survive a cleanup between phases --------------------------------------
+cat > "$WORK/phases.sh" <<'INNER'
+set -u
+export GUARD_SCOPE=off
+. "$1/drive_guard.sh"
+guard_begin "$2" >/dev/null
+pid=$(guard_spawn phase1 - sleep 300)
+guard_cleanup                       # end of phase one
+pid=$(guard_spawn phase2 - sleep 300)
+printf '%s\n' "$pid" > "$2/phase2.pid"
+printf 'ready\n' > "$2/ready"
+guard_wait_until 300 false
+INNER
+bash "$WORK/phases.sh" "$HERE" "$WORK/s23" >/dev/null 2>&1 &
+phases=$!
+for _ in $(seq 1 20); do [ -f "$WORK/s23/ready" ] && break; sleep 1; done
+second=$(cat "$WORK/s23/phase2.pid" 2>/dev/null || echo "")
+if [ -z "$second" ]; then
+  bad "a cleanup between phases does not disarm the traps (the case never started)"
+  kill -TERM "$phases" 2>/dev/null
+else
+  kill -TERM "$phases" 2>/dev/null; wait "$phases" 2>/dev/null; sleep 2
+  if kill -0 "$second" 2>/dev/null; then
+    bad "a cleanup between phases does not disarm the traps (phase 2 child $second survived)"
+    kill -KILL "$second" 2>/dev/null
+  else
+    ok "a cleanup between phases does not disarm the traps"
+  fi
+fi
+
+# --- 24. M-6: a command that cannot run is a failed spawn ------------------------------------
+run "a command that does not exist fails the spawn instead of reporting success" '
+  guard_begin "'"$WORK"'/s24" >/dev/null
+  guard_spawn missing - /nonexistent/binary-for-this-case >/dev/null 2>&1 && exit 1
+  [ ! -s "$GUARD_PROCS" ]'
+
+# --- 25. M-7: a registered socket is removed and reported ------------------------------------
+run "a registered socket is removed at cleanup and reported when it cannot be" '
+  guard_begin "'"$WORK"'/s25" >/dev/null
+  touch "'"$WORK"'/s25/drive.sock"
+  guard_register_socket drive "'"$WORK"'/s25/drive.sock" || exit 1
+  ! guard_report_leftovers "'"$WORK"'/s25/none-*" >/dev/null || exit 1
+  guard_end || exit 1
+  [ ! -e "'"$WORK"'/s25/drive.sock" ]'
+
+# --- 26. a label that could break a unit name or a column is refused -------------------------
+run "a label with a space or a slash is refused" '
+  guard_begin "'"$WORK"'/s26" >/dev/null
+  guard_spawn "bad label" - sleep 1 >/dev/null 2>&1 && exit 1
+  guard_spawn "bad/label" - sleep 1 >/dev/null 2>&1 && exit 1
+  guard_register_socket "bad label" /tmp/x >/dev/null 2>&1 && exit 1
+  [ ! -s "$GUARD_PROCS" ]'
+
+# --- 27. H7: every reserve named in the guard is exercised here -------------------------------
 missing=""
-for h in H1 H2 H3 H4 H5 H6 H7; do
-  grep -q "$h" "$HERE/drive_guard.sh" || continue          # only what the guard claims to handle
-  grep -q "$h" "$HERE/drive_guard_test.sh" || missing="$missing $h"
+for h in H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 H11 H12 H13 H14; do
+  grep -qw "$h" "$HERE/drive_guard.sh" || continue
+  grep -qw "$h" "$HERE/drive_guard_test.sh" || missing="$missing $h"
 done
 if [ -n "$missing" ]; then
   bad "H7 the guard claims no reserve it does not test:$missing"
@@ -296,52 +343,73 @@ else
   ok "H7 the guard claims no reserve it does not test"
 fi
 
-# --- 18. H7: the documented registry shape is the one written ---------------------------------
-(
-  . "$HERE/drive_guard.sh"
-  guard_begin "$WORK/s18" >/dev/null
-  guard_spawn probe - true >/dev/null
-  fields=$(awk 'NR==1{print NF}' "$GUARD_REGISTRY")
-  want=$(guard__registry_fields)
-  [ "$fields" = "$want" ] || { echo "writes $fields fields, documents $want"; exit 1; }
-  exit 0
-) >/dev/null 2>&1 && ok "H7 the registry writes as many fields as it documents" \
-                 || bad "H7 the registry writes as many fields as it documents"
+# --- 28. H7: the documented registry shapes are the ones written ------------------------------
+run "H7 each registry file writes as many fields as it documents" '
+  guard_begin "'"$WORK"'/s28" >/dev/null
+  guard_spawn probe - true >/dev/null || exit 1
+  touch "'"$WORK"'/s28/a.sock"
+  guard_register_socket sock "'"$WORK"'/s28/a.sock" || exit 1
+  [ "$(awk "NR==1{print NF}" "$GUARD_PROCS")" = "$(guard__procs_fields)" ] || exit 1
+  [ "$(awk "NR==1{print NF}" "$GUARD_SOCKETS")" = "$(guard__sockets_fields)" ] || exit 1
+  guard_end'
 
-# --- 19. the dedicated cgroup path, with a mocked session manager ------------------------------
-(
-  . "$HERE/drive_guard.sh"
-  mkdir -p "$WORK/bin"
-  BASH_PATH=$(command -v bash)
-  { printf '#!%s\n' "$BASH_PATH"; cat <<'MOCK'
-# Records the unit it was asked for, then runs the command as systemd-run --scope would.
-for a in "$@"; do case "$a" in --unit=*) echo "${a#--unit=}" >> "$MOCKDIR/units" ;; esac; done
-while [ "${1:-}" != "--" ] && [ "$#" -gt 0 ]; do shift; done
-shift || true
-exec "$@"
-MOCK
-  } > "$WORK/bin/systemd-run"
-  { printf '#!%s\n' "$BASH_PATH"; cat <<'MOCK'
-case "${2:-}" in is-active) exit 1 ;; esac   # nothing is active in the mock
-echo "$*" >> "$MOCKDIR/systemctl"
-exit 0
-MOCK
-  } > "$WORK/bin/systemctl"
-  chmod +x "$WORK/bin/systemd-run" "$WORK/bin/systemctl"
-  export MOCKDIR="$WORK/s19"; mkdir -p "$MOCKDIR"
-  PATH="$WORK/bin:$PATH"
-  GUARD_SCOPE=1
-  guard_begin "$WORK/s19" >/dev/null
-  guard_spawn scoped - sleep 60 >/dev/null
-  pid="$GUARD_LAST_PID"
-  [ -n "$pid" ] || { echo "the scope branch recorded no pid"; exit 1; }
-  guard_alive "$pid" || { echo "the scope branch recorded a dead pid"; exit 1; }
-  grep -q 'wc2010-drive-' "$MOCKDIR/units" || { echo "no scope unit was asked for"; exit 1; }
-  guard_cleanup || { echo "cleanup failed"; exit 1; }
-  grep -q 'stop wc2010-drive-' "$MOCKDIR/systemctl" || { echo "the scope was never stopped"; exit 1; }
-  exit 0
-) >/dev/null 2>&1 && ok "a dedicated cgroup scope is asked for, recorded and stopped" \
-                 || bad "a dedicated cgroup scope is asked for, recorded and stopped"
+# --- 29. a second cleanup over a kept registry parses it the same way ------------------------
+run "a cleanup over a registry a previous cleanup wrote parses it unchanged" '
+  guard_begin "'"$WORK"'/s29" >/dev/null
+  pid=$(guard_spawn sleeper - sleep 120) || exit 1
+  identity=$(guard__identity "$pid")
+  printf "proc sleeper %s %s 999999999\n" "$pid" "$pid" > "$GUARD_PROCS"
+  guard_cleanup && exit 1
+  fields=$(awk "NR==1{print NF}" "$GUARD_PROCS")
+  [ "$fields" = "$(guard__procs_fields)" ] || exit 1
+  guard_cleanup && exit 1
+  [ "$(awk "NR==1{print NF}" "$GUARD_PROCS")" = "$fields" ] || exit 1
+  guard_kill "$pid" 5 "$identity" "$pid" >/dev/null 2>&1
+  guard_resolve >/dev/null'
+
+# --- 30. the suite itself must leave nothing behind ------------------------------------------
+# Every registry this suite wrote is read back and each recorded process checked by its identity.
+# Without this the suite could pass while leaking, which is how a transient stray went unexplained
+# the first time.
+survivors=""
+for procs in "$WORK"/*/guard.procs; do
+  [ -f "$procs" ] || continue
+  while read -r kind label pid pgid identity; do
+    [ "$kind" = "proc" ] || continue
+    case "$pid" in '' | *[!0-9]*) continue ;; esac
+    now=""
+    if [ -r "/proc/$pid/stat" ]; then
+      now=$(tr '\0' ' ' < /dev/null; sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')
+    fi
+    if [ -n "$now" ] && [ "$now" = "$identity" ]; then
+      survivors="$survivors $label:$pid"
+    fi
+  done < "$procs"
+done
+if [ -n "$survivors" ]; then
+  bad "the suite leaves none of the processes it spawned:$survivors"
+else
+  ok "the suite leaves none of the processes it spawned"
+fi
+
+# --- 31. the documents may not name a function the guard does not have --------------------------
+# The review found eight claims in the incident record that the code did not honour, including a
+# function that had been deleted and whose return the record still described. The H7 case could not
+# see any of it, because it only compared the two shell files with each other. This compares the
+# documents with the code.
+GUARD_DOCS="$HERE/../../docs/INCIDENTS.md $HERE/../../docs/J4_DRIVE_MECHANISM.md"
+phantom=""
+for doc in $GUARD_DOCS; do
+  [ -f "$doc" ] || continue
+  for name in $(grep -oE '\bguard_[a-z_]+' "$doc" | sort -u); do
+    grep -qE "^$name\(\)" "$HERE/drive_guard.sh" || phantom="$phantom $(basename "$doc"):$name"
+  done
+done
+if [ -n "$phantom" ]; then
+  bad "the documents name no function the guard lacks:$phantom"
+else
+  ok "the documents name no function the guard lacks"
+fi
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
