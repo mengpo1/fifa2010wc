@@ -3375,3 +3375,77 @@ tampon du titre. Ce tampon existe donc en mémoire invitée, **déjà rempli de 
 tout envoi au GPU. Le localiser est un balayage borné de la mémoire invitée à la recherche de
 longues suites de ce motif : cela nomme les tableaux source, et la sonde peut ensuite surveiller
 qui y écrit. Aucune régénération, une seule réédition de liens.
+
+## 42. La contamination prise en flagrant délit : une graine de 720 NaN, puis la saturation
+
+Run `j408-plane-061517Z`, 416 à 464 fenêtres d'une seconde couvrant le lanceur, les menus, un écran
+de personnages et un match.
+
+### 42.1 Les NaN sont strictement liés au rendu articulé
+
+| | Secondes | Écritures dans `c96-127` | Dont non finies |
+|---|---|---|---|
+| **Sans** aucun dessin à indexation dynamique | 211 | 1 896 960 | **0** |
+| **Avec** des dessins à indexation dynamique | 253 | 432 393 888 | 414 612 588 (95,9 %) |
+
+Zéro sur 1,9 million d'un côté, 95,9 % sur 432 millions de l'autre. La corrélation ne laisse pas de
+place au hasard : **les écritures qui accompagnent la géométrie articulée sont les écritures de
+NaN**.
+
+### 42.2 Et la bande est saine quand le rendu articulé commence
+
+| Seconde | `c64-95` NaN/écrites | `c96-127` | `c128-159` | Dessins articulés/trame |
+|---|---|---|---|---|
+| 05:41:20 | 0 / 3 840 | 0 / 3 840 | 0 / 3 840 | 0 |
+| **05:41:21** | **720 / 369 792** | 0 / 320 064 | 0 / 18 176 | 1 599 |
+| 05:41:22 | 1 080 / 411 840 | 0 / 356 160 | 0 / 19 200 | 1 599 |
+| 05:41:23 | 158 132 / 568 784 | 114 272 / 436 784 | 89 956 / 101 952 | 1 721 |
+| 05:41:24 | 267 480 / 766 560 | 193 200 / 568 800 | 152 640 / 160 320 | 1 705 |
+| 05:41:25 et après | ~267 000 / ~700 000 | ~190 000 / ~515 000 | ~152 000 / ~160 000 | ~1 680 |
+
+Le volume d'écritures est multiplié par **cent** à 05:41:21 — l'envoi des matrices de peau qui
+démarre — et pendant **deux secondes** la géométrie articulée est dessinée avec un bloc de
+constantes **entièrement sain**. Les premiers NaN sont **720 sur 369 792**, soit **0,2 %**, dans la
+seule région `c64-95`. Puis 0,3 %. Puis 28 %. Puis saturation.
+
+### 42.3 Ce que cette forme établit, et ce qu'elle élimine
+
+**Ce n'est pas un remplissage.** Un remplissage délibéré poserait son motif d'un coup, au moment de
+l'allocation ou de l'initialisation. Ici la bande est **finie** quand le rendu articulé commence, et
+elle se dégrade sur deux à trois secondes à partir d'une graine de 0,2 %.
+
+| Lecture | État |
+|---|---|
+| Marqueur « non renseigné » écrit exprès, jamais écrasé | **écartée** : la bande est finie pendant deux secondes de rendu articulé |
+| Tableau jamais initialisé | **écartée** : il est initialisé, et correctement |
+| Un NaN créé une fois, puis **propagé par une étape qui accumule** d'une trame à la suivante | **la seule compatible** avec une croissance de 0,2 % à 95 % en trois secondes |
+
+Une croissance progressive à partir d'une graine minuscule est la signature d'une boucle de
+rétroaction : un NaN entre dans une matrice, cette matrice sert à calculer la suivante, et la
+contamination se répand jusqu'à saturer. C'est aussi pourquoi la charge reste **canonique** : un
+NaN propagé conserve sa mantisse, et seul `vnmsubfp` lui retourne le signe.
+
+### 42.4 Une prédiction falsifiable, à vérifier d'un coup d'œil
+
+Si la contamination met deux à trois secondes à saturer, alors **au tout début d'un match les
+joueurs devraient être visibles pendant environ deux secondes, puis disparaître.** Le porteur a déjà
+rapporté avoir vu le ballon partir pour la passe d'engagement ; la question est maintenant précise
+et ne demande aucune mesure : **voit-on les joueurs dans les premières secondes, avant qu'ils ne
+s'effacent ?**
+
+Une réponse positive confirmerait le mécanisme de bout en bout. Une réponse négative le mettrait en
+difficulté, et il faudrait alors expliquer pourquoi deux secondes de constantes saines ne
+produisent rien de visible.
+
+### 42.5 Ce qu'il reste à trouver, et où chercher
+
+La **graine**. 720 NaN dans une seconde, dans `c64-95` seulement, au moment où l'envoi des matrices
+démarre. Ce qui précède immédiatement cet instant est le candidat : la première passe de calcul des
+matrices de peau. `sub_826C13E8` est disculpée (§41), donc ce n'est pas le chemin géométrique
+qu'elle sert.
+
+Un mécanisme reste à écarter ou à retenir, et il est bon marché à tester : **une division par un
+écart de temps nul**. `0 / 0` rend exactement le NaN canonique **sans aucun infini**, ce qui est le
+seul profil compatible avec les 8,45 millions de NaN et les zéro infinis mesurés. Et ce projet a
+déjà touché à l'horloge invitée (correctif 0012). Si deux lectures consécutives de l'horloge rendent
+la même valeur, l'écart vaut zéro, et une animation qui divise par cet écart produit la graine.
