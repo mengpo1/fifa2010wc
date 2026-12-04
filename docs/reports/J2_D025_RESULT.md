@@ -4003,3 +4003,84 @@ moitié du chemin, **placer un compteur dans la classe de base ne mesure rien**.
 instruments qui ont donné des résultats solides — 0030, 0032, 0033, 0034 — sont tous dans
 `WriteRegister`, qui n'est pas virtuelle. Ce n'était pas un choix éclairé de ma part ; c'est une
 chance que je transforme en règle.
+
+## 51. La corruption est dans les données du titre, en amont de l'émission
+
+Runs `j409-candidates-*` et `j409-device3-083336Z`, septième et huitième passes de la sonde privée.
+C'est le premier résultat de cette enquête qui situe la corruption **dans la mémoire du jeu** et non
+dans ce que le GPU en reçoit.
+
+### 51.1 Comment la candidate a été choisie : par la mesure, non par la conjecture
+
+La recherche statique du §47.4 avait nommé 45 fonctions insérant l'immédiat `0x4000`, et je l'avais
+consignée comme une **conjecture sans valeur de preuve**. La sonde les a toutes comptées, et le
+débit a tranché :
+
+| Fonction | Appels par seconde, scène articulée |
+|---|---|
+| **`sub_82739C48`** | **2 640 à 7 680** |
+| `sub_828F20C0` | ~200 |
+| les 43 autres | 0 à 6 |
+
+Trois ordres de grandeur d'écart. La conjecture a servi à **produire un ensemble** ; c'est la mesure
+qui a désigné.
+
+### 51.2 Ce que fait cette fonction
+
+`sub_82739C48(r3, r4)` reçoit un pointeur de structure et un masque de drapeaux, lit des champs aux
+offsets 11 992, 12 868 et 12 872, puis assemble des paquets : la forme d'une **vidange d'état** de
+device. Les constantes qu'elle émet ne sont donc pas dans un argument — elles vivent dans cette
+structure, ce qui transforme la question en une question mesurable.
+
+### 51.3 La mesure, par échantillonnage borné
+
+Un seul balayage par seconde, sur une fenêtre de **16 Kio** depuis le pointeur, comptant les formes
+et rien d'autre : aucune valeur journalisée, aucune écriture, le corps réel exécuté sur tous les
+chemins. À vingt mille appels par seconde, scruter chaque appel coûterait des centaines de
+mégaoctets de lecture pour rien.
+
+| | Lanceur | Scène articulée |
+|---|---|---|
+| Pointeur | `0xb94c0680` | `0xb94c0680`, le même |
+| **NaN** sur 4 096 mots | **13** | **652, 648, 137** |
+| Infinis | 0 | **0** |
+| Zéros | 3 065 | 2 006 à 2 058 |
+| Finis | 1 018 | 1 432 à 1 901 |
+| Appels par seconde | 233 à 244 | **18 066 à 21 751** |
+
+Les treize NaN du lanceur sont reproduits à l'identique sur vingt-huit relevés consécutifs, alors
+que le bloc de constantes du GPU en contient **zéro** à ce moment : ce sont des champs que la
+vidange n'émet pas, ou des sentinelles. Dans la scène articulée le compte passe à **plusieurs
+centaines**, et il **varie** d'un relevé à l'autre, ce qu'on attend d'une structure réécrite à
+chaque trame.
+
+### 51.4 Ce que cela établit
+
+**La structure d'état du titre porte déjà les NaN.** `sub_82739C48` ne les fabrique pas : elle
+transmet ce qu'elle a reçu. Le producteur est donc **en amont d'elle**, dans le code invité qui
+remplit cette structure.
+
+Et toujours **aucun infini**, nulle part : ni dans les constantes du GPU (§39), ni dans la
+structure du titre. Le NaN est créé canonique, et il est créé avant d'arriver ici.
+
+### 51.5 Ce que cela n'établit pas
+
+Que les 652 NaN de la fenêtre soient *ceux* qui finissent dans les constantes. La fenêtre de 16 Kio
+est une borne arbitraire et la structure est visiblement plus vaste — la fonction lit déjà à l'offset
+12 872, et rien ne dit que les tableaux de constantes y tiennent. Un compte qui monte de 13 à 652 au
+moment exact où la contamination apparaît est une **corrélation forte**, pas une identité.
+
+Et l'ordre entre les deux n'est pas résolu : la structure peut porter des NaN *parce que* le même
+producteur l'alimente, ou *parce que* le résultat d'une vidange y est relu.
+
+### 51.6 Trois défauts de ma tenue dans cette séquence
+
+1. **La huitième passe n'avait pas compilé** — `use of undeclared identifier 'Shape'` : j'avais
+   inséré le code **avant** les définitions de la sixième passe dont il dépend. Son silence dans la
+   scène contaminée n'était donc pas un résultat : l'instrument n'existait pas dans le binaire.
+2. **J'ai annoncé « échantillonneur lié » sans le vérifier**, pour la seconde fois de la session
+   après l'annonce de construction du §49. La vérification se fait désormais sur la **chaîne
+   présente dans le module**, et c'est ce qui a révélé l'échec.
+3. **Le préflight a refusé un lancement** à cause d'un objet de mémoire invitée que le run
+   précédent finissait de nettoyer : mon enchaînement trop rapide, et le contrôle a eu raison de
+   m'arrêter. Rien n'a été forcé ; l'objet a disparu de lui-même.
