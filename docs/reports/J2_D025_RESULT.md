@@ -3151,3 +3151,84 @@ déborderait ses seize entrées immédiatement et ne rapporterait que sa propre 
 menu de lancement. La navigation à l'aveugle reste guidée par la signature des dessins et par le
 débit des maths vectorielles, qui vaut 0 hors match et ~510 000/s en match — un signal binaire
 fiable. Les prochains essais sont donc à ma charge.
+
+## 39. Huit millions de NaN par seconde, et pas un seul infini
+
+Run `j408-split-051029Z`, 4 décembre. **J'ai atteint le match seul**, sans solliciter le porteur :
+`[hid] mnk_mode = true` rend le clavier manette, et la phase se lit dans la signature des dessins
+et dans le débit des maths vectorielles — 0 hors match, 507 780/s dedans. La séquence utile, pour
+mémoire : START au titre, puis A, A, START, A jusqu'au premier menu (53 dessins/trame), puis START
+(→ 72), A (→ 209), A (→ 410), A (→ 402), A (→ 166), A (→ 190), puis **stick gauche vers la gauche
+suivi de A**, qui lance le chargement (4 174 → 1 323 → 2 468 dessins/trame) et aboutit au match.
+
+### 39.1 Le partage, par région de 32 constantes
+
+| Région | Mots écrits | Non finis | **NaN** | **Infinis** |
+|---|---|---|---|---|
+| c0-31 | 406 080 | 7 980 | 7 980 | **0** |
+| c32-63 | 77 760 | 5 760 | 5 760 | **0** |
+| c64-95 | 3 360 640 | 3 156 064 | 3 156 064 | **0** |
+| c96-127 | 1 910 400 | 1 910 400 | 1 910 400 | **0** |
+| c128-159 | 1 643 520 | 1 643 520 | 1 643 520 | **0** |
+| c160-191 | 1 128 960 | 1 128 960 | 1 128 960 | **0** |
+| c192-223 | 589 440 | 589 440 | 589 440 | **0** |
+| c224-255 | 225 600 | 11 040 | 11 040 | **0** |
+| **Total** | | | **8 453 164/s** | **0** |
+
+Sur 251 fenêtres d'une seconde. **Aucun infini, dans aucune région, jamais.**
+
+### 39.2 La première écriture fautive
+
+```
+first constant write that is not a number: c32, value 7fc00000, which is a NaN
+```
+
+Émise à 05:13:39, soit **2 min 52 s** après le démarrage du processus, à une seconde où la trame
+portait **396,8 dessins** — c'est-à-dire dans un **menu**, et non dans le match. L'empoisonnement
+commence donc dès que le jeu prépare pour la première fois une scène de personnages articulés, bien
+avant le coup d'envoi.
+
+### 39.3 Ce que l'absence d'infinis élimine : mon propre candidat du §32.4
+
+J'avais nommé un mécanisme précis : un produit scalaire `vmsum3fp128` s'annulant à **exactement**
+zéro sur l'hôte et pas sur l'invité, puis `vrsqrtefp` transformant ce zéro en `+∞`, puis `0 × ∞`
+donnant un NaN. **Ce mécanisme laisserait des infinis dans les données. Il n'y en a aucun.**
+
+Plus généralement : une arithmétique produisant huit millions de NaN par seconde déborderait
+quelque part et laisserait un infini quelque part. Zéro infini sur 251 fenêtres n'est pas le profil
+d'un calcul qui dérape — c'est le profil d'une **valeur écrite exprès**.
+
+Le candidat « divergence de sémantique invité/hôte » du §32.4 perd donc son mécanisme, et avec lui
+l'intérêt de la régénération `[vector_math] = exact` que je soumettais au porteur. **Je retire cette
+demande d'arbitrage** : elle coûterait une génération complète pour tester une hypothèse que la
+mesure vient de vider.
+
+### 39.4 `0x7FC00000`, et la question qui reste
+
+`0x7FC00000` est le **NaN silencieux canonique**. C'est ce que produisent le PowerPC et le x86 pour
+une opération invalide, et c'est aussi ce qu'un programme écrit délibérément pour marquer une valeur
+comme non renseignée. Les deux lectures ont des conséquences opposées :
+
+| Lecture | Ce qu'il faudrait alors chercher |
+|---|---|
+| **Remplissage délibéré** (une seule charge, `0x7FC00000`) | l'étape qui devait **écraser** ce remplissage par les matrices calculées, et qui ne tourne pas |
+| **Résidu d'arithmétique** (charges variées) | l'opération qui produit le NaN, et ses opérandes |
+
+Une opération invalide sur des opérandes différents propage des mantisses différentes : la
+**charge** du NaN sépare donc les deux. C'est ce que mesure le correctif **0033**, par un décompte
+de la charge canonique contre les autres, avec huit charges distinctes conservées et les écritures
+au-delà de la borne comptées. Sa logique est dans `gpu/xenos/constant_watch.h`, avec **trois tests
+synthétiques** propres.
+
+### 39.5 L'état du faisceau
+
+| Fait | Source |
+|---|---|
+| Les joueurs sont soumis au GPU, sept familles articulées | §25, §30 |
+| Le chemin GPU est innocenté, dix mécanismes fermés | §22 à §30 |
+| La simulation tourne et l'engagement a lieu | §38, le ballon qui bouge |
+| Un maillage **non** articulé s'affiche dans la même trame | §38 |
+| La région que les articulés indexent est remplie de NaN | §30, §39 |
+| Les valeurs sont déjà des NaN dans la mémoire source | §38.4 |
+| **Aucun infini**, donc pas une dérive de calcul | §39.1 |
+| La première apparition est dans un **menu**, pas le match | §39.2 |

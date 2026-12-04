@@ -211,6 +211,10 @@ llvmPackages_20.stdenv.mkDerivation {
     # 0031 returned zero because the band is written by PM4 type 0 packets, which pass
     # through no helper (D-025, J4-08, mandate A; diagnostic).
     ../patches/rexglue-sdk/0032-nan-infinity-split.patch
+    # 0033: the payload of each NaN written, which separates a poison fill from
+    # arithmetic residue -- 0032 found 8.45 million NaN a second and not one infinity
+    # (D-025, J4-08, mandate B; diagnostic, three synthetic tests).
+    ../patches/rexglue-sdk/0033-nan-payload-tally.patch
   ];
 
   nativeBuildInputs = [
