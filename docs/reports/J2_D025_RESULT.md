@@ -3725,3 +3725,79 @@ sont rapportées au même horodatage.
 La suite, à instruire : ce qui écrit `c0-c31` à ce rythme — 56 796 mots dans la première seconde,
 soit environ sept réécritures de la région par trame — et pourquoi le premier indice touché est
 `c4` et non `c0`.
+
+## 47. Le titre reçoit les commandes et les ignore jusqu'à ce qu'il ait fini : une cadence, pas une panne
+
+Le porteur a signalé le 4 décembre que mes appuis « n'ont pas l'air de fonctionner ». La mesure dit
+le contraire, et ce que la mesure dit ensuite est plus intéressant que l'alternative.
+
+### 47.1 Les appuis arrivent, c'est mesuré
+
+| Vérification | Résultat |
+|---|---|
+| Rapports du correctif 0021 pendant un maintien de 3 s | **13 → 16** : le titre voit START |
+| Valeurs de boutons vues dans un run | `0x0000`, `0x0001`, `0x0002`, `0x0010`, `0x1000`, `0x1010` |
+| Focus de la fenêtre | `wc2010`, vérifié avant chaque appui |
+| Boucle de rendu | `sub_82732790` à **60 appels par seconde**, un par trame |
+
+Le titre reçoit donc les boutons, la croix directionnelle et les combinaisons, il rend soixante
+images par seconde, et il **n'avance pas**. Ce n'est ni l'injection, ni le focus, ni une panne.
+
+### 47.2 La cause : il faut du temps entre les entrées
+
+La même chaîne `START A START A`, avec **2,4 s** de temporisation, ne produit rien. Avec **10 s**,
+elle donne immédiatement :
+
+```
+START -> 71,8 draws/frame
+A     -> 185,0
+START -> 190,3
+A     -> 207,5
+```
+
+Le titre ignore l'entrée jusqu'à ce qu'un travail asynchrone s'achève — un chargement d'écran, très
+probablement. Cela explique rétrospectivement mes deux réussites : entre deux appuis je lisais les
+journaux, ce qui laissait des dizaines de secondes, là où mes scripts enchaînaient en deux.
+
+**La cause de l'intermittence était ma cadence**, et non la surbrillance, le focus ou le mode
+d'entrée. `private/host/to_skinned.sh` porte désormais ces temporisations et la leçon en tête de
+fichier.
+
+### 47.3 Une fausse piste de ma part, vérifiée dans le code et retirée
+
+J'avais activé `hid.mnk_passthrough` en croyant **ajouter** les frappes clavier à la manette. Le
+code dit l'inverse :
+
+```cpp
+Result<rex::hid::PadState> KeyboardMousePad::GetState(...) {
+  ...
+  if (IsPassthrough()) {
+    return Err<rex::hid::PadState>(ErrorCategory::kNotFound,
+                                   "passthrough keeps the user free for a pad");
+  }
+```
+
+Le mode frappe clavier **remplace** la manette. En l'activant j'avais supprimé toute entrée de
+manette, et le run suivant ne voyait plus que `0x0000`. Retiré, avec la raison inscrite dans
+`app/wc2010.toml` pour que personne ne la réessaie. Le code montre aussi que l'état n'est rapporté
+que si la fenêtre a le **focus**, ce que le script assure.
+
+Et une correction au §37 : j'y concluais que `mnk_mode` suffisait parce que START était reçu.
+Recevoir n'est pas être écouté.
+
+### 47.4 Le producteur : état honnête
+
+Le troisième volet validé par le porteur demande une **scène contaminée vivante** et un profil, car
+le GPU ne voit que le dernier maillon : le titre écrit en mémoire, le pilote D3D copie dans le
+tampon d'anneau, et les paquets de type 0 déposent dans les registres.
+
+En attendant, un angle statique a été tenté et **il ne donne pas de résultat** : un en-tête de
+paquet de type 0 pour les constantes de sommet encode le registre `0x4000 + index`, et 45 fonctions
+du module insèrent cet immédiat par `ori rX,rY,16384`. **C'est un rétrécissement par conjecture,
+pas une mesure** — un `ori 0x4000` peut être tout autre chose, et je ne retiens pas cette liste
+comme un ensemble de suspects.
+
+Ce qui est en revanche acquis pour cibler le sondage : le producteur écrit **`c4` et `c32` avec un
+NaN canonique intact**, à raison d'environ sept réécritures de `c0-c31` par trame, et tout le reste
+porte déjà la marque d'une inversion de signe. La fonction cherchée écrit donc dans les constantes
+**basses**, pas dans la bande.
