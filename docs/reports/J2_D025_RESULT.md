@@ -3652,3 +3652,76 @@ trame, A fait basculer deux états et les six autres entrées ne produisent rien
 liste mais un dialogue, et les deux chemins qui avaient lancé un match lors des runs précédents —
 `LS_DOWN` puis A, et `LS_LEFT` puis A — n'y mènent plus, la surbrillance n'étant pas conservée
 entre les passages.
+
+## 46. La première écriture de chaque région : la contamination naît dans `c0-c31`, intacte
+
+Run `j409-first3-073218Z`, correctif 0034, premier instrument. **Scène articulée atteinte sans
+solliciter le porteur**, après correction de ma séquence de pilotage : l'alternance utile est
+`START A START A` — c'est le **second** START qui franchit l'écran, et mon script n'en mettait
+qu'un. Le dernier pas est `LS_DOWN LS_DOWN A`, deux déplacements avant la validation.
+
+### 46.1 Les huit premières écritures, en deux vagues
+
+| Vague | Instant | Région | Première constante | Valeur |
+|---|---|---|---|---|
+| **1** | 08:35:36.502 | 0 — c0 à c31 | **c4** | `7fc00000`, NaN **positif** |
+| **1** | 08:35:36.502 | 1 — c32 à c63 | **c32** | `7fc00000`, NaN **positif** |
+| 1 | 08:35:36.502 | 2 — c64 à c95 | c92 | `ffc00000`, négatif |
+| 1 | 08:35:36.502 | 5 — c160 à c191 | c164 | `ffc00000` |
+| 1 | 08:35:36.502 | 7 — c224 à c255 | c229 | `ffc00000` |
+| **2** | 08:35:38.503 | 3 — c96 à c127 | **c96** | `ffc00000` |
+| **2** | 08:35:38.503 | 4 — c128 à c159 | **c128** | `ffc00000` |
+| **2** | 08:35:38.503 | 6 — c192 à c223 | **c192** | `ffc00000` |
+
+Deux structures s'y lisent.
+
+**La seconde vague tombe exactement sur la première constante de chaque région** — c96, c128,
+c192 — et exactement **2,001 s** après la première. C'est la signature d'un envoi **en bloc**
+démarrant à une frontière, non d'une contamination qui se répandrait de voisin en voisin.
+
+**Seules `c4` et `c32` reçoivent le NaN non négatif**, `0x7FC00000`, le canonique intact. Toutes
+les autres reçoivent `0xFFC00000`, c'est-à-dire un NaN **ayant déjà traversé une opération qui
+inverse le signe** — et `vnmsubfp`, émis `xor(..., 0x80000000)`, en est une.
+
+### 46.2 Les volumes confirment le sens de la contamination
+
+| Seconde | NaN par région |
+|---|---|
+| 08:35:35 | **aucun** |
+| **08:35:36** | **c0-31 : 56 796**, c32-63 : 5 731, c64-95 : 576, c160-191 : 768, c224-255 : 26 496 |
+| 08:35:37 | mêmes régions, doublées |
+| 08:35:38 | c64-95 : 115 532, puis c96-127 : 81 976, c128-159 : 66 180, c192-223 : 20 504 |
+| 08:35:39 | c32-63 retombe à **0** ; la bande porte l'essentiel |
+
+Et les charges, par seconde : **58 836 canoniques positifs contre 31 531 autres**, puis 110 260
+contre 59 226 — le **positif domine d'abord** —, puis le rapport s'inverse : 172 618 contre
+232 868, puis 416 857 contre 362 036.
+
+**La contamination naît donc dans `c0-c31`, sous sa forme intacte, à partir de `c4`.** La forme
+négative apparaît dans le même instant ailleurs, puis prend le dessus à mesure que la bande se
+remplit. Aucun infini, à aucune seconde, dans aucune région.
+
+### 46.3 Le contexte, et ce qu'il écarte encore
+
+À 08:35:35 la scène porte 40 familles, 1 434 dessins et **429 dessins articulés**, sans un seul
+NaN. La contamination survient à la seconde suivante, pendant une transition — à 08:35:37 la scène
+retombe à 121 dessins.
+
+La cadence de l'horloge pendant ces secondes : 1 000 à 1 001 rafraîchissements, écart le plus long
+1,263 ms, **aucun au-delà de 2 ms**. L'horloge est hors de cause à l'instant même de la
+contamination, et non seulement en moyenne.
+
+### 46.4 Ce que cela donne au troisième volet
+
+Le producteur écrit **`c4` et `c32` avec un NaN canonique intact**, et c'est le point le plus proche
+de la source que la mesure puisse atteindre depuis le GPU. Tout le reste — `c92`, `c164`, `c229`,
+puis les blocs à `c96`, `c128`, `c192` — porte déjà la marque d'un traitement.
+
+Ce que cela **n'établit pas** : que `c4` soit la source. Une écriture peut porter un NaN intact et
+venir elle-même d'un tampon déjà corrompu ; le signe dit seulement qu'elle n'a pas traversé
+d'inversion. Et l'ordre dans une même milliseconde n'est pas résolu : les cinq premières régions
+sont rapportées au même horodatage.
+
+La suite, à instruire : ce qui écrit `c0-c31` à ce rythme — 56 796 mots dans la première seconde,
+soit environ sept réécritures de la région par trame — et pourquoi le premier indice touché est
+`c4` et non `c0`.
