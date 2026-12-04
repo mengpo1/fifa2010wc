@@ -4283,3 +4283,87 @@ mesuré d'une conclusion sur le rendu.
 La dernière ligne est la plus importante. Le faisceau du §30 reste un faisceau : dix mécanismes de
 rendu écartés par mesure, et une corrélation forte avec les familles articulées. Il ne contient
 aucune preuve de niveau 3.
+
+## 55. Recensement des instruments depuis 0021, et la découverte qu'il impose (mandat A)
+
+Le porteur demande ce recensement **avant** de poursuivre. Il a immédiatement produit un résultat
+que douze sections d'enquête n'avaient pas vu, et qui change la portée de mes quatre instruments
+principaux.
+
+### 55.1 Il existe deux routes disjointes vers le bloc des constantes
+
+Lecture du moteur Vulkan, et non supposition :
+
+```cpp
+void VulkanCommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u32 n) {
+  ...
+  if (start_index >= SHADER_CONSTANT_000_X && end_index <= SHADER_CONSTANT_511_W) {
+    memory::copy_and_swap(register_file_->values + start_index, base, n);   // écrit directement
+    ... invalidation des tampons ...
+    return;                                                  // WriteRegister n'est jamais appelée
+  }
+```
+
+| | **Route A — scalaire** | **Route B — par intervalle** |
+|---|---|---|
+| point d'entrée | `ExecutePacketType0`, `ExecutePacketType1` | `LOAD_ALU_CONSTANT`, `SET_CONSTANT` par intervalle |
+| chemin | `WriteRegister(index, value)`, un mot à la fois | `WriteALURangeFromMem/FromRing` → `WriteRegistersFromMem` **redéfinie** |
+| arrivée | fichier de registres, via la classe de base | `copy_and_swap` direct dans le fichier de registres |
+| passe par `WriteRegister` | **oui** | **non**, quand l'intervalle tient entièrement dans le bloc |
+| mes instruments | **0030, 0032, 0033, 0034** | **aucun** |
+
+La redéfinition Vulkan de `WriteRegister` appelle bien `CommandProcessor::WriteRegister` en première
+instruction : la route A est donc intégralement instrumentée. Mais la route B court-circuite ce
+point. Et un intervalle qui **chevauche** la borne du bloc retombe sur le chemin générique, donc
+devient visible : la couverture n'est même pas une partition stable, elle dépend des bornes.
+
+### 55.2 Ce que cela fait aux chiffres déjà publiés
+
+Les 432 393 888 écritures et les 8 453 164 motifs de NaN par seconde sont **la route A seule**, donc
+**les paquets de type 0**. Ce n'est pas un sous-comptage d'un tout mesuré : c'est un comptage complet
+d'une route, l'autre n'ayant **jamais** été observée. Cela concorde avec la sonde privée, qui a vu
+`sub_82739C48` émettre précisément des paquets de type 0 (§52, §53).
+
+La route B, elle, reste entièrement inconnue. Elle peut porter les valeurs finies, d'autres motifs
+de NaN, ou rien. Toute phrase affirmant « les constantes reçoivent massivement des NaN » doit se
+lire « les constantes écrites par paquets de type 0 reçoivent massivement des motifs de NaN ».
+
+### 55.3 Le recensement
+
+« exécuté » signifie : le point de mesure est atteint sous le moteur Vulkan, pas seulement compilé.
+
+| # | Objectif | Emplacement | Exécuté | Tests | Bornes et limites | Conclusions portées | Défauts |
+|---|---|---|---|---|---|---|---|
+| 0021 | tracer la lecture des manettes | `xam_input.cpp` | oui | aucun | une ligne par seconde | §37, §47 cadence d'entrée | — |
+| 0022 | issue de chaque dessin | `vulkan/command_processor.cpp` | oui, backend direct | aucun | agrégats par seconde | §22 zéro dessin abandonné | j'ai lu 1165 lignes comme 1165 abandons (§22.3) |
+| 0023 | recensement par trame | idem | oui | aucun | fenêtre de **16** constantes, 64 **mots** | §25 familles, tailles de maillage | nom `kCensusConstantCount` trompeur (compte des mots) |
+| 0024 | forme du bloc de constantes | idem | oui | aucun | 254 fenêtres | §24 | — |
+| 0025 | constantes déclarées par shader | idem | oui | aucun | — | §25 indexation dynamique | affirmation d'en-tête à corriger |
+| 0026 | disposition du bloc | idem | oui | aucun | — | §26 | — |
+| 0027 | profil de zéros et cible | idem | oui | aucun | — | §27 cible identique au terrain | — |
+| 0028 | état de rastérisation | idem | oui | aucun | — | §28 six mécanismes écartés | — |
+| 0029 | chemins d'écriture | `WriteALURangeFromMem`, **non virtuelle** | oui | aucun | compte des **demandes**, pas des arrivées | §48 route B sollicitée, §49 | placée trop haut : ne voit que deux chemins (§29) |
+| **0030** | écritures au registre | `CommandProcessor::WriteRegister` | oui | aucun | **route A seule** (§55.1) | §30, §39, §51 | couverture partielle, découverte ici |
+| 0031 | surveillance de la source | `WriteRegistersFromMem` **base** | **non** | 12 | fenêtre de 16 intervalles | §35 — **void** | point virtuel redéfini |
+| 0032 | partage NaN / infini | `WriteRegister` | oui | via 0031 | route A seule | §39 **zéro infini** | hérite de 0030 |
+| 0033 | charges des NaN | `constant_watch.h` + `WriteRegister` | oui | 3 | **8 motifs distincts** | §40, §53, §54 | borne de 8 : trois occurrences non attribuées (§54.1) |
+| 0034 | première écriture par région, cadence d'horloge | `WriteRegister`, `xboxkrnl_module.cpp` | oui | aucun | 8 régions | §44, §45, §46 | route A seule |
+| 0035 | nommer le tampon source | `WriteRegistersFromMem` **base** | **non** | aucun | — | « charges propres » — **void** | point virtuel redéfini |
+| 0036 | différentiel des compteurs | idem | **non** | aucun | — | a révélé le défaut de 0031/0035 | a servi en échouant |
+| sonde 4 | cadences `WC2010_RATE` | code invité, `REX_HOOK_RAW` | oui | aucun | 4 fonctions | §41 | — |
+| sonde 5 | histogramme d'appelants | idem | oui | aucun | — | §41 | — |
+| sonde 6 | surveillance de plans | `sub_826C13E8` | oui | aucun | — | §41 **exonéré**, fini→fini | — |
+| sonde 7 | 45 compteurs candidats | idem | oui | aucun | 45 fonctions | §52 choix de `sub_82739C48` par mesure | — |
+| sonde 8 | échantillon de la structure d'état | idem | oui | aucun | 8 motifs, 8 séquences | §51, §52, §53 | séquences fantômes à saturation, **corrigé** (§53) |
+
+### 55.4 Ce que le recensement établit
+
+Trois instruments sur vingt-deux n'ont jamais tourné, et tous trois visaient le même point virtuel.
+Un quatrième groupe — les quatre qui portent l'essentiel des conclusions — ne couvre qu'une des deux
+routes. Et seuls deux instruments ont des tests synthétiques.
+
+La conclusion la plus solide reste la plus négative : **zéro motif d'infini**, sur la route A, en
+plusieurs runs. Un résultat négatif sur une route partielle garde sa valeur pour cette route.
+
+La priorité n'est donc pas un instrument de plus : c'est **un seul** instrument sur la route B, pour
+savoir si le gros des constantes arrive contaminé ou propre. C'est l'objet du correctif 0037.
