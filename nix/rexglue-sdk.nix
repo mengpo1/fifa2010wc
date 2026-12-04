@@ -228,6 +228,7 @@ llvmPackages_20.stdenv.mkDerivation {
     # mine is lying -- 0029's from_memory reports millions of dwords where the watch on
     # the next line reports none (D-025, J4-09; diagnostic, report §49).
     ../patches/rexglue-sdk/0036-settle-the-counter-contradiction.patch
+    ../patches/rexglue-sdk/0037-route-b-at-the-vulkan-override.patch
   ];
 
   nativeBuildInputs = [

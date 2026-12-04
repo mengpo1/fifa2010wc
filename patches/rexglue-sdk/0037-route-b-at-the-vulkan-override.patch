@@ -1,0 +1,261 @@
+diff -u -r --unidirectional-new-file a/src/gpu/xenos/constant_watch.h b/src/gpu/xenos/constant_watch.h
+--- a/src/gpu/xenos/constant_watch.h	2026-12-04 15:56:10.097500716 +0100
++++ b/src/gpu/xenos/constant_watch.h	2026-12-04 15:58:54.785670181 +0100
+@@ -277,4 +277,42 @@
+   ranges_past_the_bound_ = 0;
+ }
+ 
++/**
++ * The clipping of a register range onto the float constant block, kept here rather than inline at
++ * the call site so it can be tested. The block is register indices 0x4000 to 0x43FF, four dwords a
++ * constant, c0 to c255.
++ *
++ * The arithmetic is done in 64 bits on purpose. A caller's count is bounded by a packet field in
++ * practice, but a range whose start plus count would wrap 32 bits must clip to nothing rather than
++ * to a wrapped window, and that case is cheaper to make impossible than to reason about.
++ */
++struct BlockClip final {
++  /** How many dwords of the range fall inside the block. Zero means the range misses it. */
++  u32 dwords = 0;
++  /** Index into the caller's array of the first dword that falls inside. */
++  u32 offset = 0;
++  /** Position of that dword counted in dwords from constant 0. */
++  u32 first_dword = 0;
++
++  [[nodiscard]] constexpr bool empty() const noexcept { return dwords == 0; }
++};
++
++[[nodiscard]] constexpr BlockClip ClipToFloatConstants(u32 start_index,
++                                                       u32 num_registers) noexcept {
++  constexpr u64 kBegin = 0x4000;
++  constexpr u64 kEnd = 0x4400;
++  if (!num_registers) {
++    return {};
++  }
++  const u64 start = start_index;
++  const u64 end = start + num_registers;
++  const u64 low = start > kBegin ? start : kBegin;
++  const u64 high = end < kEnd ? end : kEnd;
++  if (low >= high) {
++    return {};
++  }
++  return BlockClip{static_cast<u32>(high - low), static_cast<u32>(low - start),
++                   static_cast<u32>(low - kBegin)};
++}
++
+ }  // namespace rex::gpu
+diff -u -r --unidirectional-new-file a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp	2026-12-04 15:56:10.092115600 +0100
++++ b/src/gpu/xenos/vulkan/command_processor.cpp	2026-12-04 15:58:54.801243974 +0100
+@@ -43,6 +43,7 @@
+ #include "gpu/xenos/vulkan/render_target_cache.h"
+ #include "gpu/xenos/vulkan/shader.h"
+ #include "gpu/xenos/vulkan/shared_memory.h"
++#include "gpu/xenos/constant_watch.h"
+ #include <rex/xenos/fetch.h>
+ #include <rex/xenos/format.h>
+ #include <rex/xenos/state.h>
+@@ -290,6 +291,81 @@
+   }
+ }
+ 
++/**
++ * Diagnostic (D-025, J4-10). The instrument census of report section 55 established that there are
++ * two disjoint routes into the shader constant block, and that every instrument built so far sees
++ * only one of them.
++ *
++ * Route A is scalar. A type-0 or type-1 packet writes one register at a time through
++ * CommandProcessor::WriteRegister, which the override below calls as its first statement, so
++ * patches 0030, 0032, 0033 and 0034 observe it in full. That is where the 432,393,888 writes a
++ * second and the 8,453,164 NaN bit patterns a second were measured.
++ *
++ * Route B is by range. LOAD_ALU_CONSTANT and the SET_CONSTANT ranges reach
++ * VulkanCommandProcessor::WriteRegistersFromMem, and when the range lies wholly inside the float
++ * constant block that function copies the words straight into the register file with
++ * copy_and_swap and returns, without ever calling WriteRegister. No instrument has observed it. It
++ * may carry the finite values, other patterns, or nothing at all, and the question matters because
++ * route A's share of the block is unknown.
++ *
++ * This watch answers it with the logic already written and already tested for patch 0031, moved to
++ * the point that executes. Nothing about the logic changes, so its twelve synthetic tests carry
++ * over unchanged; only the call site is new.
++ *
++ * Controls. The positive control is this counter being non-zero, which proves the point executes
++ * under the Vulkan backend. The negative control is patch 0031's watch, left deliberately in the
++ * base class. The override has three bulk branches -- float constants, bool and loop constants, and
++ * fetch constants -- and falls through to the base only for a range matching none of them, so for
++ * the float block the base is reached only by a range straddling its end. If 0031 stays at zero
++ * while this counter does not, no constant range ever straddled, and section 55.1 is measured
++ * rather than merely read off the source.
++ *
++ * Limits. The window is the vertex block, c0 to c255, so pixel constants are out of scope by
++ * construction. Values are classified from the memory they are read from, before the swap and
++ * before the copy, which is what lets a title writing non-numbers be told from anything this path
++ * does afterwards. The destination range table holds sixteen entries and counts what it drops.
++ */
++rex::gpu::ConstantLoadWatch& RouteBWatch() {
++  static rex::gpu::ConstantLoadWatch watch = [] {
++    rex::gpu::ConstantLoadWatch fresh;
++    fresh.Watch(0, 256);
++    return fresh;
++  }();
++  return watch;
++}
++
++void ReportRouteB() {
++  const rex::gpu::ConstantLoadWatch& watch = RouteBWatch();
++  REXGPU_INFO(
++      "constants by range, route B at the Vulkan override: {} writes, {} dwords, {} NaN, {} "
++      "infinities, {} finite, {} zero; {} destination ranges, {} past the bound",
++      watch.writes(), watch.dwords(), watch.nan(), watch.infinity(), watch.finite(), watch.zero(),
++      watch.ranges(), watch.ranges_past_the_bound());
++  for (u32 slot = 0; slot < watch.ranges(); ++slot) {
++    const rex::gpu::ConstantLoadWatch::Range& range = watch.range(slot);
++    if (!range.writes) {
++      continue;
++    }
++    REXGPU_INFO(
++        "constants by range, route B range: {} constants from c{}, {} writes, {} dwords, {} NaN, "
++        "{} infinities",
++        range.constants, range.first_constant, range.writes, range.dwords, range.nan,
++        range.infinity);
++  }
++  static bool capture_reported = false;
++  if (watch.captured() && !capture_reported) {
++    capture_reported = true;
++    std::string words;
++    for (u32 i = 0; i < watch.capture_dwords(); ++i) {
++      words += std::format("{}{:08x}", i ? " " : "", watch.capture(i));
++    }
++    REXGPU_INFO(
++        "constants by range, route B, first write carrying a value that is not a number: at c{}, "
++        "{} dwords kept: {}",
++        watch.capture_first_constant(), watch.capture_dwords(), words);
++  }
++}
++
+ void CensusEndOfFrame() {
+   static u64 frames = 0;
+   static u64 dominant_unchanged = 0;
+@@ -368,6 +444,7 @@
+   dominant_unchanged = 0;
+   fewest_transforms = ~0U;
+   most_transforms = 0;
++  ReportRouteB();
+   window_started = now;
+ }
+ 
+@@ -2503,6 +2580,24 @@
+ 
+   if (start_index >= std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) &&
+       end_index <= std::to_underlying(xenos::Register::SHADER_CONSTANT_511_W)) {
++    {
++      // Before the copy and before the swap, so the words are classified as they sit in the memory
++      // they come from. The clipping arithmetic lives in constant_watch.h and has its own tests; a
++      // chunk at a time so no stack array depends on the caller's count.
++      const rex::gpu::BlockClip clip = rex::gpu::ClipToFloatConstants(start_index, num_registers);
++      if (!clip.empty() && base != nullptr) {
++        u32 swapped[64];
++        u32 done = 0;
++        while (done < clip.dwords) {
++          const u32 chunk = std::min<u32>(static_cast<u32>(std::size(swapped)), clip.dwords - done);
++          for (u32 i = 0; i < chunk; ++i) {
++            swapped[i] = memory::load<be_u32>(base + clip.offset + done + i);
++          }
++          RouteBWatch().Record(clip.first_dword + done, swapped, chunk);
++          done += chunk;
++        }
++      }
++    }
+     memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+     if (frame_open_) {
+       u32 first_float_constant =
+diff -u -r --unidirectional-new-file a/tests/unit/gpu/constant_watch_test.cpp b/tests/unit/gpu/constant_watch_test.cpp
+--- a/tests/unit/gpu/constant_watch_test.cpp	2026-12-04 15:56:10.097770336 +0100
++++ b/tests/unit/gpu/constant_watch_test.cpp	2026-12-04 15:59:24.781744002 +0100
+@@ -13,6 +13,8 @@
+ 
+ #include "gpu/xenos/constant_watch.h"
+ 
++using rex::gpu::BlockClip;
++using rex::gpu::ClipToFloatConstants;
+ using rex::gpu::ConstantLoadWatch;
+ using rex::gpu::FloatShape;
+ using rex::gpu::NaNPayloadTally;
+@@ -226,3 +228,76 @@
+   CHECK(tally.payload(0) == NaNPayloadTally::kCanonicalQuietNaN);
+   CHECK(tally.count(0) == 0);
+ }
++
++// Patch 0037's call site on route B is the Vulkan override, where a range arrives as a register
++// index and a count that need not respect the block at all. The clipping is the only logic the new
++// instrument adds, so it is tested apart from the watch it feeds.
++
++REX_TEST_CASE("a range wholly inside the float block is kept whole", "[gpu]") {
++  const BlockClip clip = ClipToFloatConstants(0x4000 + 8, 16);
++  REQUIRE_FALSE(clip.empty());
++  CHECK(clip.dwords == 16);
++  CHECK(clip.offset == 0);
++  CHECK(clip.first_dword == 8);  // two constants in, c2
++}
++
++REX_TEST_CASE("a range starting before the float block is clipped at its start", "[gpu]") {
++  const BlockClip clip = ClipToFloatConstants(0x3FF0, 0x20);
++  REQUIRE_FALSE(clip.empty());
++  CHECK(clip.dwords == 0x10);
++  CHECK(clip.offset == 0x10);  // the caller's first sixteen dwords are not constants
++  CHECK(clip.first_dword == 0);
++}
++
++REX_TEST_CASE("a range running past the end of the float block is clipped there", "[gpu]") {
++  const BlockClip clip = ClipToFloatConstants(0x43F0, 0x40);
++  REQUIRE_FALSE(clip.empty());
++  CHECK(clip.dwords == 0x10);
++  CHECK(clip.offset == 0);
++  CHECK(clip.first_dword == 0x3F0);
++}
++
++REX_TEST_CASE("a range spanning the whole float block and more yields exactly the block", "[gpu]") {
++  const BlockClip clip = ClipToFloatConstants(0x2000, 0x4000);
++  REQUIRE_FALSE(clip.empty());
++  CHECK(clip.dwords == 0x400);  // 256 constants
++  CHECK(clip.offset == 0x2000);
++  CHECK(clip.first_dword == 0);
++}
++
++REX_TEST_CASE("a range missing the float block yields nothing", "[gpu]") {
++  CHECK(ClipToFloatConstants(0x3000, 0x100).empty());    // entirely below
++  CHECK(ClipToFloatConstants(0x4400, 0x100).empty());    // entirely above, the first past the end
++  CHECK(ClipToFloatConstants(0x3F00, 0x100).empty());    // ends exactly at the first constant
++  CHECK(ClipToFloatConstants(0x4000, 0).empty());        // no registers at all
++}
++
++REX_TEST_CASE("a count that would wrap 32 bits clips to the block, not to a wrapped window",
++              "[gpu]") {
++  // The arithmetic is done in 64 bits for this case alone: in 32 bits the end would wrap below the
++  // start and a naive comparison would reject a range that does cover the block.
++  const BlockClip clip = ClipToFloatConstants(0x4200, 0xFFFFFF00U);
++  REQUIRE_FALSE(clip.empty());
++  CHECK(clip.dwords == 0x200);
++  CHECK(clip.offset == 0);
++  CHECK(clip.first_dword == 0x200);
++}
++
++REX_TEST_CASE("the clip feeds the watch the same dwords the caller would have swapped", "[gpu]") {
++  // The call site walks the clip in chunks; this checks the join between the two, which is where an
++  // off-by-one would put a value under the wrong constant.
++  ConstantLoadWatch watch;
++  watch.Watch(0, 256);
++  u32 words[8] = {0, 0, 0x7FC00000U, 0, 0, 0, 0, 0};
++  const BlockClip clip = ClipToFloatConstants(0x3FFE, 8);
++  REQUIRE(clip.dwords == 6);
++  REQUIRE(clip.offset == 2);
++  REQUIRE(clip.first_dword == 0);
++  watch.Record(clip.first_dword, words + clip.offset, clip.dwords);
++  CHECK(watch.dwords() == 6);
++  CHECK(watch.nan() == 1);     // the NaN sat at the caller's index 2, the clip's index 0
++  CHECK(watch.zero() == 5);
++  CHECK(watch.infinity() == 0);
++  REQUIRE(watch.ranges() == 1);
++  CHECK(watch.range(0).first_constant == 0);
++}
