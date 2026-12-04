@@ -232,6 +232,9 @@ llvmPackages_20.stdenv.mkDerivation {
     ../patches/rexglue-sdk/0038-tests-for-the-region-arithmetic.patch
     ../patches/rexglue-sdk/0039-type-0-packet-shapes.patch
     ../patches/rexglue-sdk/0040-where-the-non-numbers-sit-in-the-packet.patch
+    ../patches/rexglue-sdk/0041-private-drive-core.patch
+    ../patches/rexglue-sdk/0042-private-drive-socket-and-driver.patch
+    ../patches/rexglue-sdk/0043-private-drive-socket-tests.patch
   ];
 
   nativeBuildInputs = [

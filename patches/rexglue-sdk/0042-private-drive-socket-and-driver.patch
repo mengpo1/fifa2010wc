@@ -1,0 +1,502 @@
+--- /dev/null
++++ b/src/hid/private_drive_pad.h
+@@ -0,0 +1,99 @@
++/**
++ * @file        src/hid/private_drive_pad.h
++ *
++ * @brief       An input driver a private client drives over a Unix socket, inside this process.
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#pragma once
++
++#include <atomic>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <rex/driver.h>
++#include <rex/hid/input_driver.h>
++#include <rex/hid/input_system.h>
++#include <rex/hid/pad.h>
++
++#include "hid/private_drive.h"
++
++namespace rex::hid::detail {
++
++/**
++ * Decision D-028, option O-3.
++ *
++ * Disabled unless `hid.private_drive_socket` names a path, and not constructed at all otherwise, so
++ * a normal run is byte-for-byte the run it was before this existed. No network: the socket is
++ * AF_UNIX and nothing here creates any other family. No privilege, no device node, no focus.
++ *
++ * The protocol and the state machine are in private_drive.h, which does no I/O and carries the
++ * synthetic tests. This class is the thin part: a listening socket, one client at a time, a thread
++ * that reads lines and a pad that goes neutral whenever anything goes wrong.
++ */
++class PrivateDrivePad final : public rex::hid::IInputDriver {
++ public:
++  PrivateDrivePad(std::string socket_path, std::string session_token, u32 hold_ms);
++  ~PrivateDrivePad() override;
++
++  PrivateDrivePad(const PrivateDrivePad&) = delete;
++  PrivateDrivePad& operator=(const PrivateDrivePad&) = delete;
++
++  std::string_view GetName() const override { return "private_drive"; }
++
++  /**
++   * Binds the socket and starts the serving thread. Separate from Initialize because this driver is
++   * created by the input system rather than by the driver factory, and so has no context to pass:
++   * conjuring one by dereferencing a null pointer would be undefined behaviour, whatever the
++   * override ignores.
++   */
++  [[nodiscard]] Result<void> Open();
++  [[nodiscard]] Result<void> Initialize(rex::IDriverContext&) override { return Open(); }
++  void Shutdown() override;
++  u64 GetDeviceRevision() const override { return revision_.load(std::memory_order_relaxed); }
++  void EnumerateDevices(std::vector<rex::hid::PadDevice>& out) override;
++  [[nodiscard]] Result<rex::hid::PadState> GetDeviceState(rex::hid::PadDeviceID id) override;
++  [[nodiscard]] Result<rex::hid::PadCapabilities> GetDeviceCapabilities(rex::hid::PadDeviceID id) override;
++  [[nodiscard]] Result<void> SetDeviceVibration(rex::hid::PadDeviceID id,
++                                  const rex::hid::PadVibration& vibration) override;
++
++  /**
++   * Requirement C: told by the input system, which is the only part that knows what else is
++   * connected. While this is true a client is refused, so a manual session is never taken over.
++   */
++  void SetPhysicalPadPresent(bool present) noexcept {
++    physical_pad_present_.store(present, std::memory_order_relaxed);
++  }
++
++  /** For the tests and for the log: whether a client is attached and has greeted. */
++  [[nodiscard]] bool driving() const noexcept { return driving_.load(std::memory_order_relaxed); }
++
++ private:
++  void Serve();
++  void CloseClient();
++
++  const std::string socket_path_;
++  const std::string session_token_;
++  const u32 hold_ms_;
++
++  int listen_fd_ = -1;
++  int client_fd_ = -1;
++  u64 client_id_ = 0;
++  std::string pending_;
++
++  DriveSession session_;
++  std::mutex session_mutex_;
++
++  std::thread thread_;
++  std::atomic<bool> stop_{false};
++  std::atomic<bool> driving_{false};
++  std::atomic<bool> physical_pad_present_{false};
++  std::atomic<u64> revision_{1};
++};
++
++}  // namespace rex::hid::detail
+--- /dev/null
++++ b/src/hid/private_drive_pad.cpp
+@@ -0,0 +1,275 @@
++/**
++ * @file        src/hid/private_drive_pad.cpp
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#include "hid/private_drive_pad.h"
++
++#include <cerrno>
++#include <chrono>
++#include <cstring>
++
++#include <poll.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++#include <rex/logging/log_category.h>
++
++#include "hid/input_internal.h"
++
++namespace rex::hid::detail {
++
++namespace {
++
++constexpr rex::hid::PadDeviceID kDriveDevice = rex::hid::PadDeviceID{0x44525056};
++/** The poll interval. Short enough that a hold expires close to its deadline. */
++constexpr int kPollMs = 20;
++constexpr std::size_t kMaxLine = 256;
++
++Error NotTheDrivePad() {
++  return Error(ErrorCategory::kNotFound, "not the private drive pad");
++}
++
++u64 NowMs() {
++  using namespace std::chrono;
++  return static_cast<u64>(
++      duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
++}
++
++}  // namespace
++
++PrivateDrivePad::PrivateDrivePad(std::string socket_path, std::string session_token, u32 hold_ms)
++    : socket_path_(std::move(socket_path)), session_token_(std::move(session_token)),
++      hold_ms_(hold_ms) {
++  session_.Configure(session_token_, hold_ms_);
++}
++
++PrivateDrivePad::~PrivateDrivePad() {
++  Shutdown();
++}
++
++Result<void> PrivateDrivePad::Open() {
++  if (socket_path_.empty()) {
++    return std::unexpected(Error(ErrorCategory::kConfig, "no private drive socket path"));
++  }
++  if (socket_path_.size() + 1 > sizeof(sockaddr_un::sun_path)) {
++    return std::unexpected(Error(ErrorCategory::kConfig, "private drive socket path too long"));
++  }
++  // A stale socket from a run that was killed would otherwise block the bind. Only a socket is
++  // removed: if the path holds anything else, that is someone else's file and the driver refuses.
++  struct stat existing{};
++  if (::stat(socket_path_.c_str(), &existing) == 0) {
++    if (!S_ISSOCK(existing.st_mode)) {
++      return std::unexpected(
++          Error(ErrorCategory::kConfig, "the private drive path is not a socket"));
++    }
++    ::unlink(socket_path_.c_str());
++  }
++  listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++  if (listen_fd_ < 0) {
++    return std::unexpected(Error(ErrorCategory::kIO, "private drive socket failed"));
++  }
++  sockaddr_un address{};
++  address.sun_family = AF_UNIX;
++  std::memcpy(address.sun_path, socket_path_.c_str(), socket_path_.size() + 1);
++  // The mode is set by umask at bind time, which is the only moment the kernel honours for a
++  // socket; the chmod afterwards is a belt as well as braces.
++  const mode_t previous = ::umask(0177);
++  const int bound = ::bind(listen_fd_, reinterpret_cast<sockaddr*>(&address), sizeof(address));
++  ::umask(previous);
++  if (bound != 0) {
++    ::close(listen_fd_);
++    listen_fd_ = -1;
++    return std::unexpected(Error(ErrorCategory::kIO, "private drive bind failed"));
++  }
++  ::chmod(socket_path_.c_str(), S_IRUSR | S_IWUSR);
++  if (::listen(listen_fd_, 1) != 0) {
++    ::close(listen_fd_);
++    listen_fd_ = -1;
++    ::unlink(socket_path_.c_str());
++    return std::unexpected(Error(ErrorCategory::kIO, "private drive listen failed"));
++  }
++  stop_.store(false, std::memory_order_relaxed);
++  thread_ = std::thread([this] { Serve(); });
++  REXHID_INFO("private drive listening on {}", socket_path_);
++  return {};
++}
++
++void PrivateDrivePad::Shutdown() {
++  stop_.store(true, std::memory_order_relaxed);
++  if (thread_.joinable()) {
++    thread_.join();
++  }
++  CloseClient();
++  if (listen_fd_ >= 0) {
++    ::close(listen_fd_);
++    listen_fd_ = -1;
++  }
++  if (!socket_path_.empty()) {
++    ::unlink(socket_path_.c_str());
++  }
++  {
++    std::lock_guard lock(session_mutex_);
++    session_.Detach(session_.client());
++  }
++  driving_.store(false, std::memory_order_relaxed);
++}
++
++void PrivateDrivePad::CloseClient() {
++  if (client_fd_ >= 0) {
++    ::close(client_fd_);
++    client_fd_ = -1;
++  }
++  pending_.clear();
++}
++
++void PrivateDrivePad::Serve() {
++  u64 next_client_id = 1;
++  while (!stop_.load(std::memory_order_relaxed)) {
++    pollfd fds[2];
++    int count = 0;
++    // The listening socket is always polled, even with a client attached. Not polling it while
++    // busy left a second client connected and silent, which reads to that client as acceptance --
++    // the defect the socket test "a second client is refused and told so" found. To refuse a
++    // connection you must first accept it.
++    fds[count++] = pollfd{listen_fd_, POLLIN, 0};
++    if (client_fd_ >= 0) {
++      fds[count++] = pollfd{client_fd_, POLLIN, 0};
++    }
++    const int ready = ::poll(fds, static_cast<nfds_t>(count), kPollMs);
++    // The hold expires on the clock, not on a command arriving, so this runs every turn.
++    {
++      std::lock_guard lock(session_mutex_);
++      session_.Tick(NowMs());
++      const bool now_driving = session_.has_device();
++      if (now_driving != driving_.load(std::memory_order_relaxed)) {
++        driving_.store(now_driving, std::memory_order_relaxed);
++        revision_.fetch_add(1, std::memory_order_relaxed);
++      }
++    }
++    if (ready <= 0) {
++      continue;
++    }
++    if ((fds[0].revents & POLLIN) != 0) {
++      const int accepted = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
++      if (accepted >= 0) {
++        const u64 id = next_client_id++;
++        std::string_view reply;
++        if (client_fd_ >= 0) {
++          reply = kDriveErrBusy;
++        } else {
++          std::lock_guard lock(session_mutex_);
++          reply = session_.Attach(id, physical_pad_present_.load(std::memory_order_relaxed));
++        }
++        const std::string line = std::string(reply) + "\n";
++        ::send(accepted, line.data(), line.size(), MSG_NOSIGNAL);
++        if (reply != kDriveOk) {
++          // Refused: told why, then closed. A refusal that merely hangs would read as a success.
++          ::close(accepted);
++        } else {
++          client_fd_ = accepted;
++          client_id_ = id;
++          pending_.clear();
++        }
++      }
++      continue;
++    }
++    if (client_fd_ >= 0 && count == 2 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
++      char buffer[256];
++      const ssize_t read_bytes = ::recv(client_fd_, buffer, sizeof(buffer), 0);
++      if (read_bytes <= 0) {
++        // Disconnection, abrupt or not: the pad is released at once and the slot freed. The hold
++        // would have expired anyway, which is the belt behind this brace.
++        std::lock_guard lock(session_mutex_);
++        session_.Detach(client_id_);
++        driving_.store(false, std::memory_order_relaxed);
++        revision_.fetch_add(1, std::memory_order_relaxed);
++        CloseClient();
++        continue;
++      }
++      pending_.append(buffer, static_cast<std::size_t>(read_bytes));
++      if (pending_.size() > kMaxLine * 8) {
++        // A client flooding without newlines is not speaking this protocol.
++        std::lock_guard lock(session_mutex_);
++        session_.Detach(client_id_);
++        driving_.store(false, std::memory_order_relaxed);
++        revision_.fetch_add(1, std::memory_order_relaxed);
++        CloseClient();
++        continue;
++      }
++      std::size_t newline = pending_.find('\n');
++      while (newline != std::string::npos) {
++        const std::string line = pending_.substr(0, newline);
++        pending_.erase(0, newline + 1);
++        std::string_view reply;
++        bool now_driving = false;
++        {
++          std::lock_guard lock(session_mutex_);
++          reply = session_.Apply(ParseDriveRequest(line), client_id_, NowMs());
++          now_driving = session_.has_device();
++        }
++        if (now_driving != driving_.load(std::memory_order_relaxed)) {
++          driving_.store(now_driving, std::memory_order_relaxed);
++          revision_.fetch_add(1, std::memory_order_relaxed);
++        }
++        const std::string answer = std::string(reply) + "\n";
++        if (::send(client_fd_, answer.data(), answer.size(), MSG_NOSIGNAL) < 0) {
++          std::lock_guard lock(session_mutex_);
++          session_.Detach(client_id_);
++          CloseClient();
++          break;
++        }
++        if (reply == kDriveBye) {
++          CloseClient();
++          break;
++        }
++        newline = pending_.find('\n');
++      }
++    }
++  }
++}
++
++void PrivateDrivePad::EnumerateDevices(std::vector<rex::hid::PadDevice>& out) {
++  // Nothing is presented until a client has attached and greeted. With no client the title sees
++  // exactly the devices it saw before this driver existed.
++  if (!driving_.load(std::memory_order_relaxed)) {
++    return;
++  }
++  rex::hid::PadDevice device;
++  device.id = kDriveDevice;
++  device.name = "Private drive";
++  out.push_back(std::move(device));
++}
++
++Result<rex::hid::PadState> PrivateDrivePad::GetDeviceState(rex::hid::PadDeviceID id) {
++  if (id != kDriveDevice) {
++    return std::unexpected(NotTheDrivePad());
++  }
++  std::lock_guard lock(session_mutex_);
++  session_.Tick(NowMs());
++  return session_.state();
++}
++
++Result<rex::hid::PadCapabilities> PrivateDrivePad::GetDeviceCapabilities(
++    rex::hid::PadDeviceID id) {
++  if (id != kDriveDevice) {
++    return std::unexpected(NotTheDrivePad());
++  }
++  return MakeFullPadCapabilities();
++}
++
++Result<void> PrivateDrivePad::SetDeviceVibration(rex::hid::PadDeviceID id,
++                                                 const rex::hid::PadVibration&) {
++  if (id != kDriveDevice) {
++    return std::unexpected(NotTheDrivePad());
++  }
++  // Nothing to shake. Accepted so the title's call is not an error on its path.
++  return {};
++}
++
++}  // namespace rex::hid::detail
+--- a/include/rex/hid/input_system.h
++++ b/include/rex/hid/input_system.h
+@@ -43,6 +43,23 @@
+   REX_SETTING(bool, mnk_mouse, false, "The mouse moves the right stick");
+   REX_SETTING(f64, mnk_sensitivity, 1.0, "Mouse to stick sensitivity", Range{0.01, 100.0});
+   REX_SETTING(bool, mnk_passthrough, false, "Keys reach the title as keystrokes");
++
++  /**
++   * The private drive of decision D-028, option O-3. Empty disables it, and that is the default:
++   * the driver is then not constructed at all, so a normal run behaves exactly as it did before it
++   * existed. Startup only, so a running title cannot have one appear under it.
++   *
++   * The token is what a client must present before anything is accepted. An empty token accepts
++   * nobody, so naming a socket without naming a token leaves the driver listening and useless
++   * rather than open.
++   */
++  REX_SETTING(std::string, private_drive_socket, "",
++              "Private drive socket path; empty disables the driver", kStartupOnly);
++  REX_SETTING(std::string, private_drive_session, "",
++              "Token a private drive client must present; empty accepts nobody", kStartupOnly);
++  REX_SETTING(f64, private_drive_hold_ms, 400.0,
++              "A private drive command returns the pad to neutral after this",
++              Range{0.0, 5000.0});
+ };
+ 
+ /**
+--- a/src/hid/input_system.cpp
++++ b/src/hid/input_system.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include "hid/binding_set.h"
+ #include "hid/input_internal.h"
++#include "hid/private_drive_pad.h"
+ #include "hid/key_capture.h"
+ 
+ namespace rex::hid {
+@@ -62,9 +63,12 @@
+   hid::BindingSet bindings;
+   std::unique_ptr<detail::KeyboardMousePad> keyboard_mouse;
+   detail::IdlePad idle;
++  /** D-028 O-3. Null unless hid.private_drive_socket names a path, which is not the default. */
++  std::unique_ptr<detail::PrivateDrivePad> private_drive;
+   std::vector<rex::hid::IInputDriver*> sources;
+   u32 keyboard_mouse_source = 0;
+   u32 idle_source = 0;
++  u32 private_drive_source = ~0U;
+   bool started = false;
+ 
+   std::vector<u64> revisions;
+@@ -141,7 +145,8 @@
+   for (u32 source = 0; source < sources.size(); ++source) {
+     const bool is_keyboard_mouse = source == keyboard_mouse_source;
+     const bool is_idle = source == idle_source;
+-    const bool synthetic = is_keyboard_mouse || is_idle;
++    const bool is_private_drive = source == private_drive_source;
++    const bool synthetic = is_keyboard_mouse || is_idle || is_private_drive;
+     enumerated.clear();
+     sources[source]->EnumerateDevices(enumerated);
+     for (rex::hid::PadDevice& pad : enumerated) {
+@@ -160,6 +165,16 @@
+     }
+   }
+ 
++  // Requirement C of the drive mandate: a manual session is never taken over. Only this function
++  // knows what else is connected, so it is what tells the private driver whether the owner's own
++  // controller is present; the driver then refuses a client rather than sharing the pad with it.
++  if (private_drive) {
++    const bool physical = std::ranges::any_of(seen, [&](const detail::Device& device) {
++      return !device.synthetic;
++    });
++    private_drive->SetPhysicalPadPresent(physical);
++  }
++
+   detail::AssignOrdinals(devices, seen);
+   for (const detail::Device& old : devices) {
+     if (std::ranges::none_of(seen,
+@@ -354,6 +369,23 @@
+   state.sources.push_back(state.keyboard_mouse.get());
+   state.idle_source = static_cast<u32>(state.sources.size());
+   state.sources.push_back(&state.idle);
++  // D-028 O-3, started last so it can never displace a driver the owner selected. Constructed only
++  // when a socket path is configured: with none, nothing is created, nothing listens, and the
++  // devices the title sees are the ones it saw before this driver was written.
++  const std::string drive_socket = GetSettings().private_drive_socket.Get();
++  if (!drive_socket.empty()) {
++    auto drive = std::make_unique<detail::PrivateDrivePad>(
++        drive_socket, GetSettings().private_drive_session.Get(),
++        static_cast<u32>(GetSettings().private_drive_hold_ms.Get()));
++    auto started = drive->Open();
++    if (!started) {
++      REXHID_WARN("private drive not started: {}", started.error().message);
++    } else {
++      state.private_drive = std::move(drive);
++      state.private_drive_source = static_cast<u32>(state.sources.size());
++      state.sources.push_back(state.private_drive.get());
++    }
++  }
+   state.stale = true;
+   state.started = true;
+   return {};
+@@ -362,6 +394,11 @@
+ void InputSystem::Stop() {
+   State& state = *state_;
+   std::lock_guard lock(state.mutex);
++  if (state.private_drive) {
++    state.private_drive->Shutdown();
++    state.private_drive.reset();
++    state.private_drive_source = ~0U;
++  }
+   state.sources.clear();
+   state.devices.clear();
+   state.users = {};
+--- a/src/hid/CMakeLists.txt
++++ b/src/hid/CMakeLists.txt
+@@ -8,6 +8,7 @@
+   input_system.cpp
+   key_capture.cpp
+   keyboard_mouse_pad.cpp
++  private_drive_pad.cpp
+   keystroke.cpp
+   merge.cpp
+ )

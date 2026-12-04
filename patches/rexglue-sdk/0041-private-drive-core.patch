@@ -1,0 +1,618 @@
+--- /dev/null
++++ b/src/hid/private_drive.h
+@@ -0,0 +1,331 @@
++/**
++ * @file        src/hid/private_drive.h
++ *
++ * @brief       The state a private drive client sets, and the only commands it may send.
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <limits>
++#include <string_view>
++
++#include <rex/hid/pad.h>
++#include <rex/types.h>
++
++/**
++ * Decision D-028, option O-3: a driving mechanism that lives inside the game process.
++ *
++ * It exists because every mechanism outside the process was either global or focus-bound. A kernel
++ * input device reaches whatever window has focus, which is how incident INC-001 could in principle
++ * have typed into the owner's desktop; and a focus check cannot repair that, since the focus may
++ * change between reading it and sending the key. A driver inside the process has the game as its
++ * destination by construction, with no window and no kernel device involved.
++ *
++ * This header holds the part worth testing: the command grammar and the state machine. It performs
++ * no I/O, opens nothing, and -- there being no such verb -- cannot run a command of any kind. The
++ * socket that carries the text lives in private_drive.cpp.
++ *
++ * The protocol is text, one request a line, and deliberately tiny:
++ *
++ *   HELLO <session>                                  present the session token
++ *   SET <buttons> <lt> <rt> <lx> <ly> <rx> <ry> [ms] set the pad, held for ms then neutral
++ *   NEUTRAL                                          release everything now
++ *   PING                                             liveness, no effect on the pad
++ *   BYE                                              release everything and detach
++ *
++ * Nothing reads a file, names a process, or reaches outside the pad. A request that is not one of
++ * those five is refused rather than ignored: a client that mistypes must learn so instead of
++ * believing its input landed -- the lesson of press.sh exiting 0 while every key was refused.
++ */
++namespace rex::hid {
++
++enum class DriveVerb : u8 {
++  kHello,
++  kSet,
++  kNeutral,
++  kPing,
++  kBye,
++  /** Anything else: an empty line, an unknown word, a truncated or out-of-range request. */
++  kInvalid,
++};
++
++/** The replies, as fixed strings. A client needs no parser beyond the first word. */
++inline constexpr std::string_view kDriveOk = "OK";
++inline constexpr std::string_view kDrivePong = "PONG";
++inline constexpr std::string_view kDriveBye = "BYE";
++inline constexpr std::string_view kDriveErrSession = "ERR session";
++inline constexpr std::string_view kDriveErrBusy = "ERR busy";
++inline constexpr std::string_view kDriveErrVerb = "ERR verb";
++inline constexpr std::string_view kDriveErrManual = "ERR manual";
++
++struct DriveRequest final {
++  DriveVerb verb = DriveVerb::kInvalid;
++  PadState state{};
++  /** For kSet: how long the state holds before expiring. Zero asks for the configured default. */
++  u32 hold_ms = 0;
++  /** For kHello: the token offered, bounded. */
++  std::array<char, 64> session{};
++  u32 session_length = 0;
++
++  [[nodiscard]] std::string_view session_view() const noexcept {
++    return {session.data(), session_length};
++  }
++};
++
++namespace detail {
++
++/** The next whitespace-separated word, advancing `rest`. Empty when there is none left. */
++[[nodiscard]] inline std::string_view NextWord(std::string_view& rest) noexcept {
++  while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
++    rest.remove_prefix(1);
++  }
++  std::size_t end = 0;
++  while (end < rest.size() && rest[end] != ' ' && rest[end] != '\t') {
++    ++end;
++  }
++  const std::string_view word = rest.substr(0, end);
++  rest.remove_prefix(end);
++  return word;
++}
++
++/**
++ * A whole word as a number, or failure. Strict on purpose: from_chars must consume the entire word
++ * and the value must fit. "12x", "" and "300" for a u8 all fail, so a mistyped field can never be
++ * read as a different number from the one the client meant.
++ */
++template <typename T>
++[[nodiscard]] inline bool WholeNumber(std::string_view word, T& out) noexcept {
++  if (word.empty()) {
++    return false;
++  }
++  long long value = 0;
++  const char* begin = word.data();
++  const char* end = begin + word.size();
++  const std::from_chars_result parsed = std::from_chars(begin, end, value);
++  if (parsed.ec != std::errc{} || parsed.ptr != end) {
++    return false;
++  }
++  if (value < static_cast<long long>(std::numeric_limits<T>::min()) ||
++      value > static_cast<long long>(std::numeric_limits<T>::max())) {
++    return false;
++  }
++  out = static_cast<T>(value);
++  return true;
++}
++
++}  // namespace detail
++
++/**
++ * Parses one line. Never throws, never allocates, and accepts nothing it does not recognise.
++ *
++ * Numeric fields are read strictly: a field that is not a number, or does not fit its type, makes
++ * the whole request kInvalid rather than a partly applied one. A half-applied pad command is worse
++ * than a refused one, because it moves the game without the client knowing what it sent.
++ */
++[[nodiscard]] inline DriveRequest ParseDriveRequest(std::string_view line) noexcept {
++  DriveRequest request;
++  // A line may arrive with its terminator; trailing blanks are not an error.
++  while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ' ||
++                           line.back() == '\t')) {
++    line.remove_suffix(1);
++  }
++  std::string_view rest = line;
++  const std::string_view verb = detail::NextWord(rest);
++  if (verb == "PING") {
++    request.verb = DriveVerb::kPing;
++  } else if (verb == "NEUTRAL") {
++    request.verb = DriveVerb::kNeutral;
++  } else if (verb == "BYE") {
++    request.verb = DriveVerb::kBye;
++  } else if (verb == "HELLO") {
++    const std::string_view token = detail::NextWord(rest);
++    if (token.empty() || token.size() > request.session.size()) {
++      return request;  // kInvalid: an empty or oversized token is not a greeting
++    }
++    for (std::size_t i = 0; i < token.size(); ++i) {
++      request.session[i] = token[i];
++    }
++    request.session_length = static_cast<u32>(token.size());
++    request.verb = DriveVerb::kHello;
++  } else if (verb == "SET") {
++    PadState state{};
++    u32 hold = 0;
++    if (!detail::WholeNumber(detail::NextWord(rest), state.buttons) ||
++        !detail::WholeNumber(detail::NextWord(rest), state.left_trigger) ||
++        !detail::WholeNumber(detail::NextWord(rest), state.right_trigger) ||
++        !detail::WholeNumber(detail::NextWord(rest), state.thumb_lx) ||
++        !detail::WholeNumber(detail::NextWord(rest), state.thumb_ly) ||
++        !detail::WholeNumber(detail::NextWord(rest), state.thumb_rx) ||
++        !detail::WholeNumber(detail::NextWord(rest), state.thumb_ry)) {
++      return request;  // kInvalid, with nothing applied
++    }
++    const std::string_view hold_word = detail::NextWord(rest);
++    if (!hold_word.empty() && !detail::WholeNumber(hold_word, hold)) {
++      return request;
++    }
++    request.state = state;
++    request.hold_ms = hold;
++    request.verb = DriveVerb::kSet;
++  } else {
++    return request;  // kInvalid: an unknown or empty verb
++  }
++  // A stray field after a complete request means the client sent something this grammar lacks.
++  if (!detail::NextWord(rest).empty()) {
++    request.verb = DriveVerb::kInvalid;
++  }
++  return request;
++}
++
++/**
++ * The driven pad.
++ *
++ * A client must present the session token before anything else; one client at a time; every state
++ * expires on its own. The expiry is the point. A client that dies mid-press must not leave a button
++ * held for the rest of the match, so the pad returns to neutral by itself and nothing has to notice
++ * the death for that to happen.
++ */
++class DriveSession final {
++ public:
++  /** A command may not hold the pad longer than this, whatever it asks for. */
++  static constexpr u32 kMaxHoldMs = 5000;
++  static constexpr u32 kDefaultHoldMs = 400;
++
++  void Configure(std::string_view token, u32 default_hold_ms) noexcept {
++    token_length_ = static_cast<u32>(std::min(token.size(), token_.size()));
++    for (u32 i = 0; i < token_length_; ++i) {
++      token_[i] = token[i];
++    }
++    default_hold_ms_ = default_hold_ms ? std::min(default_hold_ms, kMaxHoldMs) : kDefaultHoldMs;
++  }
++
++  /**
++   * A client connects. One at a time: a second is refused rather than queued, so two drivers can
++   * never interleave presses into one pad.
++   *
++   * Refused as well while a physical pad is present, which is requirement C: the owner's own
++   * controller is never taken over by an automated session. The caller reports that, since only the
++   * input system knows what else is connected.
++   */
++  [[nodiscard]] std::string_view Attach(u64 client, bool physical_pad_present) noexcept {
++    if (client == 0) {
++      return kDriveErrVerb;
++    }
++    if (physical_pad_present) {
++      return kDriveErrManual;
++    }
++    if (client_ != 0 && client_ != client) {
++      return kDriveErrBusy;
++    }
++    client_ = client;
++    greeted_ = false;
++    state_ = PadState{};
++    hold_until_ms_ = 0;
++    return kDriveOk;
++  }
++
++  /** Detaches a client and releases the pad. Harmless for a client that was never attached. */
++  void Detach(u64 client) noexcept {
++    if (client_ != client) {
++      return;
++    }
++    client_ = 0;
++    greeted_ = false;
++    state_ = PadState{};
++    hold_until_ms_ = 0;
++  }
++
++  /** Releases everything, keeping the client attached. Used on any error. */
++  void Release() noexcept {
++    state_ = PadState{};
++    hold_until_ms_ = 0;
++  }
++
++  [[nodiscard]] std::string_view Apply(const DriveRequest& request, u64 client,
++                                       u64 now_ms) noexcept {
++    if (client == 0 || client_ != client) {
++      return kDriveErrSession;
++    }
++    if (request.verb == DriveVerb::kInvalid) {
++      // An invalid request releases the pad: the client's intent is unknown, and a held button is
++      // the one state that must never survive uncertainty.
++      Release();
++      return kDriveErrVerb;
++    }
++    if (request.verb == DriveVerb::kHello) {
++      const std::string_view expected(token_.data(), token_length_);
++      if (token_length_ == 0 || request.session_view() != expected) {
++        Release();
++        greeted_ = false;
++        return kDriveErrSession;
++      }
++      greeted_ = true;
++      return kDriveOk;
++    }
++    if (!greeted_) {
++      Release();
++      return kDriveErrSession;
++    }
++    switch (request.verb) {
++      case DriveVerb::kSet: {
++        state_ = request.state;
++        const u32 hold = request.hold_ms ? std::min(request.hold_ms, kMaxHoldMs) : default_hold_ms_;
++        hold_until_ms_ = now_ms + hold;
++        return kDriveOk;
++      }
++      case DriveVerb::kNeutral:
++        Release();
++        return kDriveOk;
++      case DriveVerb::kPing:
++        return kDrivePong;
++      case DriveVerb::kBye:
++        Detach(client);
++        return kDriveBye;
++      default:
++        Release();
++        return kDriveErrVerb;
++    }
++  }
++
++  /**
++   * Expires a held state. Called before every read, which is what makes the expiry a property of
++   * the pad rather than of the client's good behaviour.
++   */
++  void Tick(u64 now_ms) noexcept {
++    if (hold_until_ms_ != 0 && now_ms >= hold_until_ms_) {
++      Release();
++    }
++  }
++
++  /**
++   * Whether the driver should present a device at all.
++   *
++   * False until a client has both attached and greeted. That is requirement C: with no client the
++   * driver enumerates nothing, so the title sees exactly what it sees today and its behaviour is
++   * unchanged by the driver being compiled in.
++   */
++  [[nodiscard]] bool has_device() const noexcept { return client_ != 0 && greeted_; }
++
++  [[nodiscard]] PadState state() const noexcept { return has_device() ? state_ : PadState{}; }
++  [[nodiscard]] u64 client() const noexcept { return client_; }
++  [[nodiscard]] bool greeted() const noexcept { return greeted_; }
++  [[nodiscard]] u64 hold_until_ms() const noexcept { return hold_until_ms_; }
++  [[nodiscard]] u32 default_hold_ms() const noexcept { return default_hold_ms_; }
++
++ private:
++  std::array<char, 64> token_{};
++  u32 token_length_ = 0;
++  u32 default_hold_ms_ = kDefaultHoldMs;
++  u64 client_ = 0;
++  bool greeted_ = false;
++  PadState state_{};
++  u64 hold_until_ms_ = 0;
++};
++
++}  // namespace rex::hid
+--- /dev/null
++++ b/tests/unit/hid/private_drive_test.cpp
+@@ -0,0 +1,271 @@
++/**
++ * @file        tests/unit/hid/private_drive_test.cpp
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#include "rex_test.h"
++
++#include <rex/types.h>
++
++#include "hid/private_drive.h"
++
++using rex::hid::DriveRequest;
++using rex::hid::DriveSession;
++using rex::hid::DriveVerb;
++using rex::hid::ParseDriveRequest;
++using rex::hid::kDriveBye;
++using rex::hid::kDriveErrBusy;
++using rex::hid::kDriveErrManual;
++using rex::hid::kDriveErrSession;
++using rex::hid::kDriveErrVerb;
++using rex::hid::kDriveOk;
++using rex::hid::kDrivePong;
++
++namespace {
++
++constexpr u64 kClient = 7;
++constexpr u64 kOther = 9;
++constexpr std::string_view kToken = "session-abc";
++
++DriveSession Greeted(u64 client = kClient) {
++  DriveSession session;
++  session.Configure(kToken, 400);
++  REQUIRE(session.Attach(client, false) == kDriveOk);
++  REQUIRE(session.Apply(ParseDriveRequest("HELLO session-abc"), client, 0) == kDriveOk);
++  return session;
++}
++
++DriveRequest Set(std::string_view line) { return ParseDriveRequest(line); }
++
++}  // namespace
++
++// --- the grammar ------------------------------------------------------------------------------
++
++REX_TEST_CASE("the five verbs parse, and nothing else does", "[hid]") {
++  CHECK(ParseDriveRequest("PING").verb == DriveVerb::kPing);
++  CHECK(ParseDriveRequest("NEUTRAL").verb == DriveVerb::kNeutral);
++  CHECK(ParseDriveRequest("BYE").verb == DriveVerb::kBye);
++  CHECK(ParseDriveRequest("HELLO tok").verb == DriveVerb::kHello);
++  CHECK(ParseDriveRequest("SET 1 0 0 0 0 0 0").verb == DriveVerb::kSet);
++  // Everything else, including anything that looks like a way out of the grammar.
++  for (const std::string_view line : {"", " ", "ping", "QUIT", "SET", "HELLO", "EXEC ls",
++                                      "SET; rm -rf /", "../../etc/passwd", "READ /etc/shadow",
++                                      "SETX 1 0 0 0 0 0 0", "HELLO"}) {
++    CHECK(ParseDriveRequest(line).verb == DriveVerb::kInvalid);
++  }
++}
++
++REX_TEST_CASE("a line terminator and trailing blanks are not an error", "[hid]") {
++  CHECK(ParseDriveRequest("PING\n").verb == DriveVerb::kPing);
++  CHECK(ParseDriveRequest("PING\r\n").verb == DriveVerb::kPing);
++  CHECK(ParseDriveRequest("SET 1 0 0 0 0 0 0  \n").verb == DriveVerb::kSet);
++  CHECK(ParseDriveRequest("  SET 1 0 0 0 0 0 0").verb == DriveVerb::kSet);
++}
++
++REX_TEST_CASE("a field that is not a whole number refuses the whole request", "[hid]") {
++  // Half-applying a pad command is worse than refusing it: the game would move without the client
++  // knowing what it sent.
++  CHECK(ParseDriveRequest("SET 1 0 0 0 0 0").verb == DriveVerb::kInvalid);        // one short
++  CHECK(ParseDriveRequest("SET 1 0 0 0 0 0 0 0 0").verb == DriveVerb::kInvalid);  // one too many
++  CHECK(ParseDriveRequest("SET x 0 0 0 0 0 0").verb == DriveVerb::kInvalid);
++  CHECK(ParseDriveRequest("SET 1 12x 0 0 0 0 0").verb == DriveVerb::kInvalid);
++  CHECK(ParseDriveRequest("SET 1 0 0 1.5 0 0 0").verb == DriveVerb::kInvalid);
++  CHECK(ParseDriveRequest("HELLO a b").verb == DriveVerb::kInvalid);
++  CHECK(ParseDriveRequest("PING 1").verb == DriveVerb::kInvalid);
++}
++
++REX_TEST_CASE("a field outside its type is refused, not truncated", "[hid]") {
++  CHECK(ParseDriveRequest("SET 1 256 0 0 0 0 0").verb == DriveVerb::kInvalid);     // u8 trigger
++  CHECK(ParseDriveRequest("SET 65536 0 0 0 0 0 0").verb == DriveVerb::kInvalid);   // u16 buttons
++  CHECK(ParseDriveRequest("SET 1 0 0 32768 0 0 0").verb == DriveVerb::kInvalid);   // i16 stick
++  CHECK(ParseDriveRequest("SET 1 0 0 -32769 0 0 0").verb == DriveVerb::kInvalid);
++  // And the edges, which must be accepted.
++  CHECK(ParseDriveRequest("SET 65535 255 255 32767 -32768 32767 -32768").verb == DriveVerb::kSet);
++}
++
++REX_TEST_CASE("the sticks and triggers arrive as sent", "[hid]") {
++  const DriveRequest request = ParseDriveRequest("SET 4096 10 20 -300 400 -500 600 250");
++  REQUIRE(request.verb == DriveVerb::kSet);
++  CHECK(request.state.buttons == 4096);
++  CHECK(request.state.left_trigger == 10);
++  CHECK(request.state.right_trigger == 20);
++  CHECK(request.state.thumb_lx == -300);
++  CHECK(request.state.thumb_ly == 400);
++  CHECK(request.state.thumb_rx == -500);
++  CHECK(request.state.thumb_ry == 600);
++  CHECK(request.hold_ms == 250);
++}
++
++// --- the session ------------------------------------------------------------------------------
++
++REX_TEST_CASE("with no client there is no device and the pad is neutral", "[hid]") {
++  // Requirement C: the title must see exactly what it sees today when nothing drives it.
++  DriveSession session;
++  session.Configure(kToken, 400);
++  CHECK_FALSE(session.has_device());
++  CHECK(session.state().buttons == 0);
++  CHECK(session.client() == 0);
++  // A command from nobody changes nothing.
++  CHECK(session.Apply(Set("SET 1 0 0 0 0 0 0"), 0, 0) == kDriveErrSession);
++  CHECK_FALSE(session.has_device());
++}
++
++REX_TEST_CASE("nothing is accepted before the session token", "[hid]") {
++  DriveSession session;
++  session.Configure(kToken, 400);
++  REQUIRE(session.Attach(kClient, false) == kDriveOk);
++  CHECK_FALSE(session.has_device());  // attached is not greeted
++  CHECK(session.Apply(Set("SET 4096 0 0 0 0 0 0"), kClient, 0) == kDriveErrSession);
++  CHECK(session.state().buttons == 0);
++  CHECK(session.Apply(Set("HELLO wrong-token"), kClient, 0) == kDriveErrSession);
++  CHECK_FALSE(session.greeted());
++  CHECK(session.Apply(Set("HELLO session-abc"), kClient, 0) == kDriveOk);
++  CHECK(session.has_device());
++}
++
++REX_TEST_CASE("an empty configured token accepts nobody", "[hid]") {
++  // A driver enabled without a token must not be open to any client that happens to connect.
++  DriveSession session;
++  session.Configure("", 400);
++  REQUIRE(session.Attach(kClient, false) == kDriveOk);
++  CHECK(session.Apply(Set("HELLO anything"), kClient, 0) == kDriveErrSession);
++  CHECK_FALSE(session.has_device());
++}
++
++REX_TEST_CASE("a second client is refused, never interleaved", "[hid]") {
++  DriveSession session = Greeted();
++  CHECK(session.Attach(kOther, false) == kDriveErrBusy);
++  CHECK(session.client() == kClient);
++  CHECK(session.Apply(Set("SET 4096 0 0 0 0 0 0"), kOther, 0) == kDriveErrSession);
++  CHECK(session.state().buttons == 0);
++  // The attached client still works, unaffected by the intruder.
++  CHECK(session.Apply(Set("SET 4096 0 0 0 0 0 0"), kClient, 0) == kDriveOk);
++  CHECK(session.state().buttons == 4096);
++}
++
++REX_TEST_CASE("a physical pad is never taken over", "[hid]") {
++  // Requirement C, the two modes kept apart: while the owner's controller is present, an automated
++  // client is refused outright rather than sharing the pad with it.
++  DriveSession session;
++  session.Configure(kToken, 400);
++  CHECK(session.Attach(kClient, true) == kDriveErrManual);
++  CHECK(session.client() == 0);
++  CHECK_FALSE(session.has_device());
++  // And once the controller is gone, the same client may attach.
++  CHECK(session.Attach(kClient, false) == kDriveOk);
++}
++
++REX_TEST_CASE("a held button expires on its own", "[hid]") {
++  DriveSession session = Greeted();
++  REQUIRE(session.Apply(Set("SET 4096 0 0 0 0 0 0 100"), kClient, 1000) == kDriveOk);
++  CHECK(session.state().buttons == 4096);
++  session.Tick(1050);
++  CHECK(session.state().buttons == 4096);  // still inside its hold
++  session.Tick(1100);
++  CHECK(session.state().buttons == 0);  // exactly at the deadline
++  CHECK(session.hold_until_ms() == 0);
++}
++
++REX_TEST_CASE("a client that dies mid-press leaves no button held", "[hid]") {
++  // The abrupt stop: no BYE, no disconnect seen, nothing notices. The pad must still go neutral,
++  // which is why the expiry belongs to the pad and not to the client's good behaviour.
++  DriveSession session = Greeted();
++  REQUIRE(session.Apply(Set("SET 4096 255 255 32767 32767 0 0"), kClient, 5000) == kDriveOk);
++  CHECK(session.state().buttons == 4096);
++  session.Tick(5000 + session.default_hold_ms());
++  CHECK(session.state().buttons == 0);
++  CHECK(session.state().left_trigger == 0);
++  CHECK(session.state().thumb_lx == 0);
++}
++
++REX_TEST_CASE("a hold longer than the bound is clamped, not honoured", "[hid]") {
++  DriveSession session = Greeted();
++  REQUIRE(session.Apply(Set("SET 4096 0 0 0 0 0 0 999999"), kClient, 0) == kDriveOk);
++  CHECK(session.hold_until_ms() == DriveSession::kMaxHoldMs);
++  session.Tick(DriveSession::kMaxHoldMs);
++  CHECK(session.state().buttons == 0);
++}
++
++REX_TEST_CASE("a disconnection releases the pad and the slot", "[hid]") {
++  DriveSession session = Greeted();
++  REQUIRE(session.Apply(Set("SET 4096 0 0 0 0 0 0"), kClient, 0) == kDriveOk);
++  session.Detach(kClient);
++  CHECK(session.state().buttons == 0);
++  CHECK_FALSE(session.has_device());
++  CHECK(session.client() == 0);
++  // The slot is free again, and the new client must greet afresh.
++  CHECK(session.Attach(kOther, false) == kDriveOk);
++  CHECK_FALSE(session.has_device());
++}
++
++REX_TEST_CASE("detaching someone else changes nothing", "[hid]") {
++  DriveSession session = Greeted();
++  REQUIRE(session.Apply(Set("SET 4096 0 0 0 0 0 0"), kClient, 0) == kDriveOk);
++  session.Detach(kOther);
++  CHECK(session.has_device());
++  CHECK(session.state().buttons == 4096);
++}
++
++REX_TEST_CASE("BYE releases and detaches", "[hid]") {
++  DriveSession session = Greeted();
++  REQUIRE(session.Apply(Set("SET 4096 0 0 0 0 0 0"), kClient, 0) == kDriveOk);
++  CHECK(session.Apply(Set("BYE"), kClient, 0) == kDriveBye);
++  CHECK_FALSE(session.has_device());
++  CHECK(session.state().buttons == 0);
++}
++
++REX_TEST_CASE("NEUTRAL releases without detaching", "[hid]") {
++  DriveSession session = Greeted();
++  REQUIRE(session.Apply(Set("SET 4096 200 0 0 0 0 0"), kClient, 0) == kDriveOk);
++  CHECK(session.Apply(Set("NEUTRAL"), kClient, 0) == kDriveOk);
++  CHECK(session.state().buttons == 0);
++  CHECK(session.state().left_trigger == 0);
++  CHECK(session.has_device());
++}
++
++REX_TEST_CASE("PING answers without touching the pad", "[hid]") {
++  DriveSession session = Greeted();
++  REQUIRE(session.Apply(Set("SET 4096 0 0 0 0 0 0 1000"), kClient, 0) == kDriveOk);
++  const u64 deadline = session.hold_until_ms();
++  CHECK(session.Apply(Set("PING"), kClient, 500) == kDrivePong);
++  CHECK(session.state().buttons == 4096);
++  CHECK(session.hold_until_ms() == deadline);  // a ping does not extend a hold
++}
++
++REX_TEST_CASE("an invalid command releases the pad rather than leaving it held", "[hid]") {
++  DriveSession session = Greeted();
++  REQUIRE(session.Apply(Set("SET 4096 255 0 0 0 0 0"), kClient, 0) == kDriveOk);
++  CHECK(session.Apply(Set("EXEC rm -rf /"), kClient, 0) == kDriveErrVerb);
++  CHECK(session.state().buttons == 0);
++  CHECK(session.state().left_trigger == 0);
++  CHECK(session.has_device());  // refused, not disconnected
++}
++
++REX_TEST_CASE("a greeting with the wrong token drops the greeting it had", "[hid]") {
++  DriveSession session = Greeted();
++  REQUIRE(session.Apply(Set("SET 4096 0 0 0 0 0 0"), kClient, 0) == kDriveOk);
++  CHECK(session.Apply(Set("HELLO not-the-token"), kClient, 0) == kDriveErrSession);
++  CHECK_FALSE(session.has_device());
++  CHECK(session.state().buttons == 0);
++}
++
++REX_TEST_CASE("a token of the maximum length round-trips, a longer one is refused", "[hid]") {
++  const std::string long_token(64, 'a');
++  const std::string too_long(65, 'a');
++  DriveSession session;
++  session.Configure(long_token, 400);
++  REQUIRE(session.Attach(kClient, false) == kDriveOk);
++  CHECK(session.Apply(ParseDriveRequest("HELLO " + long_token), kClient, 0) == kDriveOk);
++  CHECK(ParseDriveRequest("HELLO " + too_long).verb == DriveVerb::kInvalid);
++}
++
++REX_TEST_CASE("a zero default hold falls back to the built-in one", "[hid]") {
++  DriveSession session;
++  session.Configure(kToken, 0);
++  CHECK(session.default_hold_ms() == DriveSession::kDefaultHoldMs);
++  session.Configure(kToken, 99999);
++  CHECK(session.default_hold_ms() == DriveSession::kMaxHoldMs);
++}
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -11,6 +11,7 @@
+   hid/sdl3_input_test.cpp
+   hid/bindings_test.cpp
+   hid/input_source_test.cpp
++  hid/private_drive_test.cpp
+   hid/key_capture_test.cpp
+   hid/key_chord_test.cpp
+   hid/virtual_key_test.cpp
