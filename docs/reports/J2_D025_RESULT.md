@@ -3000,3 +3000,69 @@ avec les compteurs de région de 0029, qui ont mesuré deux chemins sur plusieur
 comme un fait.
 
 Ordre proposé : 0031 d'abord, lu sur un match ; puis 0032, écrit en sachant ce que 0031 aura dit.
+
+## 37. Pourquoi le clavier n'atteignait pas le titre : deux défauts cumulés, dont une erreur de ma part
+
+Le porteur a débranché la manette le 4 décembre pour me permettre de naviguer moi-même. Le clavier
+ne commandait toujours rien. La cause n'est pas celle que j'avais annoncée.
+
+### 37.1 Ce que j'avais affirmé, et qui était faux
+
+J'avais écrit que `ChooseDeviceLocked` garde un seul périphérique par utilisateur et qu'une manette
+physique, maintenue « dernier périphérique actif » par sa dérive au repos, occupait l'utilisateur 0
+et empêchait le clavier d'atteindre le titre. **C'était faux.**
+
+### 37.2 La cause réelle
+
+```cpp
+bool KeyboardMousePad::IsEnabled() const {
+  return settings_.mnk_mode.Get() || settings_.mnk_passthrough.Get();
+}
+
+void KeyboardMousePad::EnumerateDevices(std::vector<rex::hid::PadDevice>& out) {
+  if (!IsEnabled()) {
+    return;
+  }
+  ...
+```
+
+`hid.mnk_mode` et `hid.mnk_passthrough` valent **`false`** par défaut
+(`include/rex/hid/input_system.h`). Sans l'un des deux, `EnumerateDevices` n'énumère **aucun**
+clavier : le clavier n'est pas une manette du tout. Il ne s'agissait donc pas d'un conflit de
+périphériques, mais d'un périphérique qui n'existait pas.
+
+Et un second défaut masquait le premier : jusqu'à la correction du §24.1, le fichier de
+configuration **n'était pas lu**. Activer le réglage n'aurait rien changé. Les deux défauts se
+cumulaient, et c'est pourquoi aucun essai antérieur n'a pu l'établir.
+
+### 37.3 Vérification
+
+`[hid] mnk_mode = true` ajouté à la configuration de lancement, puis un appui maintenu sur Entrée :
+
+```
+input: 2669 polls so far, user 0 last told buttons 0x0010, ...
+input: 2731 polls so far, user 0 last told buttons 0x0010, ...
+input: 2793 polls so far, user 0 last told buttons 0x0010, ...
+```
+
+`0x0010` est le bouton START. **Le titre reçoit les commandes du clavier.** Retirer la section
+rétablit le défaut, sans reconstruction.
+
+### 37.4 Ce que cela change, et ce que cela ne change pas
+
+Cela **ne change pas** le §22.1 : pendant l'essai du porteur, les boutons et les axes atteignaient
+bien le titre, parce qu'une manette physique était branchée et qu'une manette, elle, est toujours
+énumérée. La mesure était juste ; mon explication de l'échec des injections ne l'était pas.
+
+Cela change la méthode : je peux désormais piloter le jeu sans solliciter le porteur. La table des
+liaisons est celle du SDK et non celle que je supposais — croix directionnelle sur **Shift+flèche**,
+stick gauche sur **W A S D**, flèches nues sur le **stick droit** —, ce qui explique pourquoi mes
+premiers appuis de direction ne produisaient rien.
+
+### 37.5 Limite de la navigation à l'aveugle
+
+Je ne regarde pas l'image (D-007) et je lis la phase dans la signature des dessins par trame, qui
+est fiable : au repos elle est stable à ±0,5 dessin, et chaque appui utile la déplace. Elle dit
+**où j'en suis**, pas **ce que l'écran propose**. Progression obtenue en aveugle : 30 → 53 → 72 →
+198 → 403 → 165 → 190/207 → 212, avec le débit des maths vectorielles resté à **0**, donc hors
+match. Atteindre un match exige de connaître les intitulés, ce que seul le porteur voit.
