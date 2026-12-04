@@ -4616,3 +4616,59 @@ occurrences au-delà de la borne** — mieux que les 98 031 du §58, mais une fo
 n'est toujours pas une forme absente du jeu. Les 69 formes contaminées dès leur premier mot ne disent
 rien d'une frontière. La ligne dominante est 16 cas sur 37, soit un motif net et non une loi. Et tout
 ceci demeure au **niveau 1** du §54.2 : des motifs binaires.
+
+## 60. La base des paquets ne vient pas du code : elle vient des données
+
+Investigation statique, sans exécution ni injection, pendant la suspension du pilotage.
+
+### 60.1 Ce qui a été cherché, et n'existe pas
+
+Un en-tête de paquet de type 0 visant le bloc des constantes vaut `((count-1) << 16) | base`, avec
+`base = 0x4000 + 4c`. Trois recherches, toutes exhaustives sur le code généré :
+
+| Recherche | Résultat |
+|---|---|
+| `ori rX,rX,16384` alimentant **effectivement** une écriture dans l'anneau | **2 sites**, tous deux base immédiate c0, 48 registres (§58.2) |
+| les 254 autres bases du bloc comme immédiat alimentant l'anneau | **aucun** |
+| `addi rX,rY,16384`, forme d'une base **calculée** | 27 sites, **aucun** ne vise le bloc |
+
+Les 27 sites de la troisième ligne méritent d'être nommés pour ce qu'ils sont, afin que personne ne
+les reprenne comme une piste : ce sont des **arrondis en virgule fixe**. Le motif est invariable —
+`addi r11,r11,16384` suivi de `srawi r11,r11,15` — soit l'ajout d'un demi en format 1.15 avant une
+division par 32768. Rien à voir avec un registre de constantes.
+
+Les onze écritures dans l'anneau de `sub_82739C48` ont également été lues une à une. Leurs en-têtes
+sont `0x000005C8`, `0x00020000`, `0xC0006000` et des valeurs calculées depuis des champs de
+structure — **aucune** ne porte une base du bloc des constantes.
+
+### 60.2 Ce que ce résultat négatif dit
+
+La mesure du §58 est catégorique : des paquets de type 0 arrivent sur **128 formes distinctes au
+moins**, avec des bases allant de c0 à c252. Le code ne contient pourtant aucune construction
+d'une telle base. Les deux faits ne se contredisent pas : ils impliquent que **l'indice de registre
+n'est pas écrit dans le code, mais lu dans les données**.
+
+Autrement dit le titre ne dit pas « écris à partir de c64 » : il parcourt une description — très
+probablement des triplets *(registre, nombre, pointeur)* — et l'indice vient de cette description.
+C'est la pratique usuelle d'un moteur qui téléverse des blocs de constantes décrits par les
+matériaux, et cela explique du même coup la **variété** des formes observées, qu'un code à bases
+immédiates ne pourrait pas produire.
+
+### 60.3 La conséquence sur la recherche du producteur, et sa part d'hypothèse
+
+Si l'indice vient des données, alors la question « qui écrit c64-c191 » est mal posée. Ce qu'il faut
+trouver, ce sont les **tampons sources** que ces descriptions désignent, et c'est là que les valeurs
+non numériques se trouvent déjà (§55.2 : elles sont invalides avant la transmission).
+
+Et cela se combine au §59 d'une manière qui se tient : la contamination siège **à la queue** du bloc
+écrit, par vecteurs entiers, le plus souvent sur les **trois dernières constantes**. Un bloc dont le
+*nombre déclaré* dépasse les données valides de son tampon produirait exactement cela — une queue de
+non-nombres, alignée sur les vecteurs, à une position relative à la fin et non à une adresse absolue.
+
+**C'est une hypothèse, et elle est nommée comme telle.** Elle est cohérente avec quatre mesures
+indépendantes — l'alignement sur le composant 0 (106 sur 106), la position relative à la fin, la
+variété des formes, et l'invalidité amont — mais aucune mesure ne l'a encore testée. Ce qui la
+testerait : lire le triplet au moment de l'émission et comparer le nombre déclaré à la taille du
+tampon. Cela demande une exécution, donc l'arbitrage du porteur sur la reprise du pilotage.
+
+Rien de tout cela ne sort du **niveau 1** du §54.2.
