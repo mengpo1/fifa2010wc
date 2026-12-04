@@ -3449,3 +3449,67 @@ Un mécanisme reste à écarter ou à retenir, et il est bon marché à tester :
 seul profil compatible avec les 8,45 millions de NaN et les zéro infinis mesurés. Et ce projet a
 déjà touché à l'horloge invitée (correctif 0012). Si deux lectures consécutives de l'horloge rendent
 la même valeur, l'écart vaut zéro, et une animation qui divise par cet écart produit la graine.
+
+## 43. La graine fait une matrice, et la propagation a la forme d'un squelette
+
+### 43.1 L'arithmétique de la graine
+
+| Seconde | NaN/s dans `c64-95` | Par trame à 60 im/s | En constantes | En matrices 3×4 |
+|---|---|---|---|---|
+| 05:41:21 | 720 | 12 mots | **3** | **1** |
+| 05:41:22 | 1 080 | 18 mots | 4,5 | 1,5 |
+| 05:41:23 | 158 132 | 2 636 mots | 659 | ~220 |
+| 05:41:24 et après | ~267 000 | ~4 450 mots | ~1 112 | ~370 |
+
+Une matrice d'os est **trois constantes** de quatre flottants — une matrice 3×4, la forme usuelle
+d'une transformation rigide. La graine mesurée est donc **une seule matrice par trame**, puis une
+et demie, puis deux cent vingt.
+
+### 43.2 Ce que cette progression dit du mécanisme
+
+Une contamination qui part d'**une** matrice, double presque, puis saute à deux cents en une
+seconde, et sature ensuite : c'est la forme d'une **hiérarchie**. Un squelette se calcule en
+multipliant la matrice d'un os par celle de son parent ; un NaN dans un parent contamine tous ses
+enfants à la trame suivante, et le nombre d'os atteints croît en descendant l'arbre jusqu'à le
+couvrir entièrement.
+
+C'est cohérent avec tout le faisceau :
+
+| Observation | Expliquée par |
+|---|---|
+| Charge **canonique** conservée (`0x7FC00000`) | un NaN propagé garde sa mantisse |
+| L'autre charge est `0xFFC00000` | `vnmsubfp`, émis comme `xor(..., 0x80000000)`, retourne le signe |
+| **Zéro infini**, jamais | une multiplication de matrices propage sans jamais déborder |
+| Deux secondes saines au départ | le temps que le NaN descende l'arbre |
+| Saturation à 95 %, pas 100 % | les os de la racine et les objets non articulés restent sains |
+| Le ballon s'affiche et bouge | il n'a pas de squelette |
+
+### 43.3 Ce qui reste, et l'instrument qui le nomme
+
+Il reste **l'os zéro** : quelle matrice devient NaN la première, et pourquoi.
+
+La capture de première écriture du correctif 0032 ne suffit pas : elle est émise **une fois par
+run**, et elle a donc tiré sur l'évènement de 05:13:39 dans un menu, pas sur la graine du match.
+L'instrument qui la nommerait est une variante bornée : garder la **première écriture non finie de
+chaque région**, avec son indice de constante — ce qui dit quelle ligne de quelle matrice part la
+première — et non une seule pour tout le processus.
+
+C'est petit, c'est borné, et cela ne demande ni régénération ni essai du porteur, seulement une
+réédition de liens. Je ne l'écris pas dans l'immédiat : la prédiction du §42.4 attend une réponse
+du porteur, et si les joueurs sont bien visibles deux secondes au début d'un match, le mécanisme
+est confirmé de bout en bout et l'instrument suivant se conçoit en le sachant.
+
+### 43.4 Candidat de mécanisme pour la graine, et pourquoi il reste ouvert
+
+Une division `0 / 0` rend exactement le NaN canonique **sans aucun infini**, seul profil compatible
+avec les mesures. Le titre lit l'heure directement dans `KeTimeStampBundle`, une structure de la
+mémoire invitée que le correctif 0018 a rendue complète et qu'un minuteur rafraîchit toutes les
+**millisecondes**. À 60 images par seconde la trame dure 16,7 ms, donc un écart par trame ne peut
+pas être nul — mais une étape qui lirait cette structure **plus d'une fois par milliseconde**
+verrait, elle, un écart nul.
+
+Ce candidat ne peut pas être observé directement : le titre lit la structure en mémoire, sans
+passer par un appel que le SDK pourrait intercepter. Ce qui est mesurable est la **cadence réelle**
+du rafraîchissement : si le minuteur ne tient pas la milliseconde et avance par bonds, la fenêtre
+pendant laquelle un écart vaut zéro s'élargit d'autant. C'est l'autre instrument à écrire, et il
+est indépendant du premier.
