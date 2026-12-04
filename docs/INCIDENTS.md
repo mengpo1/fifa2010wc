@@ -6,7 +6,7 @@
 
 | ID | Date | Sujet | État |
 |---|---|---|---|
-| INC-001 | 2026-12-03 → 2026-12-04 | Processus et démon d'injection survivant à leur session | Corrigé pour la partie harnais ; dispositif d'injection suspendu, solution pérenne soumise |
+| INC-001 | 2026-12-03 → 2026-12-04 | Processus et démon d'injection survivant à leur session | Corrigé (D-037) ; injection globale retirée, dispositif O-3 retenu (D-038), premier essai réel en attente de validation |
 
 ---
 

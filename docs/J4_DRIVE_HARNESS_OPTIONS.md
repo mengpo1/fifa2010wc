@@ -1,6 +1,7 @@
 # Dispositif de pilotage du titre — options soumises à arbitrage
 
-> Demandé au point C du mandat « Sécurisation du harnais de pilotage » (2026-12-04), à la suite de
+> Demandé au point C du mandat « Sécurisation du harnais de pilotage » (2026-12-04), arbitré par
+> **D-038**, à la suite de
 > l'incident INC-001. **Rien de ce document n'est implémenté.** Les restrictions du point E restent
 > en vigueur : aucun usage de `ydotool`, aucune injection globale, aucun lancement automatisé du jeu,
 > aucune modification des paramètres de sécurité du système.

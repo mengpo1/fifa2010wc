@@ -632,6 +632,26 @@ in
   # defects were found by these cases and not by reading -- setsid splitting the recorded pid, a
   # background child holding a command substitution's pipe open, and an EXIT trap inherited by a
   # subshell that then killed what the subshell had just started.
+  # The decision register's two halves must agree. They did not: two new decisions were filed as
+  # D-027 and D-028 while those numbers already belonged to G-5 and to the J3-01..J3-11
+  # arbitrations, and nothing caught it because the summary table stopped at D-026 while the
+  # sections ran to D-036 -- so the table one reads to find the next free number was itself the
+  # thing that was wrong. This compares the halves, and scans every document for a citation of an
+  # identifier the register does not define.
+  decisions-audit = pkgs.runCommand "decisions-audit" { } ''
+    set -euo pipefail
+    mkdir -p "$out"
+    ${python}/bin/python3 -I ${self}/tools/decisions_audit.py --selftest > "$out/selftest.txt" 2>&1 \
+      || { cat "$out/selftest.txt"; exit 1; }
+    grep -q "^8 passed, 0 failed$" "$out/selftest.txt" \
+      || { echo "the case count changed; update this check"; cat "$out/selftest.txt"; exit 1; }
+    ${python}/bin/python3 -I ${self}/tools/decisions_audit.py ${self}/docs/DECISIONS.md \
+      --also ${self}/docs/INCIDENTS.md ${self}/docs/J4_DRIVE_MECHANISM.md \
+             ${self}/docs/J4_DRIVE_HARNESS_OPTIONS.md ${self}/docs/ROADMAP.md \
+      > "$out/register.txt" 2>&1 || { cat "$out/register.txt"; exit 1; }
+    tail -n 1 "$out/register.txt"
+  '';
+
   drive-guard-selftest =
     pkgs.runCommand "drive-guard-selftest"
       { nativeBuildInputs = [ pkgs.procps pkgs.coreutils pkgs.gnugrep pkgs.util-linux ]; } ''

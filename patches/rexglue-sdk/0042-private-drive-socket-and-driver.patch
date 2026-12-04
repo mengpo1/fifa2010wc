@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/src/hid/private_drive_pad.h
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,164 @@
 +/**
 + * @file        src/hid/private_drive_pad.h
 + *
@@ -16,6 +16,7 @@
 +#include <atomic>
 +#include <mutex>
 +#include <string>
++#include <sys/stat.h>
 +#include <thread>
 +#include <vector>
 +
@@ -29,18 +30,45 @@
 +namespace rex::hid::detail {
 +
 +/**
-+ * Decision D-028, option O-3.
++ * Decision D-038, option O-3.
 + *
 + * Disabled unless `hid.private_drive_socket` names a path, and not constructed at all otherwise, so
-+ * a normal run is byte-for-byte the run it was before this existed. No network: the socket is
-+ * AF_UNIX and nothing here creates any other family. No privilege, no device node, no focus.
++ * a normal run is the run it was before this existed. No network: the socket is AF_UNIX and nothing
++ * here creates any other family. No privilege, no device node, no focus.
 + *
 + * The protocol and the state machine are in private_drive.h, which does no I/O and carries the
 + * synthetic tests. This class is the thin part: a listening socket, one client at a time, a thread
-+ * that reads lines and a pad that goes neutral whenever anything goes wrong.
++ * that reads lines, and a pad that goes neutral whenever anything goes wrong.
++ *
++ * The four reserves of the independent review, and what answers each:
++ *
++ * HID-01, a controller plugged in during an automated session. The flag is not merely consulted at
++ * the door any more: SetPhysicalPadPresent(true) **revokes** the session at once, under the mutex,
++ * so the next read is neutral before the serving thread has even woken. It also defaults to true --
++ * a manual session is assumed until the input system says otherwise -- because the first refresh
++ * happens after Open(), and a client connecting in that window used to be accepted unconditionally.
++ *
++ * HID-02, a client that stops reading. Every socket operation is non-blocking. A blocking send into
++ * a full socket used to stop the serving loop, which stopped the expiry with a button held and made
++ * Shutdown() join for ever while holding the input system's mutex: the title could not exit. A
++ * reply that cannot be written is dropped and counted.
++ *
++ * HID-03, authentication that never completes. A client that attaches and does not greet is closed
++ * after kGreetMs, and a greeted client that falls silent is detached after kIdleMs. Without those,
++ * one stuck client held the only slot for the life of the process.
++ *
++ * HID-04, ownership. Nothing is unlinked that this object cannot prove it created: the device and
++ * inode of the socket are recorded at bind time and verified before removal. Open() uses lstat,
++ * refuses a symlink, and probes a socket already at the path with connect() -- a live peer means
++ * another instance owns it, so it is refused rather than removed.
 + */
 +class PrivateDrivePad final : public rex::hid::IInputDriver {
 + public:
++  /** A client has this long to present the token before it is closed. */
++  static constexpr u64 kGreetMs = 3000;
++  /** A greeted client that says nothing for this long is detached. */
++  static constexpr u64 kIdleMs = 30000;
++
 +  PrivateDrivePad(std::string socket_path, std::string session_token, u32 hold_ms);
 +  ~PrivateDrivePad() override;
 +
@@ -53,32 +81,56 @@
 +   * Binds the socket and starts the serving thread. Separate from Initialize because this driver is
 +   * created by the input system rather than by the driver factory, and so has no context to pass:
 +   * conjuring one by dereferencing a null pointer would be undefined behaviour, whatever the
-+   * override ignores.
++   * override ignores. Refuses when already open, since assigning over a joinable thread would call
++   * std::terminate.
 +   */
 +  [[nodiscard]] Result<void> Open();
 +  [[nodiscard]] Result<void> Initialize(rex::IDriverContext&) override { return Open(); }
 +  void Shutdown() override;
-+  u64 GetDeviceRevision() const override { return revision_.load(std::memory_order_relaxed); }
++
++  u64 GetDeviceRevision() const override { return revision_.load(std::memory_order_acquire); }
 +  void EnumerateDevices(std::vector<rex::hid::PadDevice>& out) override;
 +  [[nodiscard]] Result<rex::hid::PadState> GetDeviceState(rex::hid::PadDeviceID id) override;
-+  [[nodiscard]] Result<rex::hid::PadCapabilities> GetDeviceCapabilities(rex::hid::PadDeviceID id) override;
++  [[nodiscard]] Result<rex::hid::PadCapabilities> GetDeviceCapabilities(
++      rex::hid::PadDeviceID id) override;
 +  [[nodiscard]] Result<void> SetDeviceVibration(rex::hid::PadDeviceID id,
-+                                  const rex::hid::PadVibration& vibration) override;
++                                                const rex::hid::PadVibration& vibration) override;
 +
 +  /**
-+   * Requirement C: told by the input system, which is the only part that knows what else is
-+   * connected. While this is true a client is refused, so a manual session is never taken over.
++   * Requirement C: told by the input system, the only part that knows what else is connected.
++   *
++   * True revokes any session in progress immediately, not just at the next connection. The review
++   * found that an existing client kept driving while the owner's controller was merged with it into
++   * the same user, which is the takeover requirement C forbids.
 +   */
-+  void SetPhysicalPadPresent(bool present) noexcept {
-+    physical_pad_present_.store(present, std::memory_order_relaxed);
++  void SetPhysicalPadPresent(bool present) noexcept;
++
++  /** Whether a client is attached and has greeted. */
++  [[nodiscard]] bool driving() const noexcept { return driving_.load(std::memory_order_acquire); }
++  /** Replies dropped because the client was not reading. Reported, never silent. */
++  [[nodiscard]] u64 dropped_replies() const noexcept {
++    return dropped_replies_.load(std::memory_order_relaxed);
++  }
++  /**
++   * Shortens the two deadlines, for the tests alone. Without it the idle case would need a
++   * thirty-second test, and a deadline nobody exercises is a deadline nobody can trust.
++   */
++  void SetDeadlinesForTest(u64 greet_ms, u64 idle_ms) noexcept {
++    greet_ms_ = greet_ms;
++    idle_ms_ = idle_ms;
 +  }
 +
-+  /** For the tests and for the log: whether a client is attached and has greeted. */
-+  [[nodiscard]] bool driving() const noexcept { return driving_.load(std::memory_order_relaxed); }
++  /** Sessions revoked because a physical pad appeared. */
++  [[nodiscard]] u64 revocations() const noexcept {
++    return revocations_.load(std::memory_order_relaxed);
++  }
 +
 + private:
 +  void Serve();
 +  void CloseClient();
++  void PublishDriving(bool now_driving);
++  /** True only when the path still holds the very socket this object bound. */
++  [[nodiscard]] bool OwnsSocketPath() const;
 +
 +  const std::string socket_path_;
 +  const std::string session_token_;
@@ -87,22 +139,35 @@
 +  int listen_fd_ = -1;
 +  int client_fd_ = -1;
 +  u64 client_id_ = 0;
++  u64 client_since_ms_ = 0;
++  u64 client_spoke_ms_ = 0;
 +  std::string pending_;
 +
++  /** Set once the bind succeeds, with the identity of what was bound. HID-04. */
++  bool bound_ = false;
++  dev_t bound_dev_ = 0;
++  ino_t bound_ino_ = 0;
++
 +  DriveSession session_;
-+  std::mutex session_mutex_;
++  mutable std::mutex session_mutex_;
 +
 +  std::thread thread_;
 +  std::atomic<bool> stop_{false};
 +  std::atomic<bool> driving_{false};
-+  std::atomic<bool> physical_pad_present_{false};
++  /** True until the input system says there is no physical pad: a manual session is assumed. */
++  std::atomic<bool> physical_pad_present_{true};
++  std::atomic<bool> revoke_{false};
 +  std::atomic<u64> revision_{1};
++  std::atomic<u64> dropped_replies_{0};
++  std::atomic<u64> revocations_{0};
++  u64 greet_ms_ = kGreetMs;
++  u64 idle_ms_ = kIdleMs;
 +};
 +
 +}  // namespace rex::hid::detail
 --- /dev/null
 +++ b/src/hid/private_drive_pad.cpp
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,421 @@
 +/**
 + * @file        src/hid/private_drive_pad.cpp
 + *
@@ -146,36 +211,95 @@
 +      duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 +}
 +
++/**
++ * Whether a socket at this path has a live peer. HID-04: a socket already there may belong to
++ * another instance of the title, and removing it would take that instance's driver away. A
++ * connect() that succeeds proves someone is listening; ECONNREFUSED proves nobody is.
++ */
++bool SocketHasAPeer(const std::string& path) {
++  if (path.size() + 1 > sizeof(sockaddr_un::sun_path)) {
++    return false;
++  }
++  const int probe = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++  if (probe < 0) {
++    return true;  // cannot prove it is free, so treat it as taken
++  }
++  sockaddr_un address{};
++  address.sun_family = AF_UNIX;
++  std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
++  const int connected = ::connect(probe, reinterpret_cast<sockaddr*>(&address), sizeof(address));
++  const int failure = errno;
++  ::close(probe);
++  if (connected == 0) {
++    return true;
++  }
++  // ECONNREFUSED is the stale case: the inode exists, nobody listens.
++  return failure != ECONNREFUSED;
++}
++
 +}  // namespace
 +
 +PrivateDrivePad::PrivateDrivePad(std::string socket_path, std::string session_token, u32 hold_ms)
 +    : socket_path_(std::move(socket_path)), session_token_(std::move(session_token)),
 +      hold_ms_(hold_ms) {
-+  session_.Configure(session_token_, hold_ms_);
++  // An over-long token is a misconfiguration, not something to silently shorten: Configure accepts
++  // nobody in that case, and the driver says so rather than matching on a prefix.
++  if (session_token_.size() > DriveSession::kMaxTokenLength) {
++    REXHID_WARN("private drive: the session token is longer than {} bytes; nobody will be accepted",
++                DriveSession::kMaxTokenLength);
++    session_.Configure(std::string_view{}, hold_ms_);
++  } else {
++    session_.Configure(session_token_, hold_ms_);
++  }
 +}
 +
 +PrivateDrivePad::~PrivateDrivePad() {
 +  Shutdown();
 +}
 +
++bool PrivateDrivePad::OwnsSocketPath() const {
++  if (!bound_ || socket_path_.empty()) {
++    return false;
++  }
++  struct stat now{};
++  if (::lstat(socket_path_.c_str(), &now) != 0) {
++    return false;
++  }
++  // The device and inode recorded at bind time: proof that this is the very socket we created, and
++  // not a file that has since taken its place.
++  return S_ISSOCK(now.st_mode) && now.st_dev == bound_dev_ && now.st_ino == bound_ino_;
++}
++
 +Result<void> PrivateDrivePad::Open() {
++  if (listen_fd_ >= 0 || thread_.joinable()) {
++    return std::unexpected(Error(ErrorCategory::kConfig, "the private drive is already open"));
++  }
 +  if (socket_path_.empty()) {
 +    return std::unexpected(Error(ErrorCategory::kConfig, "no private drive socket path"));
 +  }
 +  if (socket_path_.size() + 1 > sizeof(sockaddr_un::sun_path)) {
 +    return std::unexpected(Error(ErrorCategory::kConfig, "private drive socket path too long"));
 +  }
-+  // A stale socket from a run that was killed would otherwise block the bind. Only a socket is
-+  // removed: if the path holds anything else, that is someone else's file and the driver refuses.
++  // lstat and not stat: a symlink at the path must be refused outright rather than followed, or the
++  // removal below would act on whatever it points at.
 +  struct stat existing{};
-+  if (::stat(socket_path_.c_str(), &existing) == 0) {
++  if (::lstat(socket_path_.c_str(), &existing) == 0) {
++    if (S_ISLNK(existing.st_mode)) {
++      return std::unexpected(
++          Error(ErrorCategory::kConfig, "the private drive path is a symbolic link"));
++    }
 +    if (!S_ISSOCK(existing.st_mode)) {
 +      return std::unexpected(
 +          Error(ErrorCategory::kConfig, "the private drive path is not a socket"));
 +    }
++    if (SocketHasAPeer(socket_path_)) {
++      return std::unexpected(
++          Error(ErrorCategory::kConfig, "another instance is listening on that socket"));
++    }
++    // Stale: the inode is a socket and nobody answers on it.
 +    ::unlink(socket_path_.c_str());
 +  }
-+  listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++  listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 +  if (listen_fd_ < 0) {
 +    return std::unexpected(Error(ErrorCategory::kIO, "private drive socket failed"));
 +  }
@@ -193,10 +317,22 @@
 +    return std::unexpected(Error(ErrorCategory::kIO, "private drive bind failed"));
 +  }
 +  ::chmod(socket_path_.c_str(), S_IRUSR | S_IWUSR);
-+  if (::listen(listen_fd_, 1) != 0) {
++  struct stat mine{};
++  if (::lstat(socket_path_.c_str(), &mine) != 0 || !S_ISSOCK(mine.st_mode)) {
 +    ::close(listen_fd_);
 +    listen_fd_ = -1;
-+    ::unlink(socket_path_.c_str());
++    return std::unexpected(Error(ErrorCategory::kIO, "the private drive socket vanished at bind"));
++  }
++  bound_ = true;
++  bound_dev_ = mine.st_dev;
++  bound_ino_ = mine.st_ino;
++  if (::listen(listen_fd_, 2) != 0) {
++    ::close(listen_fd_);
++    listen_fd_ = -1;
++    if (OwnsSocketPath()) {
++      ::unlink(socket_path_.c_str());
++    }
++    bound_ = false;
 +    return std::unexpected(Error(ErrorCategory::kIO, "private drive listen failed"));
 +  }
 +  stop_.store(false, std::memory_order_relaxed);
@@ -208,6 +344,9 @@
 +void PrivateDrivePad::Shutdown() {
 +  stop_.store(true, std::memory_order_relaxed);
 +  if (thread_.joinable()) {
++    // Bounded by construction: every socket operation in Serve is non-blocking and its only wait
++    // is poll(20 ms). The blocking send of the first version could hold this join for ever, and it
++    // held the input system's mutex while doing so.
 +    thread_.join();
 +  }
 +  CloseClient();
@@ -215,14 +354,18 @@
 +    ::close(listen_fd_);
 +    listen_fd_ = -1;
 +  }
-+  if (!socket_path_.empty()) {
++  // HID-04: nothing is removed that this object cannot prove it created. The first version unlinked
++  // the configured path unconditionally, so a path that named one of the owner's files -- a path
++  // Open() had just refused to touch -- was deleted by the destructor.
++  if (OwnsSocketPath()) {
 +    ::unlink(socket_path_.c_str());
 +  }
++  bound_ = false;
 +  {
 +    std::lock_guard lock(session_mutex_);
 +    session_.Detach(session_.client());
 +  }
-+  driving_.store(false, std::memory_order_relaxed);
++  PublishDriving(false);
 +}
 +
 +void PrivateDrivePad::CloseClient() {
@@ -230,38 +373,98 @@
 +    ::close(client_fd_);
 +    client_fd_ = -1;
 +  }
++  client_id_ = 0;
++  client_since_ms_ = 0;
++  client_spoke_ms_ = 0;
 +  pending_.clear();
++}
++
++void PrivateDrivePad::PublishDriving(bool now_driving) {
++  // Release on the revision, acquire on the reader. RefreshDevicesLocked latches the revision
++  // before enumerating and then returns early while it is unchanged, so a relaxed pair could have
++  // it see the new revision with the old driving flag and never enumerate the pad again -- a
++  // session answering OK to everything and driving nothing.
++  if (driving_.exchange(now_driving, std::memory_order_acq_rel) != now_driving) {
++    revision_.fetch_add(1, std::memory_order_release);
++  }
++}
++
++void PrivateDrivePad::SetPhysicalPadPresent(bool present) noexcept {
++  const bool was = physical_pad_present_.exchange(present, std::memory_order_acq_rel);
++  if (!present || was == present) {
++    return;
++  }
++  // Immediate revocation. Done here, under the mutex, so the very next GetDeviceState reads neutral
++  // without waiting for the serving thread; the thread then closes the connection within one poll.
++  bool had_a_client = false;
++  {
++    std::lock_guard lock(session_mutex_);
++    had_a_client = session_.client() != 0;
++    session_.Detach(session_.client());
++  }
++  if (had_a_client) {
++    revocations_.fetch_add(1, std::memory_order_relaxed);
++    REXHID_INFO("private drive: a physical pad appeared, the automated session is revoked");
++  }
++  revoke_.store(true, std::memory_order_release);
++  PublishDriving(false);
 +}
 +
 +void PrivateDrivePad::Serve() {
 +  u64 next_client_id = 1;
++  bool listen_broken = false;
 +  while (!stop_.load(std::memory_order_relaxed)) {
 +    pollfd fds[2];
 +    int count = 0;
-+    // The listening socket is always polled, even with a client attached. Not polling it while
-+    // busy left a second client connected and silent, which reads to that client as acceptance --
-+    // the defect the socket test "a second client is refused and told so" found. To refuse a
-+    // connection you must first accept it.
-+    fds[count++] = pollfd{listen_fd_, POLLIN, 0};
++    // The listening socket is always polled, even with a client attached: not polling it while busy
++    // left a second client connected and silent, which reads to that client as acceptance. To
++    // refuse a connection you must first accept it.
++    fds[count++] = pollfd{listen_fd_, listen_broken ? short{0} : short{POLLIN}, 0};
 +    if (client_fd_ >= 0) {
 +      fds[count++] = pollfd{client_fd_, POLLIN, 0};
 +    }
 +    const int ready = ::poll(fds, static_cast<nfds_t>(count), kPollMs);
++    const u64 now = NowMs();
++
++    if (revoke_.exchange(false, std::memory_order_acq_rel) && client_fd_ >= 0) {
++      CloseClient();
++    }
++
 +    // The hold expires on the clock, not on a command arriving, so this runs every turn.
 +    {
 +      std::lock_guard lock(session_mutex_);
-+      session_.Tick(NowMs());
-+      const bool now_driving = session_.has_device();
-+      if (now_driving != driving_.load(std::memory_order_relaxed)) {
-+        driving_.store(now_driving, std::memory_order_relaxed);
-+        revision_.fetch_add(1, std::memory_order_relaxed);
++      session_.Tick(now);
++      PublishDriving(session_.has_device());
++    }
++
++    // HID-03: a client that attaches and never greets, or greets and falls silent, must not hold
++    // the only slot for the life of the process.
++    if (client_fd_ >= 0) {
++      const bool greeted = driving_.load(std::memory_order_acquire);
++      const u64 since = greeted ? client_spoke_ms_ : client_since_ms_;
++      const u64 limit = greeted ? idle_ms_ : greet_ms_;
++      if (since != 0 && now > since && now - since > limit) {
++        REXHID_INFO("private drive: dropping a client that {} for {} ms",
++                    greeted ? "said nothing" : "never greeted", now - since);
++        std::lock_guard lock(session_mutex_);
++        session_.Detach(client_id_);
++        CloseClient();
++        PublishDriving(false);
++        continue;
 +      }
 +    }
++
 +    if (ready <= 0) {
 +      continue;
 +    }
++    if ((fds[0].revents & (POLLERR | POLLNVAL | POLLHUP)) != 0) {
++      // Without this the loop would spin at full speed for ever with nothing to report.
++      REXHID_WARN("private drive: the listening socket failed; no further client is accepted");
++      listen_broken = true;
++      continue;
++    }
 +    if ((fds[0].revents & POLLIN) != 0) {
-+      const int accepted = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
++      const int accepted = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
 +      if (accepted >= 0) {
 +        const u64 id = next_client_id++;
 +        std::string_view reply;
@@ -269,16 +472,18 @@
 +          reply = kDriveErrBusy;
 +        } else {
 +          std::lock_guard lock(session_mutex_);
-+          reply = session_.Attach(id, physical_pad_present_.load(std::memory_order_relaxed));
++          reply = session_.Attach(id, physical_pad_present_.load(std::memory_order_acquire));
 +        }
 +        const std::string line = std::string(reply) + "\n";
-+        ::send(accepted, line.data(), line.size(), MSG_NOSIGNAL);
++        ::send(accepted, line.data(), line.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
 +        if (reply != kDriveOk) {
 +          // Refused: told why, then closed. A refusal that merely hangs would read as a success.
 +          ::close(accepted);
 +        } else {
 +          client_fd_ = accepted;
 +          client_id_ = id;
++          client_since_ms_ = now;
++          client_spoke_ms_ = now;
 +          pending_.clear();
 +        }
 +      }
@@ -286,25 +491,27 @@
 +    }
 +    if (client_fd_ >= 0 && count == 2 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
 +      char buffer[256];
-+      const ssize_t read_bytes = ::recv(client_fd_, buffer, sizeof(buffer), 0);
++      const ssize_t read_bytes = ::recv(client_fd_, buffer, sizeof(buffer), MSG_DONTWAIT);
++      if (read_bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++        continue;
++      }
 +      if (read_bytes <= 0) {
 +        // Disconnection, abrupt or not: the pad is released at once and the slot freed. The hold
 +        // would have expired anyway, which is the belt behind this brace.
 +        std::lock_guard lock(session_mutex_);
 +        session_.Detach(client_id_);
-+        driving_.store(false, std::memory_order_relaxed);
-+        revision_.fetch_add(1, std::memory_order_relaxed);
 +        CloseClient();
++        PublishDriving(false);
 +        continue;
 +      }
++      client_spoke_ms_ = now;
 +      pending_.append(buffer, static_cast<std::size_t>(read_bytes));
 +      if (pending_.size() > kMaxLine * 8) {
 +        // A client flooding without newlines is not speaking this protocol.
 +        std::lock_guard lock(session_mutex_);
 +        session_.Detach(client_id_);
-+        driving_.store(false, std::memory_order_relaxed);
-+        revision_.fetch_add(1, std::memory_order_relaxed);
 +        CloseClient();
++        PublishDriving(false);
 +        continue;
 +      }
 +      std::size_t newline = pending_.find('\n');
@@ -312,25 +519,28 @@
 +        const std::string line = pending_.substr(0, newline);
 +        pending_.erase(0, newline + 1);
 +        std::string_view reply;
-+        bool now_driving = false;
 +        {
 +          std::lock_guard lock(session_mutex_);
 +          reply = session_.Apply(ParseDriveRequest(line), client_id_, NowMs());
-+          now_driving = session_.has_device();
-+        }
-+        if (now_driving != driving_.load(std::memory_order_relaxed)) {
-+          driving_.store(now_driving, std::memory_order_relaxed);
-+          revision_.fetch_add(1, std::memory_order_relaxed);
++          PublishDriving(session_.has_device());
 +        }
 +        const std::string answer = std::string(reply) + "\n";
-+        if (::send(client_fd_, answer.data(), answer.size(), MSG_NOSIGNAL) < 0) {
++        const ssize_t written =
++            ::send(client_fd_, answer.data(), answer.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
++        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++          // HID-02: the client is not reading. The reply is dropped and counted; a blocking send
++          // here stopped the loop, and with it the expiry, leaving a button held down.
++          dropped_replies_.fetch_add(1, std::memory_order_relaxed);
++        } else if (written < 0) {
 +          std::lock_guard lock(session_mutex_);
 +          session_.Detach(client_id_);
 +          CloseClient();
++          PublishDriving(false);
 +          break;
 +        }
 +        if (reply == kDriveBye) {
 +          CloseClient();
++          PublishDriving(false);
 +          break;
 +        }
 +        newline = pending_.find('\n');
@@ -341,8 +551,9 @@
 +
 +void PrivateDrivePad::EnumerateDevices(std::vector<rex::hid::PadDevice>& out) {
 +  // Nothing is presented until a client has attached and greeted. With no client the title sees
-+  // exactly the devices it saw before this driver existed.
-+  if (!driving_.load(std::memory_order_relaxed)) {
++  // exactly the devices it saw before this driver existed. The caller clears `out`, as
++  // IInputDriver documents.
++  if (!driving_.load(std::memory_order_acquire)) {
 +    return;
 +  }
 +  rex::hid::PadDevice device;
@@ -380,7 +591,7 @@
 +}  // namespace rex::hid::detail
 --- a/include/rex/hid/input_system.h
 +++ b/include/rex/hid/input_system.h
-@@ -43,6 +43,23 @@
+@@ -43,6 +43,24 @@
    REX_SETTING(bool, mnk_mouse, false, "The mouse moves the right stick");
    REX_SETTING(f64, mnk_sensitivity, 1.0, "Mouse to stick sensitivity", Range{0.01, 100.0});
    REX_SETTING(bool, mnk_passthrough, false, "Keys reach the title as keystrokes");
@@ -398,8 +609,9 @@
 +              "Private drive socket path; empty disables the driver", kStartupOnly);
 +  REX_SETTING(std::string, private_drive_session, "",
 +              "Token a private drive client must present; empty accepts nobody", kStartupOnly);
++  /** Startup only: it is read once when the driver is built, so changing it later did nothing. */
 +  REX_SETTING(f64, private_drive_hold_ms, 400.0,
-+              "A private drive command returns the pad to neutral after this",
++              "A private drive command returns the pad to neutral after this", kStartupOnly,
 +              Range{0.0, 5000.0});
  };
  
@@ -437,7 +649,7 @@
      enumerated.clear();
      sources[source]->EnumerateDevices(enumerated);
      for (rex::hid::PadDevice& pad : enumerated) {
-@@ -160,6 +165,16 @@
+@@ -160,6 +165,20 @@
      }
    }
  
@@ -445,16 +657,20 @@
 +  // knows what else is connected, so it is what tells the private driver whether the owner's own
 +  // controller is present; the driver then refuses a client rather than sharing the pad with it.
 +  if (private_drive) {
-+    const bool physical = std::ranges::any_of(seen, [&](const detail::Device& device) {
-+      return !device.synthetic;
++    // Not `!synthetic`: the keyboard-and-mouse pad is flagged synthetic, so with hid.mnk_mode on
++    // the owner is playing manually and an automated client would have been accepted and merged
++    // with them -- the review's third medium finding. What matters is whether any source other than
++    // the drive itself contributes a pad the title can read, which is exactly `counts`.
++    const bool manual = std::ranges::any_of(seen, [&](const detail::Device& device) {
++      return device.key.source != private_drive_source && device.counts;
 +    });
-+    private_drive->SetPhysicalPadPresent(physical);
++    private_drive->SetPhysicalPadPresent(manual);
 +  }
 +
    detail::AssignOrdinals(devices, seen);
    for (const detail::Device& old : devices) {
      if (std::ranges::none_of(seen,
-@@ -354,6 +369,23 @@
+@@ -354,6 +373,23 @@
    state.sources.push_back(state.keyboard_mouse.get());
    state.idle_source = static_cast<u32>(state.sources.size());
    state.sources.push_back(&state.idle);
@@ -478,7 +694,7 @@
    state.stale = true;
    state.started = true;
    return {};
-@@ -362,6 +394,11 @@
+@@ -362,6 +398,11 @@
  void InputSystem::Stop() {
    State& state = *state_;
    std::lock_guard lock(state.mutex);

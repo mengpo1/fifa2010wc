@@ -383,7 +383,7 @@ guard_pattern_is_self() {
 
 # --- injection ------------------------------------------------------------------------------------
 #
-# There is none, and that is the design (D-028).
+# There is none, and that is the design (D-038).
 #
 # H5 of the independent review: GUARD_ALLOW_YDOTOOL was a backdoor -- a document said the mechanism
 # was withdrawn while an environment variable could bring it back. The variable, the daemon helpers
@@ -396,7 +396,7 @@ guard_pattern_is_self() {
 #
 # guard_refuse_injection exists so that a script reaching for the old mechanism fails loudly.
 guard_refuse_injection() {
-  guard__log "injection is not part of this harness: see D-028, the private host driver"
+  guard__log "injection is not part of this harness: see D-038, the private host driver"
   return 2
 }
 

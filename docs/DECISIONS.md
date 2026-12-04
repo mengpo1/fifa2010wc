@@ -35,8 +35,18 @@
 | D-024 | C2.1 de B2 : les six messages du constructeur de code de ReXGlue v0.11.0 reconnus et comptés à part, chacun bloquant (option B) | **Acceptée** (2026-11-30) ; mise en œuvre soumise à revue ; aucune génération autorisée |
 | D-025 | Démarche expérimentale accélérée : exécution par Remote Control, diagnostics en métadonnées, contrôles de B2 en diagnostics | **Acceptée** (2026-11-30) ; fusion toujours soumise à l'accord du porteur |
 | D-026 | Dérogation G-4 à C-a : la copie de test fixe `function_table_base` à la valeur calculée, pour que la table de `default.xex` sorte de l'image de `fifadllzf.xex` | **Acceptée** (2026-12-01) ; appliquée par Remote Control, réversible par `table-base --restore` |
-| D-027 | Discipline de cycle de vie des processus du harnais de pilotage, et retrait de l'injection globale de commandes | **Acceptée** (2026-12-04) après INC-001 ; restrictions en vigueur jusqu'à arbitrage de `docs/J4_DRIVE_HARNESS_OPTIONS.md` |
-| D-028 | Dispositif de pilotage : O-3 retenue (interface privée interne au processus), O-4 reportée, O-1 écartée, O-2 en repli | **Acceptée** (2026-12-04) ; reprise des lancements automatisés soumise à validation |
+| D-027 | G-5 : les registres que ReXGlue garde en locales reviennent dans le contexte | **Acceptée (2026-11-30)** |
+| D-028 | Arbitrages J3-01 à J3-11 de la revue indépendante | **Acceptée (2026-12-01)** |
+| D-029 | Arbitrages J3-12 à J3-18, et dérogation locale G-6 à C-a | **Acceptée (2026-12-01)** |
+| D-030 | Arbitrages J3-19 à J3-28 | **Acceptée (2026-12-01)** |
+| D-031 | Validation humaine du jalon J3, et arbitrages J4-01 à J4-10 | **Acceptée (2026-12-02)** |
+| D-032 | Essai utilisateur J4, anomalie CI, et travaux à instruire | **Acceptée (2026-12-02)** |
+| D-033 | Arbitrages J4 : contrôle statique par chaîne et politique de temporisation 0020 | **Acceptée (2026-12-03)** |
+| D-034 | Validation humaine après G-7 : menus, navigation, sélection des équipes | **Acceptée (2026-12-03)** |
+| D-035 | Option B : énumérer la famille avant de corriger, et G-8 | **Acceptée (2026-12-03)** |
+| D-036 | Validation humaine G-8 : le premier chargement de match est franchi | **Acceptée (2026-12-03)** |
+| D-037 | Discipline de cycle de vie des processus du harnais, et retrait de l'injection globale de commandes | **Acceptée (2026-12-04) après INC-001** |
+| D-038 | Dispositif de pilotage : O-3 retenue (interface privée interne au processus), O-4 reportée, O-1 écartée, O-2 en repli | **Acceptée (2026-12-04) ; reprise des lancements soumise à validation** |
 
 ---
 
@@ -1367,10 +1377,12 @@ tribunes, et l'écran noir avec les saccades audio.
 
 Jalon restaurable créé après G-8 : `j4-g8-match-2026-12-03`.
 
-## D-027 — Cycle de vie des processus du harnais, et retrait de l'injection globale
+## D-037 — Cycle de vie des processus du harnais, et retrait de l'injection globale
 
 **Acceptée** le 2026-12-04, à la suite de l'incident INC-001 (`docs/INCIDENTS.md`), signalé par le
-porteur et non détecté par le harnais.
+porteur et non détecté par le harnais. Numérotée D-037 après correction : les numéros 027 et 028
+étaient déjà pris par G-5 et par les arbitrages J3-01 à J3-11, et la table récapitulative, qui
+s'arrêtait à D-026, ne le montrait pas.
 
 ### Ce qui est décidé
 
@@ -1400,7 +1412,7 @@ harnais, qui contrôle avec soin les écritures, les modes, les objets de mémoi
 données propriétaires, ne regardait pas une seule fois les processus qu'il avait lancés. La règle
 porte donc sur le cycle de vie, pas sur un incident.
 
-## D-028 — Dispositif de pilotage du titre : O-3 retenue
+## D-038 — Dispositif de pilotage du titre : O-3 retenue
 
 **Acceptée** le 2026-12-04, sur la base de `docs/J4_DRIVE_HARNESS_OPTIONS.md`.
 

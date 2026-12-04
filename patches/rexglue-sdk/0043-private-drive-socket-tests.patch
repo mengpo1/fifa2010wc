@@ -1,10 +1,10 @@
 --- /dev/null
 +++ b/tests/unit/hid/private_drive_socket_test.cpp
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,521 @@
 +/**
 + * @file        tests/unit/hid/private_drive_socket_test.cpp
 + *
-+ * @brief       The private drive over its real socket: concurrency, disconnection, cleanup.
++ * @brief       The private drive over its real socket: ownership, concurrency, revocation, cleanup.
 + *
 + * @copyright   Copyright (c) 2026 fifa2010wc project
 + *
@@ -14,7 +14,9 @@
 +#include "rex_test.h"
 +
 +#include <chrono>
++#include <csignal>
 +#include <cstdio>
++#include <cstring>
 +#include <filesystem>
 +#include <string>
 +#include <thread>
@@ -32,15 +34,30 @@
 +
 +/**
 + * The state machine has its own tests in private_drive_test.cpp, which touch no file. These cover
-+ * what only the socket can be wrong about: the mode it is created with, one client at a time, a
-+ * client vanishing without warning, and whether anything is left on the filesystem afterwards --
-+ * the last being a requirement of the mandate rather than an implementation detail.
++ * what only the socket can be wrong about, and they follow the four reserves of the independent
++ * review: a controller appearing mid-session (HID-01), a client that stops reading (HID-02),
++ * authentication that never completes (HID-03), and ownership of what gets removed (HID-04).
++ *
++ * The physical-pad flag now defaults to true -- a manual session is assumed until the input system
++ * says otherwise -- so every case that wants to drive must say so first, exactly as
++ * RefreshDevicesLocked does.
 + */
-+std::string TempSocketPath(const char* name) {
++constexpr rex::hid::PadDeviceID kDrive{0x44525056};
++
++struct IgnoreSigPipe {
++  IgnoreSigPipe() { std::signal(SIGPIPE, SIG_IGN); }
++};
++const IgnoreSigPipe kIgnoreSigPipe;
++
++std::string TempDir() {
 +  const std::filesystem::path dir =
 +      std::filesystem::temp_directory_path() / ("rexdrive-" + std::to_string(::getpid()));
 +  std::filesystem::create_directories(dir);
-+  return (dir / name).string();
++  return dir.string();
++}
++
++std::string TempSocketPath(const char* name) {
++  return (std::filesystem::path(TempDir()) / name).string();
 +}
 +
 +int Connect(const std::string& path) {
@@ -52,6 +69,23 @@
 +  address.sun_family = AF_UNIX;
 +  std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", path.c_str());
 +  if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
++    ::close(fd);
++    return -1;
++  }
++  return fd;
++}
++
++/** A raw listening socket, to stand in for another instance of the title. */
++int Listen(const std::string& path) {
++  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
++  if (fd < 0) {
++    return -1;
++  }
++  sockaddr_un address{};
++  address.sun_family = AF_UNIX;
++  std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", path.c_str());
++  if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
++      ::listen(fd, 1) != 0) {
 +    ::close(fd);
 +    return -1;
 +  }
@@ -83,12 +117,11 @@
 +
 +bool Send(int fd, const std::string& line) {
 +  const std::string out = line + "\n";
-+  return ::send(fd, out.data(), out.size(), 0) == static_cast<ssize_t>(out.size());
++  return ::send(fd, out.data(), out.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(out.size());
 +}
 +
-+/** Waits for a predicate, bounded. Returns false on timeout rather than hanging. */
 +template <typename F>
-+bool Eventually(F predicate, int timeout_ms = 3000) {
++bool Eventually(F predicate, int timeout_ms = 4000) {
 +  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 +  while (std::chrono::steady_clock::now() < deadline) {
 +    if (predicate()) {
@@ -99,7 +132,43 @@
 +  return predicate();
 +}
 +
++/** An opened, greeted driver ready to be driven. */
++struct Driven {
++  PrivateDrivePad pad;
++  int fd = -1;
++
++  Driven(std::string path, u32 hold_ms = 5000)
++      : pad(std::move(path), "tok", hold_ms) {}
++
++  bool Start(const std::string& path) {
++    if (!pad.Open().has_value()) {
++      return false;
++    }
++    pad.SetPhysicalPadPresent(false);
++    fd = Connect(path);
++    if (fd < 0 || ReadLine(fd) != "OK") {
++      return false;
++    }
++    return Send(fd, "HELLO tok") && ReadLine(fd) == "OK" &&
++           Eventually([&] { return pad.driving(); });
++  }
++
++  ~Driven() {
++    if (fd >= 0) {
++      ::close(fd);
++    }
++    pad.Shutdown();
++  }
++};
++
++u16 Buttons(PrivateDrivePad& pad) {
++  const auto state = pad.GetDeviceState(kDrive);
++  return state.has_value() ? state->buttons : 0xFFFF;
++}
++
 +}  // namespace
++
++// --- HID-04, ownership ------------------------------------------------------------------------
 +
 +REX_TEST_CASE("the socket is created for the owner alone and removed on shutdown", "[hid]") {
 +  const std::string path = TempSocketPath("modes.sock");
@@ -107,35 +176,102 @@
 +    PrivateDrivePad pad(path, "tok", 200);
 +    REQUIRE(pad.Open().has_value());
 +    struct stat info{};
-+    REQUIRE(::stat(path.c_str(), &info) == 0);
++    REQUIRE(::lstat(path.c_str(), &info) == 0);
 +    CHECK(S_ISSOCK(info.st_mode));
 +    // No group, no other: a socket anyone could write to would be a global input device again.
 +    CHECK((info.st_mode & 0777) == 0600);
 +    pad.Shutdown();
 +  }
-+  // The mandate asks that no socket survive a session.
 +  CHECK(::access(path.c_str(), F_OK) != 0);
 +}
 +
-+REX_TEST_CASE("a path that is not a socket is refused rather than removed", "[hid]") {
-+  const std::string path = TempSocketPath("not-a-socket");
-+  { std::FILE* f = std::fopen(path.c_str(), "w"); REQUIRE(f != nullptr); std::fclose(f); }
-+  PrivateDrivePad pad(path, "tok", 200);
-+  CHECK_FALSE(pad.Open().has_value());
-+  CHECK(::access(path.c_str(), F_OK) == 0);  // someone else's file, left alone
++REX_TEST_CASE("a refused open followed by destruction removes nothing", "[hid]") {
++  // The review's worst finding: Shutdown unlinked the configured path unconditionally, so a path
++  // naming one of the owner's files -- a path Open had just refused to touch -- was deleted by the
++  // destructor. The earlier version of this case could not see it, because it checked while the
++  // object was still alive.
++  const std::string path = TempSocketPath("precious.txt");
++  { std::FILE* f = std::fopen(path.c_str(), "w"); REQUIRE(f != nullptr); std::fputs("mine", f); std::fclose(f); }
++  {
++    PrivateDrivePad pad(path, "tok", 200);
++    CHECK_FALSE(pad.Open().has_value());
++  }  // the destructor runs here, which is where the file used to disappear
++  REQUIRE(::access(path.c_str(), F_OK) == 0);
++  char kept[8] = {};
++  std::FILE* f = std::fopen(path.c_str(), "r");
++  REQUIRE(f != nullptr);
++  REQUIRE(std::fgets(kept, sizeof(kept), f) != nullptr);
++  std::fclose(f);
++  CHECK(std::string(kept) == "mine");
 +  ::unlink(path.c_str());
 +}
 +
-+REX_TEST_CASE("a stale socket from a killed run does not block the next one", "[hid]") {
-+  const std::string path = TempSocketPath("stale.sock");
++REX_TEST_CASE("a symbolic link at the path is refused and left alone", "[hid]") {
++  const std::string target = TempSocketPath("link-target.txt");
++  const std::string link = TempSocketPath("a-link.sock");
++  { std::FILE* f = std::fopen(target.c_str(), "w"); REQUIRE(f != nullptr); std::fclose(f); }
++  ::unlink(link.c_str());
++  REQUIRE(::symlink(target.c_str(), link.c_str()) == 0);
 +  {
-+    PrivateDrivePad first(path, "tok", 200);
-+    REQUIRE(first.Open().has_value());
-+    // No Shutdown: the socket is left behind, as an abruptly killed process would leave it.
++    PrivateDrivePad pad(link, "tok", 200);
++    CHECK_FALSE(pad.Open().has_value());
 +  }
-+  PrivateDrivePad second(path, "tok", 200);
-+  CHECK(second.Open().has_value());
-+  second.Shutdown();
++  CHECK(::access(link.c_str(), F_OK) == 0);
++  CHECK(::access(target.c_str(), F_OK) == 0);
++  ::unlink(link.c_str());
++  ::unlink(target.c_str());
++}
++
++REX_TEST_CASE("a socket another instance is listening on is refused, not removed", "[hid]") {
++  const std::string path = TempSocketPath("taken.sock");
++  ::unlink(path.c_str());
++  const int other = Listen(path);
++  REQUIRE(other >= 0);
++  {
++    PrivateDrivePad pad(path, "tok", 200);
++    const auto opened = pad.Open();
++    CHECK_FALSE(opened.has_value());
++  }
++  // The other instance's socket survives, and still answers.
++  struct stat info{};
++  CHECK(::lstat(path.c_str(), &info) == 0);
++  CHECK(S_ISSOCK(info.st_mode));
++  const int client = Connect(path);
++  CHECK(client >= 0);
++  if (client >= 0) {
++    ::close(client);
++  }
++  ::close(other);
++  ::unlink(path.c_str());
++}
++
++REX_TEST_CASE("a genuinely stale socket is taken over", "[hid]") {
++  // A socket inode with nobody listening, as an abruptly killed run leaves. Made by binding and
++  // closing without unlinking -- the previous version of this case relied on a destructor that
++  // removes the socket, so it never created a stale one at all.
++  const std::string path = TempSocketPath("stale.sock");
++  ::unlink(path.c_str());
++  const int stale = Listen(path);
++  REQUIRE(stale >= 0);
++  ::close(stale);  // the inode stays, nobody answers
++  struct stat before{};
++  REQUIRE(::lstat(path.c_str(), &before) == 0);
++  REQUIRE(S_ISSOCK(before.st_mode));
++  PrivateDrivePad pad(path, "tok", 200);
++  CHECK(pad.Open().has_value());
++  pad.Shutdown();
++  CHECK(::access(path.c_str(), F_OK) != 0);
++}
++
++REX_TEST_CASE("opening twice is refused rather than terminating", "[hid]") {
++  // Assigning over a joinable std::thread calls std::terminate.
++  const std::string path = TempSocketPath("twice-open.sock");
++  PrivateDrivePad pad(path, "tok", 200);
++  REQUIRE(pad.Open().has_value());
++  CHECK_FALSE(pad.Open().has_value());
++  pad.Shutdown();
++  pad.Shutdown();
++  CHECK(::access(path.c_str(), F_OK) != 0);
 +}
 +
 +REX_TEST_CASE("an empty socket path starts nothing", "[hid]") {
@@ -144,17 +280,20 @@
 +  CHECK_FALSE(pad.driving());
 +}
 +
++// --- the session ------------------------------------------------------------------------------
++
 +REX_TEST_CASE("no device is presented until a client greets", "[hid]") {
 +  const std::string path = TempSocketPath("greet.sock");
 +  PrivateDrivePad pad(path, "tok", 200);
 +  REQUIRE(pad.Open().has_value());
++  pad.SetPhysicalPadPresent(false);
 +  std::vector<rex::hid::PadDevice> devices;
 +  pad.EnumerateDevices(devices);
-+  CHECK(devices.empty());  // nothing before a client: the title sees what it always saw
++  CHECK(devices.empty());  // nothing before a client
 +
 +  const int fd = Connect(path);
 +  REQUIRE(fd >= 0);
-+  CHECK(ReadLine(fd) == "OK");  // accepted
++  CHECK(ReadLine(fd) == "OK");
 +  devices.clear();
 +  pad.EnumerateDevices(devices);
 +  CHECK(devices.empty());  // attached is not greeted
@@ -172,101 +311,60 @@
 +
 +REX_TEST_CASE("a second client is refused and told so, not left hanging", "[hid]") {
 +  const std::string path = TempSocketPath("busy.sock");
-+  PrivateDrivePad pad(path, "tok", 200);
-+  REQUIRE(pad.Open().has_value());
-+  const int first = Connect(path);
-+  REQUIRE(first >= 0);
-+  REQUIRE(ReadLine(first) == "OK");
-+  REQUIRE(Send(first, "HELLO tok"));
-+  REQUIRE(ReadLine(first) == "OK");
-+
++  Driven driven(path);
++  REQUIRE(driven.Start(path));
 +  const int second = Connect(path);
 +  REQUIRE(second >= 0);
-+  // A refusal must arrive as a refusal. Silence would read to a client as success.
 +  CHECK(ReadLine(second) == "ERR busy");
 +  ::close(second);
-+
-+  // And the first client is unaffected.
-+  REQUIRE(Send(first, "PING"));
-+  CHECK(ReadLine(first) == "PONG");
-+  ::close(first);
-+  pad.Shutdown();
++  REQUIRE(Send(driven.fd, "PING"));
++  CHECK(ReadLine(driven.fd) == "PONG");
 +}
 +
 +REX_TEST_CASE("a client that vanishes leaves the pad neutral and the slot free", "[hid]") {
 +  const std::string path = TempSocketPath("vanish.sock");
-+  PrivateDrivePad pad(path, "tok", 5000);
-+  REQUIRE(pad.Open().has_value());
-+  int fd = Connect(path);
-+  REQUIRE(fd >= 0);
-+  REQUIRE(ReadLine(fd) == "OK");
-+  REQUIRE(Send(fd, "HELLO tok"));
-+  REQUIRE(ReadLine(fd) == "OK");
-+  REQUIRE(Send(fd, "SET 4096 0 0 0 0 0 0 5000"));
-+  REQUIRE(ReadLine(fd) == "OK");
-+  const auto state = pad.GetDeviceState(rex::hid::PadDeviceID{0x44525056});
-+  REQUIRE(state.has_value());
-+  CHECK(state->buttons == 4096);
-+
-+  // The abrupt stop: closed with a button held and a five-second hold still running.
-+  ::close(fd);
-+  CHECK(Eventually([&] { return !pad.driving(); }));
-+  const auto after = pad.GetDeviceState(rex::hid::PadDeviceID{0x44525056});
-+  REQUIRE(after.has_value());
-+  CHECK(after->buttons == 0);
-+
-+  // The slot is free, and a new client must greet again.
-+  fd = Connect(path);
-+  REQUIRE(fd >= 0);
-+  CHECK(ReadLine(fd) == "OK");
-+  ::close(fd);
-+  pad.Shutdown();
++  Driven driven(path);
++  REQUIRE(driven.Start(path));
++  REQUIRE(Send(driven.fd, "SET 4096 0 0 0 0 0 0 5000"));
++  REQUIRE(ReadLine(driven.fd) == "OK");
++  CHECK(Buttons(driven.pad) == 4096);
++  ::close(driven.fd);
++  driven.fd = -1;
++  CHECK(Eventually([&] { return !driven.pad.driving(); }));
++  CHECK(Buttons(driven.pad) == 0);
++  const int again = Connect(path);
++  REQUIRE(again >= 0);
++  CHECK(ReadLine(again) == "OK");
++  ::close(again);
 +}
 +
 +REX_TEST_CASE("a hold expires without the client saying anything", "[hid]") {
 +  const std::string path = TempSocketPath("expire.sock");
-+  PrivateDrivePad pad(path, "tok", 100);
-+  REQUIRE(pad.Open().has_value());
-+  const int fd = Connect(path);
-+  REQUIRE(fd >= 0);
-+  REQUIRE(ReadLine(fd) == "OK");
-+  REQUIRE(Send(fd, "HELLO tok"));
-+  REQUIRE(ReadLine(fd) == "OK");
-+  REQUIRE(Send(fd, "SET 4096 0 0 0 0 0 0"));  // no hold given: the configured 100 ms
-+  REQUIRE(ReadLine(fd) == "OK");
-+  CHECK(Eventually([&] {
-+    const auto s = pad.GetDeviceState(rex::hid::PadDeviceID{0x44525056});
-+    return s.has_value() && s->buttons == 0;
-+  }));
-+  ::close(fd);
-+  pad.Shutdown();
++  Driven driven(path, 100);
++  REQUIRE(driven.Start(path));
++  REQUIRE(Send(driven.fd, "SET 4096 0 0 0 0 0 0"));
++  REQUIRE(ReadLine(driven.fd) == "OK");
++  CHECK(Eventually([&] { return Buttons(driven.pad) == 0; }));
 +}
 +
 +REX_TEST_CASE("an invalid command is answered and releases the pad", "[hid]") {
 +  const std::string path = TempSocketPath("invalid.sock");
-+  PrivateDrivePad pad(path, "tok", 5000);
-+  REQUIRE(pad.Open().has_value());
-+  const int fd = Connect(path);
-+  REQUIRE(fd >= 0);
-+  REQUIRE(ReadLine(fd) == "OK");
-+  REQUIRE(Send(fd, "HELLO tok"));
-+  REQUIRE(ReadLine(fd) == "OK");
-+  REQUIRE(Send(fd, "SET 4096 0 0 0 0 0 0 5000"));
-+  REQUIRE(ReadLine(fd) == "OK");
-+  REQUIRE(Send(fd, "EXEC rm -rf /"));
-+  CHECK(ReadLine(fd) == "ERR verb");
-+  const auto state = pad.GetDeviceState(rex::hid::PadDeviceID{0x44525056});
-+  REQUIRE(state.has_value());
-+  CHECK(state->buttons == 0);
-+  ::close(fd);
-+  pad.Shutdown();
++  Driven driven(path);
++  REQUIRE(driven.Start(path));
++  REQUIRE(Send(driven.fd, "SET 4096 0 0 0 0 0 0 5000"));
++  REQUIRE(ReadLine(driven.fd) == "OK");
++  REQUIRE(Send(driven.fd, "EXEC rm -rf /"));
++  CHECK(ReadLine(driven.fd) == "ERR verb");
++  CHECK(Buttons(driven.pad) == 0);
 +}
++
++// --- HID-01, a controller appearing during an automated session -------------------------------
 +
 +REX_TEST_CASE("a physical pad present refuses the client at the door", "[hid]") {
 +  const std::string path = TempSocketPath("manual.sock");
 +  PrivateDrivePad pad(path, "tok", 200);
 +  REQUIRE(pad.Open().has_value());
-+  pad.SetPhysicalPadPresent(true);
++  // The default, which is what the input system reports before its first refresh.
 +  const int fd = Connect(path);
 +  REQUIRE(fd >= 0);
 +  CHECK(ReadLine(fd) == "ERR manual");
@@ -275,13 +373,154 @@
 +  pad.Shutdown();
 +}
 +
-+REX_TEST_CASE("shutting down twice is harmless and still leaves nothing", "[hid]") {
-+  const std::string path = TempSocketPath("twice.sock");
-+  PrivateDrivePad pad(path, "tok", 200);
-+  REQUIRE(pad.Open().has_value());
-+  pad.Shutdown();
-+  pad.Shutdown();
++REX_TEST_CASE("a controller plugged in mid-session revokes the automated session at once",
++              "[hid]") {
++  // The review's second high finding: the flag was consulted only at the door, so an existing
++  // client kept driving and its buttons were merged with the owner's controller in user 0.
++  const std::string path = TempSocketPath("revoke.sock");
++  Driven driven(path);
++  REQUIRE(driven.Start(path));
++  REQUIRE(Send(driven.fd, "SET 4096 255 0 32767 0 0 0 5000"));
++  REQUIRE(ReadLine(driven.fd) == "OK");
++  REQUIRE(Buttons(driven.pad) == 4096);
++  REQUIRE(driven.pad.driving());
++
++  driven.pad.SetPhysicalPadPresent(true);
++
++  // Immediate, without waiting for the serving thread: the next read is already neutral.
++  CHECK(Buttons(driven.pad) == 0);
++  CHECK_FALSE(driven.pad.driving());
++  CHECK(driven.pad.revocations() == 1);
++  std::vector<rex::hid::PadDevice> devices;
++  driven.pad.EnumerateDevices(devices);
++  CHECK(devices.empty());
++  // And the connection is dropped, so the client learns of it rather than driving into a void.
++  CHECK(Eventually([&] { return ReadLine(driven.fd, 200).empty(); }));
++}
++
++REX_TEST_CASE("a revoked client cannot simply reconnect while the controller is there", "[hid]") {
++  const std::string path = TempSocketPath("revoke-again.sock");
++  Driven driven(path);
++  REQUIRE(driven.Start(path));
++  driven.pad.SetPhysicalPadPresent(true);
++  const int again = Connect(path);
++  REQUIRE(again >= 0);
++  CHECK(ReadLine(again) == "ERR manual");
++  ::close(again);
++}
++
++// --- HID-02, a client that stops reading ------------------------------------------------------
++
++REX_TEST_CASE("a client that stops reading does not freeze the pad or the shutdown", "[hid]") {
++  // The review's fourth high finding: a blocking send into a full socket stopped the serving loop,
++  // so the hold never expired -- a button held for the rest of the match -- and Shutdown joined for
++  // ever while holding the input system's mutex.
++  const std::string path = TempSocketPath("deaf.sock");
++  const auto started = std::chrono::steady_clock::now();
++  {
++    Driven driven(path, 150);
++    REQUIRE(driven.Start(path));
++    // Shrink the receive buffer so the server's replies fill it quickly, then never read.
++    int small = 1024;
++    ::setsockopt(driven.fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
++    for (int i = 0; i < 4000; ++i) {
++      if (!Send(driven.fd, "PING")) {
++        break;
++      }
++    }
++    REQUIRE(Send(driven.fd, "SET 4096 0 0 0 0 0 0 150"));
++    // The hold must still expire, with nobody reading anything.
++    CHECK(Eventually([&] { return Buttons(driven.pad) == 0; }, 5000));
++    CHECK(driven.pad.dropped_replies() > 0);
++  }  // Shutdown runs here, and must return rather than join for ever
++  const auto elapsed = std::chrono::steady_clock::now() - started;
++  CHECK(elapsed < std::chrono::seconds(20));
 +  CHECK(::access(path.c_str(), F_OK) != 0);
++}
++
++REX_TEST_CASE("shutting the server down with a connection open returns promptly", "[hid]") {
++  const std::string path = TempSocketPath("blocked-shutdown.sock");
++  const auto started = std::chrono::steady_clock::now();
++  PrivateDrivePad pad(path, "tok", 5000);
++  REQUIRE(pad.Open().has_value());
++  pad.SetPhysicalPadPresent(false);
++  const int fd = Connect(path);
++  REQUIRE(fd >= 0);
++  REQUIRE(ReadLine(fd) == "OK");
++  REQUIRE(Send(fd, "HELLO tok"));
++  REQUIRE(ReadLine(fd) == "OK");
++  REQUIRE(Send(fd, "SET 4096 0 0 0 0 0 0 5000"));
++  // Shut down with the connection open, a button held and the client not reading.
++  pad.Shutdown();
++  CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(15));
++  ::close(fd);
++  CHECK(::access(path.c_str(), F_OK) != 0);
++}
++
++// --- HID-03, authentication that never completes ----------------------------------------------
++
++REX_TEST_CASE("a client that never greets is dropped and the slot freed", "[hid]") {
++  const std::string path = TempSocketPath("silent.sock");
++  PrivateDrivePad pad(path, "tok", 200);
++  pad.SetDeadlinesForTest(300, 600);
++  REQUIRE(pad.Open().has_value());
++  pad.SetPhysicalPadPresent(false);
++  const int mute = Connect(path);
++  REQUIRE(mute >= 0);
++  REQUIRE(ReadLine(mute) == "OK");
++  // Never greets. Without the deadline this held the only slot for the life of the process.
++  CHECK(Eventually([&] {
++    const int rival = Connect(path);
++    if (rival < 0) {
++      return false;
++    }
++    const bool accepted = ReadLine(rival, 300) == "OK";
++    ::close(rival);
++    return accepted;
++  }, 5000));
++  ::close(mute);
++  pad.Shutdown();
++}
++
++REX_TEST_CASE("a greeted client that falls silent is detached", "[hid]") {
++  const std::string path = TempSocketPath("idle.sock");
++  PrivateDrivePad pad(path, "tok", 5000);
++  pad.SetDeadlinesForTest(5000, 300);
++  REQUIRE(pad.Open().has_value());
++  pad.SetPhysicalPadPresent(false);
++  const int fd = Connect(path);
++  REQUIRE(fd >= 0);
++  REQUIRE(ReadLine(fd) == "OK");
++  REQUIRE(Send(fd, "HELLO tok"));
++  REQUIRE(ReadLine(fd) == "OK");
++  REQUIRE(Send(fd, "SET 4096 0 0 0 0 0 0 5000"));
++  REQUIRE(ReadLine(fd) == "OK");
++  CHECK(Eventually([&] { return !pad.driving(); }, 5000));
++  CHECK(Buttons(pad) == 0);
++  ::close(fd);
++  pad.Shutdown();
++}
++
++REX_TEST_CASE("an over-long configured token accepts nobody", "[hid]") {
++  const std::string path = TempSocketPath("longtoken.sock");
++  const std::string too_long(65, 'a');
++  PrivateDrivePad pad(path, too_long, 200);
++  REQUIRE(pad.Open().has_value());
++  pad.SetPhysicalPadPresent(false);
++  const int fd = Connect(path);
++  REQUIRE(fd >= 0);
++  REQUIRE(ReadLine(fd) == "OK");
++  // The property that matters is that no prefix is accepted: an over-long configured token used to
++  // be truncated to 64 bytes, so its 64-byte prefix would have greeted successfully.
++  REQUIRE(Send(fd, "HELLO " + too_long.substr(0, 64)));
++  CHECK(ReadLine(fd) == "ERR session");
++  CHECK_FALSE(pad.driving());
++  // And the full token is refused too -- by the parser, which rejects a token above 64 bytes.
++  REQUIRE(Send(fd, "HELLO " + too_long));
++  CHECK(ReadLine(fd) == "ERR verb");
++  CHECK_FALSE(pad.driving());
++  ::close(fd);
++  pad.Shutdown();
 +}
 --- a/tests/unit/CMakeLists.txt
 +++ b/tests/unit/CMakeLists.txt

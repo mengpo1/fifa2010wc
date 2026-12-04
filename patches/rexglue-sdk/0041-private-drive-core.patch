@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/src/hid/private_drive.h
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,335 @@
 +/**
 + * @file        src/hid/private_drive.h
 + *
@@ -199,9 +199,13 @@
 +  /** A command may not hold the pad longer than this, whatever it asks for. */
 +  static constexpr u32 kMaxHoldMs = 5000;
 +  static constexpr u32 kDefaultHoldMs = 400;
++  /** The longest token this accepts. A longer one is a misconfiguration, not something to shorten. */
++  static constexpr std::size_t kMaxTokenLength = 64;
 +
 +  void Configure(std::string_view token, u32 default_hold_ms) noexcept {
-+    token_length_ = static_cast<u32>(std::min(token.size(), token_.size()));
++    // An over-long token used to be truncated, so a misconfigured token would have been matched by
++    // its first 64 bytes. It now configures no token at all, which accepts nobody.
++    token_length_ = token.size() > kMaxTokenLength ? 0u : static_cast<u32>(token.size());
 +    for (u32 i = 0; i < token_length_; ++i) {
 +      token_[i] = token[i];
 +    }

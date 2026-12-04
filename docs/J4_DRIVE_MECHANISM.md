@@ -1,6 +1,6 @@
 # Le dispositif de pilotage privé
 
-> Décision D-028, option O-3. Implémenté le 2026-12-04. **Premier essai réel soumis à la validation
+> Décision D-038, option O-3. Implémenté le 2026-12-04. **Premier essai réel soumis à la validation
 > du porteur**, après la revue indépendante.
 
 ## 1. Pourquoi il est dans le processus du jeu
