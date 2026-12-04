@@ -3232,3 +3232,84 @@ synthétiques** propres.
 | Les valeurs sont déjà des NaN dans la mémoire source | §38.4 |
 | **Aucun infini**, donc pas une dérive de calcul | §39.1 |
 | La première apparition est dans un **menu**, pas le match | §39.2 |
+
+## 40. Les charges des NaN : propagation d'un NaN canonique, et une rétractation de ma rétractation
+
+Run `j408-payload-053708Z`, 4 décembre, match atteint seul. Correctif 0033.
+
+### 40.1 Quatre charges, et deux seulement portent le trafic
+
+| Charge | Fenêtres où elle apparaît | Écritures/s dans le match | Ce que c'est |
+|---|---|---|---|
+| `0x7FC00000` | 118 | ~4,0 M | NaN silencieux **canonique** |
+| `0xFFC00000` | 118 | ~4,4 M | le **même**, bit de signe posé |
+| `0x7FFF0000` | 2 | — | une autre charge, mantisse `0x7F0000` |
+| `0xFFFF0000` | 2 | — | la même, négative |
+
+Zéro écriture au-delà de la borne de huit charges. Première écriture fautive du run : **`c32`,
+`0x7FC00000`**.
+
+### 40.2 Ce que cela établit
+
+Une arithmétique sur des opérandes différents propage des **mantisses différentes**. Ici la
+mantisse est `0x400000` dans 99,99 % des cas, et seul le **signe** varie. Ce n'est donc ni un
+remplissage à motif unique, ni un éventail de résidus : c'est la **propagation d'un unique NaN
+canonique** à travers toute la chaîne de transformation.
+
+Et le `0xFFC00000` a une explication mécanique exacte dans notre propre code généré : le chemin
+`kFast` de `vnmsubfp` est émis comme `xor(sub(mul(a,b), c), 0x80000000)`. Un NaN qui le traverse
+ressort **avec son signe inversé**. Les deux charges dominantes sont donc un seul NaN, vu avant et
+après des opérations qui nient.
+
+La question que je posais au §39.4 — remplissage délibéré contre résidu d'arithmétique — ne se
+tranche donc pas telle quelle, et je ne vais pas prétendre le contraire. Ce qui est établi est plus
+précis et plus utile : **le NaN est créé une fois, sous sa forme canonique, puis propagé.** Sa
+création est un évènement rare ; sa diffusion est massive.
+
+### 40.3 Rétractation de ma rétractation du §39.3
+
+Au §39.3 j'ai déclaré **mort** le candidat du §32.4 — la divergence de sommation de `vmsum3fp128` —
+parce qu'il n'y a aucun infini, et j'ai en conséquence **retiré** la demande d'arbitrage sur une
+régénération `[vector_math] = exact`. **Ce raisonnement était faux, et l'erreur est la mienne.**
+
+Le mécanisme que j'avais écrit passait par un infini : produit scalaire à zéro, `vrsqrtefp(0) = +∞`,
+puis `0 × ∞` = NaN. L'absence d'infinis tue bien **cette** variante. Mais il en existe une autre,
+qui ne produit **jamais** d'infini :
+
+> un produit scalaire dont les termes s'annulent peut tomber, selon l'ordre de sommation, très
+> légèrement **négatif** au lieu de très légèrement positif. `vrsqrtefp` d'un négatif rend un NaN
+> **directement**, canonique, sans qu'aucun infini n'existe à aucun moment.
+
+C'est exactement compatible avec les 8,45 millions de NaN canoniques et les zéro infinis, et c'est
+exactement le point où `_mm_dp_ps`, dont l'arbre de sommation n'est pas celui de l'invité, peut
+diverger. La fonction la plus chaude du match, `sub_826C13E8`, enchaîne `vmsum3fp128` puis
+`vrsqrtefp` puis deux `vnmsubfp` — et `vnmsubfp` est précisément ce qui explique le `0xFFC00000`.
+
+**Je réinstalle donc la demande d'arbitrage**, en la corrigeant : porter les neuf clés
+`[vector_math]` à `exact` et régénérer est le test direct de ce candidat. Je l'avais retirée sur un
+mécanisme de ma propre construction, pas sur la mesure.
+
+### 40.4 Ce qui reste à distinguer, et comment
+
+| Lecture | État |
+|---|---|
+| Le NaN est créé par une opération invalide de l'invité, fidèlement recompilée | ouverte |
+| Le NaN est créé par une **divergence** d'ordre de sommation hôte/invité | **ouverte, mécanisme corrigé**, testable par régénération `exact` |
+| Le NaN est un marqueur écrit exprès par le titre, jamais écrasé | ouverte |
+| Le NaN naît d'un infini | **écartée** : aucun infini, nulle part, jamais |
+
+Les trois premières se séparent au point de **création**, pas de propagation. La capture de la
+première écriture le situe déjà : `c32`, dans un **menu**, 2 min 52 s après le démarrage.
+
+### 40.5 Navigation : la signature des dessins ne suffit pas, l'empreinte des shaders oui
+
+Le rejeu de la séquence a échoué parce que **des écrans différents partagent le même compte de
+dessins** — 52, 53, 56 et 57 appartiennent à plusieurs écrans, et mes appuis sur B et BACK
+m'avaient en fait ramené au lanceur sans que le compte le dise. L'ensemble des **couples de
+shaders** employés, lui, distingue les écrans sans ambiguïté : le lanceur est
+`13e0, b6c9, 4f32, 1e68, 5db2`, et chaque écran suivant ajoute ses propres familles.
+
+`private/host/screen.sh` imprime cette empreinte, et c'est elle qui a permis de refaire le chemin.
+Le dernier pas dépend de la position de la sélection, qui n'est pas mémorisée entre les passages :
+il faut sonder les directions jusqu'à la signature de chargement (> 800 dessins/trame). Aucun de
+ces signaux ne regarde l'image.
