@@ -4550,3 +4550,69 @@ numériques ; `4290` = c164 sur 288 registres ; `4170` = c92 sur 304 registres ;
 Rien ici ne sort du **niveau 1** du §54.2. Et la saturation impose une réserve : une forme absente de
 la table n'est pas une forme absente du jeu. Le prochain relevé doit relever la borne avant de
 prétendre à un inventaire.
+
+## 59. Où les non-nombres se trouvent dans le paquet : une structure, enfin
+
+Le correctif 0040 relève la borne des formes de 24 à 128 et, surtout, enregistre **où** dans le paquet
+les mots non numériques se trouvent, pas seulement combien. L'hypothèse testée était que le paquet
+contaminé de 240 registres serait le paquet propre de 224 avec quatre constantes ajoutées. **Elle est
+réfutée** : les deux portées se recouvrent largement. Mais la mesure en livre une autre, meilleure.
+
+### 59.1 La contamination commence toujours au début d'une constante
+
+Sur **106 formes distinctes**, la première valeur non numérique tombe sur le composant **0** — le `x`
+d'une constante — **106 fois sur 106**. Jamais sur `y`, `z` ni `w`.
+
+```
+composant où la portée commence : {0: 106}
+composant où la portée finit    : {3: 87, 2: 18, 0: 1}
+```
+
+C'est un fait dur, et il dit quelque chose du producteur : il écrit par **vecteurs de quatre
+flottants entiers**, pas mot par mot. Une corruption d'un dword isolé est donc exclue, et une
+corruption mi-vecteur aussi.
+
+### 59.2 La contamination se tient à la queue du bloc écrit
+
+Seules les formes à **tête propre** renseignent sur une frontière — 37 des 106. Pour celles-là, la
+distance entre la dernière constante écrite et la première constante contaminée :
+
+| Dernière − première contaminée | Formes | Étendue contaminée |
+|---|---|---|
+| **2** | **16** | **les trois dernières constantes** |
+| 14 | 5 | les quinze dernières |
+| 6 | 4 | les sept dernières |
+| 3 | 3 | les quatre dernières |
+| 0, 1, 4, 5, 8, 15, 22, 131, 247 | 1 chacune | — |
+
+Les seize cas de la ligne dominante sont sans exception :
+
+```
+  couvre c0..c123   → commence à c121        couvre c64..c99   → commence à c97
+  couvre c16..c35   → commence à c33         couvre c84..c123  → commence à c121
+  couvre c20..c47   → commence à c45         couvre c104..c123 → commence à c121
+  couvre c24..c35   → commence à c33         couvre c112..c123 → commence à c121
+  couvre c28..c47   → commence à c45         couvre c120..c123 → commence à c121
+```
+
+À chaque fois, **dernière − 2**. La position n'est donc pas une adresse absolue : c'est une position
+**relative à la fin du bloc écrit**. Ma première lecture — « c121 est un point d'ancrage » — était
+fausse ; c121 revenait simplement parce que beaucoup de paquets finissent à c123.
+
+### 59.3 Ce que cela suggère, et ce qu'il ne faut pas en conclure
+
+Trois constantes, c'est douze flottants : la forme exacte d'une **transformation affine 4×3**, la
+disposition usuelle d'une matrice de squelette. Les autres étendues observées sont de quatre, sept et
+quinze constantes.
+
+Cela déplace le soupçon. Une valeur non numérique **à la queue d'un bloc**, par vecteurs entiers,
+ressemble à un **compte ou une borne de boucle d'une unité trop grande**, ou à un dernier élément non
+initialisé — et non à une opération flottante qui fabriquerait un NaN. C'est la première fois dans
+cette enquête qu'un indice porte sur un **mécanisme** plutôt que sur une corrélation, et il va dans le
+sens de la consigne du porteur : ne pas présumer un défaut de la famille `vector_math`.
+
+Les réserves, qui sont réelles. La table a **saturé de nouveau** : 128 formes retenues, **367
+occurrences au-delà de la borne** — mieux que les 98 031 du §58, mais une forme absente de la table
+n'est toujours pas une forme absente du jeu. Les 69 formes contaminées dès leur premier mot ne disent
+rien d'une frontière. La ligne dominante est 16 cas sur 37, soit un motif net et non une loi. Et tout
+ceci demeure au **niveau 1** du §54.2 : des motifs binaires.
