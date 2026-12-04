@@ -220,6 +220,10 @@ llvmPackages_20.stdenv.mkDerivation {
     # small a delta a title can observe (D-025, J4-09; diagnostic, both validated by the
     # owner). The timer period is counted, never changed.
     ../patches/rexglue-sdk/0034-first-write-per-region-and-clock-cadence.patch
+    # 0035: the guest address of the first constant load whose source data already holds a
+    # value that is not a number -- c32 receives the pristine NaN and its region is fed by
+    # LOAD_ALU_CONSTANT, the one packet carrying an address (D-025, J4-09; diagnostic).
+    ../patches/rexglue-sdk/0035-name-the-source-buffer.patch
   ];
 
   nativeBuildInputs = [

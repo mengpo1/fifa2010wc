@@ -3801,3 +3801,64 @@ Ce qui est en revanche acquis pour cibler le sondage : le producteur écrit **`c
 NaN canonique intact**, à raison d'environ sept réécritures de `c0-c31` par trame, et tout le reste
 porte déjà la marque d'une inversion de signe. La fonction cherchée écrit donc dans les constantes
 **basses**, pas dans la bande.
+
+## 48. Nommer le tampon du titre : le saut que `LOAD_ALU_CONSTANT` permet
+
+### 48.1 Pourquoi le profilage tombe, et pourquoi ce n'est pas grave
+
+Le plan annoncé — profiler la scène contaminée avec `perf` en mode plat, puis sonder les fonctions
+chaudes ainsi nommées — **ne peut pas être exécuté** : `perf` n'est plus disponible sur cette
+machine, ni dans le shell de développement ni dans le système. Je ne vais pas le réclamer : la
+mesure de 0034 ouvre un chemin plus direct.
+
+### 48.2 Le raisonnement, à partir des huit premières écritures
+
+`c4` et `c32` sont les **deux seuls** points recevant `0x7FC00000`, le NaN canonique **intact**.
+Tous les autres — `c92`, `c164`, `c229`, puis les blocs à `c96`, `c128`, `c192` — reçoivent
+`0xFFC00000`, c'est-à-dire le même NaN **après une opération qui inverse le signe**, ce que fait
+`vnmsubfp`, émis `xor(..., 0x80000000)`.
+
+Or `c32` appartient à `c32-63`, et le correctif 0029 montre cette région alimentée par
+**`LOAD_ALU_CONSTANT`**. Ce paquet est le seul qui charge des constantes **depuis la mémoire
+invitée**, et il porte donc l'**adresse** du tampon du titre. Toutes les mesures précédentes
+étaient prises au registre, où l'on ne voit que ce que le flux de commandes livre.
+
+### 48.3 Le correctif 0035
+
+Deux parties, diagnostic seul.
+
+La surveillance de 0031 était réglée sur `c64-c191`, la bande. Elle couvre maintenant le **bloc
+entier**. Ne regarder que la bande passait à côté du seul endroit où la source peut être nommée —
+défaut de mon cadrage, non de l'instrument.
+
+Et dans `ExecutePacketType3_LOAD_ALU_CONSTANT`, le premier chargement dont les données **portent
+déjà** une valeur non finie est rapporté **une fois pour tout le run** : l'adresse invitée, la
+taille en mots, la constante de destination et l'indice dans le chargement, la valeur fautive, et
+les **quatre premiers mots** du tampon. Quatre mots identifient un tampon sans en copier le
+contenu, ce qui est la borne que le mandat demande.
+
+### 48.4 Une incohérence de mes compteurs, consignée et non exploitée
+
+Dans la même seconde de la même scène, `c32-63` affiche **77 760** mots « au registre » et
+**124 160** « depuis la mémoire ». Un total de chemin ne peut pas dépasser le total au registre.
+Le plus probable est que le compteur mémoire compte ce qu'un paquet **demande** et non ce qui
+atteint un registre.
+
+Cela n'affecte ni les premières écritures de 0034, prises au registre, ni 0035, qui rapporte une
+adresse et non un compte. Mais **les chiffres par région de 0029 ne doivent plus servir à de
+l'arithmétique** tant que ce n'est pas tranché, et je le marque ici plutôt que de m'en apercevoir
+plus tard.
+
+### 48.5 Le chemin vers la scène contaminée, désormais fiable
+
+`private/host/to_skinned.sh`, avec la leçon du §47 en tête :
+
+| Étape | Entrée | Signature attendue |
+|---|---|---|
+| Sortir de l'intro | `START`, répété, temporisation 4 s | jusqu'à > 45 dessins/trame |
+| La chaîne | `START A START A`, temporisation **10 s** | 53 → 57 → 73 → 185 |
+| L'approche | `A`, jusqu'à quatre fois | 400 puis 165 à 190 |
+| Le lancement | balayage, `LS_DOWN A` et variantes | > 800, et les lignes de 0034 |
+
+Les temporisations longues sont la clé : le titre reçoit les boutons mais ignore l'entrée jusqu'à
+ce qu'un chargement asynchrone s'achève.
