@@ -4367,3 +4367,78 @@ plusieurs runs. Un résultat négatif sur une route partielle garde sa valeur po
 
 La priorité n'est donc pas un instrument de plus : c'est **un seul** instrument sur la route B, pour
 savoir si le gros des constantes arrive contaminé ou propre. C'est l'objet du correctif 0037.
+
+## 56. La route par intervalle est propre, et le producteur écrit donc en paquets de type 0
+
+Le correctif 0037 a tourné. Deux sessions bornées, arrêtées par moi, dossiers de sortie dans le
+dossier privé comme le garde l'exige — il a d'ailleurs refusé la première tentative, dont le dossier
+était hors du dossier privé, et il avait raison.
+
+### 56.1 Les six contrôles du mandat D, un par un
+
+| Exigence | État |
+|---|---|
+| tests synthétiques | 7 nouveaux cas pour `ClipToFloatConstants`, plus les 12 de `ConstantLoadWatch` repris inchangés |
+| contrôle positif | la route B compte **1 870 647 écritures** : le point de mesure s'exécute |
+| contrôle négatif | `WriteRegistersFromMem` de la classe de base : **480 appels, 0 dans le bloc**, et la veille 0031 reste à zéro partout |
+| présence dans le binaire | chaîne présente dans `librexgpu-xenos-vulkan.so`, **absente** de `librexgpu-xenos-null.so` |
+| exécution sur le chemin étudié | lignes par seconde pendant toute la scène contaminée |
+| limites documentées | fenêtre c0-c255, classement avant la copie et avant l'échange d'octets, table de 16 intervalles |
+
+Le contrôle négatif fait mieux que valider l'instrument : **il mesure le §55.1**. 480 appels à la
+fonction de base, **aucun** portant sur le bloc des constantes, veut dire qu'aucun intervalle de
+constantes n'a jamais chevauché la borne du bloc. Les deux routes sont donc effectivement disjointes,
+et ce n'est plus une lecture de la source.
+
+### 56.2 Les deux routes dans la scène contaminée
+
+Route B, cumul sur la session entière :
+
+| Intervalle de destination | Constantes | Écritures | Mots | NaN | Infinis |
+|---|---|---|---|---|---|
+| à partir de c252 | 4 | 1 388 932 | 22 222 912 | **0** | 0 |
+| à partir de c248 | 8 | 266 424 | 8 525 568 | **0** | 0 |
+| à partir de c240 | 16 | 78 258 | 5 008 512 | **0** | 0 |
+| à partir de c60 | 4 | 136 164 | 2 178 624 | **0** | 0 |
+| à partir de c244 | 12 | 869 | 41 712 | **0** | 0 |
+| **total** | | **1 870 647** | **37 977 328** | **0** | **0** |
+
+Route A, par seconde, dans la même scène :
+
+| Région | Mots | dont NaN | part |
+|---|---|---|---|
+| c0-c31 | 3 676 176 | 60 996 | 1,7 % |
+| c32-c63 | 230 880 | 0 | 0 % |
+| c64-c95 | 2 648 944 | 2 259 604 | 85,3 % |
+| c96-c127 | 1 559 792 | 1 379 792 | 88,5 % |
+| c128-c159 | 1 219 712 | 1 212 032 | 99,4 % |
+| c160-c191 | 852 512 | 838 112 | 98,3 % |
+| c192-c223 | 444 288 | 432 288 | 97,3 % |
+| c224-c255 | 342 496 | 108 096 | 31,6 % |
+| **total** | **10 974 800** | **6 290 920** | **57,3 %** |
+
+Et zéro infini, comme toujours.
+
+### 56.3 Ce que cela établit
+
+**La route par intervalle est propre.** 37,9 millions de mots, cinq intervalles de destination, pas
+un seul motif de NaN — et la ligne « première écriture portant une valeur qui n'est pas un nombre »
+n'est jamais apparue sur cette route, ce qui est une seconde confirmation par un mécanisme
+indépendant dans le même instrument. Ce n'est pas un canal marginal qu'on pourrait négliger : son
+volume est du même ordre que celui de la route A.
+
+**Les deux routes visent des zones différentes.** La route B écrit c240 à c255, et c60. Elle ne
+touche **jamais** c64 à c191, la bande où vivent les transformations des familles articulées. Toute
+la bande contaminée n'est alimentée que par des paquets de type 0.
+
+**Donc le producteur émet en paquets de type 0.** C'est exactement ce que fait `sub_82739C48`, choisi
+au §52 par mesure de cadence parmi 45 candidats. Les deux bouts de la chaîne concordent maintenant
+par mesure, et non par vraisemblance.
+
+Deux détails à ne pas lisser. La région c32-c63 affiche 0 non fini dans cette seconde alors que le
+§46 l'a vue recevoir `7fc00000` en c32 : l'instrument de première écriture couvre tout le run, la
+ligne par seconde une fenêtre, et la contamination de cette région est donc intermittente. Et la
+région c0-c31 n'est contaminée qu'à 1,7 %, ce qui la distingue nettement des régions c64-c191.
+
+Tout cela reste du **niveau 1** du §54.2 : des motifs binaires. Rien n'établit encore qu'un shader
+lise ces mots comme des flottants, ni qu'il s'en serve dans une transformation.
