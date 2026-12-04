@@ -3862,3 +3862,75 @@ plus tard.
 
 Les temporisations longues sont la clé : le titre reçoit les boutons mais ignore l'entrée jusqu'à
 ce qu'un chargement asynchrone s'achève.
+
+## 49. Deux de mes instruments se contredisent : la voie du tampon source est suspendue
+
+Run `j409-source-085334Z`, correctif 0035. Scène contaminée atteinte (2 008 dessins par trame,
+huit premières écritures par région relevées). **Aucune ligne d'adresse n'a été émise.**
+
+### 49.1 Le résultat brut
+
+| Mesure | Valeur |
+|---|---|
+| `LOAD_ALU_CONSTANT` émis | **25 380 par seconde**, tous de type ALU, 0 jeté |
+| Adresse d'un chargement portant déjà un NaN | **aucune** |
+| Surveillance du bloc entier (`Watch(0, 256)`) | **0 écriture, 0 mot, 0 NaN** |
+| Compteur `from memory` de 0029, même run | `c32-63` : **986 688** mots ; `c224-255` : **61 064 000** |
+
+### 49.2 La contradiction, et pourquoi je ne la tranche pas par le raisonnement
+
+Les deux compteurs sont sur la **même** chaîne d'appels :
+
+```cpp
+void CommandProcessor::WriteALURangeFromMem(u32 start_index, u32* base, u32 num_registers) {
+  CountConstantWrites(ConstantWrites().from_memory, start_index, num_registers);   // 0029
+  WriteRegistersFromMem(start_index + 0x4000, base, num_registers);                // la surveillance est ici
+}
+```
+
+Si `from_memory` compte 61 millions de mots, `WriteRegistersFromMem` est appelée avec des
+destinations dans le bloc, et la surveillance **doit** se déclencher. Elle compte zéro.
+
+Vérifications faites, qui n'expliquent rien : le module est frais et contient les trois chaînes
+d'instruments, y compris celle de 0035 ; la fenêtre est bien `Watch(0, 256)` ; le site d'appel
+calcule correctement le recouvrement ; et `from_ring` vaut zéro partout, donc l'autre chemin n'est
+pas en cause.
+
+Il y a en outre un signe indépendant que `from_memory` est le fautif : il **dépasse** le total
+mesuré au registre — 205 000 mots par seconde pour `c224-255` contre 103 200 — ce qu'un total de
+chemin ne peut pas faire. C'était déjà noté au §48.4.
+
+**Je ne conclus donc ni dans un sens ni dans l'autre.** Deux instruments à moi donnent des lectures
+incompatibles sur la même question ; l'un au moins est faux, et je ne sais pas encore lequel ni
+pourquoi.
+
+### 49.3 Ce que cela retire, et ce que cela ne retire pas
+
+**Retiré** : le raisonnement du §48.2, qui partait de « `c32-63` est alimentée par
+`LOAD_ALU_CONSTANT` » pour conclure qu'une adresse pouvait être nommée. Cette prémisse repose sur
+le compteur suspect. L'absence de ligne d'adresse est d'ailleurs **cohérente** avec l'hypothèse
+inverse : le chemin mémoire ne porterait aucune écriture vers le bloc, et tout passerait par les
+paquets de type 0, où aucune adresse n'existe.
+
+**Non retiré**, parce que mesuré en un point unique et non par comparaison de chemins :
+
+| Résultat | Point de mesure |
+|---|---|
+| 8,45 M de NaN par seconde, **zéro infini** | `WriteRegister` |
+| Deux charges seulement, `0x7FC00000` et son opposé | `WriteRegister` |
+| Les huit premières écritures par région, `c4` et `c32` intactes | `WriteRegister` |
+| Cadence de l'horloge, candidat du temps nul écarté | le minuteur lui-même |
+| `sub_826C13E8` ne crée ni ne propage, 360 085 appels tous finis | la sonde, autour de l'appel |
+| Les NaN strictement liés aux dessins articulés, 0 sur 1,9 M sans | `WriteRegister` |
+
+### 49.4 Le pas suivant, et il est petit
+
+Résoudre la contradiction avant d'aller plus loin. `CountConstantWrites` attribue ses régions à
+partir de `start_index` traité comme un décalage en mots depuis la première constante ; la
+surveillance, elle, reçoit l'indice **absolu** du registre. Si l'un des deux interprète mal son
+paramètre, les totaux divergent exactement comme observé. Le vérifier demande un test synthétique
+sur `CountConstantWrites`, c'est-à-dire la sortir dans un en-tête testable comme l'a été
+`ConstantLoadWatch` — ce que le mandat D demandait déjà pour tout nouvel instrument, et que 0029
+n'a pas eu.
+
+C'est la dette de diagnostic qui se rappelle : l'instrument sans test est celui qui mentira.
