@@ -4084,3 +4084,62 @@ producteur l'alimente, ou *parce que* le résultat d'une vidange y est relu.
 3. **Le préflight a refusé un lancement** à cause d'un objet de mémoire invitée que le run
    précédent finissait de nettoyer : mon enchaînement trop rapide, et le contrôle a eu raison de
    m'arrêter. Rien n'a été forcé ; l'objet a disparu de lui-même.
+
+## 52. Quels champs du titre portent les NaN : un tableau, et un curseur qui avance
+
+Run `j409-offsets-*`, huitième passe étendue. Le compte du §51 disait que la structure est
+corrompue ; les offsets disent **quoi** l'est.
+
+### 52.1 Le relevé
+
+| Relevé | Plus bas | Plus haut | Les seize premiers |
+|---|---|---|---|
+| 1 | `0x10` | `0x3b5c` | `0x10 0x18 0x1c 0x20`, puis `0xb80 0xb84 0xb88 … 0xbac` |
+| 2 | `0x10` | `0x3b5c` | `0x10 0x18 0x1c 0x20`, puis `0x980 0x984 0x988 … 0x9ac` |
+
+Compte dans la même seconde : **149 NaN**, 0 infini, 2 022 zéros, 1 925 finis, pour **23 023**
+appels à la fonction.
+
+### 52.2 Trois faits, et ce qu'ils disent
+
+**Quatre mots isolés en tête**, à `0x10`, `0x18`, `0x1c` et `0x20`. Ils sont présents dans les deux
+relevés, aux mêmes places : ce sont des champs fixes, non un tableau.
+
+**Des séquences contiguës** ensuite — mots consécutifs de quatre en quatre sur toute la profondeur
+des seize gardés. C'est la signature d'un **tableau de flottants**, non de champs épars.
+
+**Le début de ces séquences se déplace** : `0x980` dans un relevé, `0xb80` dans l'autre, soit
+512 octets d'écart, c'est-à-dire 128 mots ou 32 constantes. Un point de départ qui bouge d'un
+relevé à l'autre est un **curseur d'écriture qui avance** : le tableau est rempli progressivement,
+et la zone non finie est là où le producteur a écrit en dernier.
+
+**La fenêtre était assez large** : le plus haut offset, `0x3b5c`, soit 15 196, reste sous les
+16 384 de la borne. Et il **dépasse** les trois offsets que la fonction lit elle-même — 11 992,
+12 868 et 12 872 — qui tombent donc tous dans la plage corrompue.
+
+### 52.3 Ce que cela ne dit pas
+
+Les valeurs lues à 12 868 et 12 872 sont chargées comme des **pointeurs** par la fonction, et un
+pointeur comme `0xb94c0680` n'a pas l'exposant plein : il n'est pas compté comme NaN. Que ces
+offsets tombent dans la plage ne signifie donc pas que ces champs-là soient corrompus — la plage
+est large et contient autre chose.
+
+L'étendue réelle de la zone corrompue n'est pas mesurée : je n'ai que le plus bas, le plus haut et
+seize offsets sur 149. Savoir si c'est **un** tableau de 12,8 Kio ou **plusieurs** plus petits
+demande de rapporter les bornes des séquences, non un échantillon de leurs membres. C'est la
+prochaine extension, et elle est d'une ligne.
+
+### 52.4 Où en est la remontée
+
+| Maillon | État |
+|---|---|
+| Les constantes du GPU portent des NaN canoniques, sans aucun infini | **mesuré** (§39, §40) |
+| Les chargements depuis la mémoire invitée sont **propres** | **mesuré** (§50) |
+| Les NaN arrivent par les paquets que le titre assemble | **mesuré** (§50) |
+| Une seule fonction sur 45 candidates assemble ces paquets | **mesuré** (§51.1) |
+| Elle **transmet** et ne fabrique pas : sa structure porte déjà les NaN | **mesuré** (§51.4) |
+| Les NaN sont dans un **tableau de flottants** de cette structure, rempli par un curseur | **mesuré** (§52.2) |
+| Quel code invité remplit ce tableau | **ouvert** |
+
+Le dernier maillon manquant est donc le producteur lui-même, et la cible est désormais précise :
+le code qui écrit dans la plage `0x980`-`0x3b5c` de la structure `0xb94c0680`.
