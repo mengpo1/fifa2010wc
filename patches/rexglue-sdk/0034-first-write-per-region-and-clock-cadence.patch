@@ -1,0 +1,215 @@
+fifa2010wc patch 0034 for ReXGlue v0.11.0 (a3e1d82): which constant goes first in each region, and how often the clock structure really moves
+
+Need (D-025, J4-09). The owner reports that the players never appeared, even briefly, so the
+prediction of report §42.4 is refuted, and the measurement agrees once it is read properly: the
+contamination begins at 05:41:21 of run j408-plane-043740Z, **eighty-three seconds before the
+match**, at the exact second skinned geometry first appears -- 14 families and no dynamic indexing
+at 05:41:19 with no NaN, 29 families and 1599 dynamically indexing draws at 05:41:22 with NaN. By
+the time a match starts the state is saturated, which is why nothing is ever briefly visible.
+
+Two readings of mine fall with that, and the owner has instructed that hierarchical propagation is
+not to be treated as demonstrated. Report §43 claimed a seed of one 3x4 matrix a frame; that 720
+was the share of one region, and the first contaminated second holds 114 327 NaN spread at once
+over five regions, heaviest in c0-31 and c224-255. A simultaneous appearance in five regions
+followed by a redistribution is not one NaN descending a tree.
+
+The owner validates three pieces of work. This patch is the first two.
+
+**The first write that is not a number, per region.** Patch 0032 keeps one record for the whole run,
+and it fired on a menu event at 05:13:39 that said nothing about the regions that matter. Each of
+the eight regions now keeps its own first sighting with the constant index and the raw value,
+reported once. Which constant of each region leads says which row of which matrix goes first, and
+the five regions that light up in the same second can be ordered.
+
+**The real cadence of KeTimeStampBundle.** A title reads that structure straight out of guest
+memory to measure a duration, so what it can observe depends on how often the structure actually
+moves. The timer asks for a millisecond; whether the host grants it is another matter, and a period
+that drifts widens the window in which two reads return the same value and a delta computes as
+zero. A division by a zero delta returns the canonical quiet NaN **with no infinity**, which is the
+only profile the constant-block measurements allow -- 8.45 million NaN a second and not one
+infinity. So the cadence is worth knowing before anything is concluded from it. Reported once a
+second: the number of updates, the shortest and longest gap, and how many fell under 1 ms or over
+2, 5 and 16 ms.
+
+The period is **not changed**. This counts it. If it turns out to drift, what to do about it is a
+decision for the owner and not the side effect of a measurement.
+
+What this patch does not claim. It does not assert that a zero delta exists, nor that the title
+divides by one. The title's read never reaches the SDK -- it is a load from guest memory -- so the
+read itself cannot be observed, and the cadence bounds what is possible rather than showing what
+happens. That limit is stated here rather than discovered later.
+
+No new logic worth a synthetic test: both pieces are counters and first-sighting flags over values
+the existing tested helpers already classify, and ShapeOf carries its own twelve cases from patch
+0031.
+
+Provenance: written for this project. The timer and the structure are upstream, and patch 0018 made
+all three of its fields advance.
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -463,6 +463,15 @@
+   bool first_seen;
+   u32 first_constant;
+   u32 first_value;
++  /**
++   * And the first of each region, with its constant and value (D-025, J4-09). One record for the
++   * whole run fired on a menu event and said nothing about the regions that matter: the
++   * contamination appears in five regions in the same second, and which constant of each goes
++   * first is what names the row of the matrix that leads.
++   */
++  bool region_seen[kConstantRegions];
++  u32 region_constant[kConstantRegions];
++  u32 region_value[kConstantRegions];
+   u64 loads_by_type[8];
+   u64 loads_dropped;
+   u32 first_dropped_address;
+@@ -579,6 +588,22 @@
+   }
+   // Kept out of ConstantWriteCounts on purpose: that struct is reset every window, and a first
+   // sighting reported once a second would stop being a first sighting.
++  // One line per region, the first time that region sees a value that is not a number. Reported
++  // from a flag of its own so the per-window reset cannot turn a first sighting into a repeat.
++  static bool region_reported[kConstantRegions] = {};
++  for (u32 region = 0; region < kConstantRegions; ++region) {
++    if (counts.region_seen[region] && !region_reported[region]) {
++      region_reported[region] = true;
++      REXGPU_INFO(
++          "first write that is not a number in region {} (constants c{} to c{}): c{}, value "
++          "{:08x}, which is {}",
++          region, region * kConstantsPerRegion, (region + 1) * kConstantsPerRegion - 1,
++          counts.region_constant[region], counts.region_value[region],
++          rex::gpu::ShapeOf(counts.region_value[region]) == rex::gpu::FloatShape::kNaN
++              ? "a NaN"
++              : "an infinity");
++    }
++  }
+   static bool first_reported = false;
+   if (counts.first_seen && !first_reported) {
+     first_reported = true;
+@@ -619,10 +644,23 @@
+   const bool keep_first_seen = counts.first_seen;
+   const u32 keep_first_constant = counts.first_constant;
+   const u32 keep_first_value = counts.first_value;
++  bool keep_region_seen[kConstantRegions];
++  u32 keep_region_constant[kConstantRegions];
++  u32 keep_region_value[kConstantRegions];
++  for (u32 region = 0; region < kConstantRegions; ++region) {
++    keep_region_seen[region] = counts.region_seen[region];
++    keep_region_constant[region] = counts.region_constant[region];
++    keep_region_value[region] = counts.region_value[region];
++  }
+   counts = ConstantWriteCounts{};
+   counts.first_seen = keep_first_seen;
+   counts.first_constant = keep_first_constant;
+   counts.first_value = keep_first_value;
++  for (u32 region = 0; region < kConstantRegions; ++region) {
++    counts.region_seen[region] = keep_region_seen[region];
++    counts.region_constant[region] = keep_region_constant[region];
++    counts.region_value[region] = keep_region_value[region];
++  }
+   counts.window_started = now;
+ }
+ 
+@@ -671,6 +709,11 @@
+         counts.first_constant = constant;
+         counts.first_value = value;
+       }
++      if (!counts.region_seen[region]) {
++        counts.region_seen[region] = true;
++        counts.region_constant[region] = constant;
++        counts.region_value[region] = value;
++      }
+     }
+   }
+ 
+--- a/src/kernel/xboxkrnl/xboxkrnl_module.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_module.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstring>
+ #include <memory>
+ #include <vector>
+@@ -129,7 +130,68 @@
+   u32 p_ke_time_stamp_bundle = mem->SystemHeapAlloc(sizeof(X_KE_TIMESTAMP_BUNDLE));
+   auto* timestamp_bundle = mem->TranslateVirtual<X_KE_TIMESTAMP_BUNDLE*>(p_ke_time_stamp_bundle);
+   module.SetVariable(0x00AD, p_ke_time_stamp_bundle);
+-  const auto update_timestamps = [timestamp_bundle]() {
++  // Diagnostic (D-025, J4-09). A title reads this structure out of guest memory to measure a
++  // duration, so what it can observe depends on how often the structure actually moves. The timer
++  // asks for a millisecond; whether the host grants it is another matter, and a period that drifts
++  // widens the window in which two reads return the same value and a delta computes as zero. A
++  // division by a zero delta returns the canonical quiet NaN with no infinity, which is the only
++  // profile the constant-block measurements allow -- so the cadence is worth knowing before
++  // anything is concluded from it.
++  //
++  // Counted, never corrected: the period is not changed by this patch.
++  const auto report_cadence = [](u64 now_ns) {
++    static u64 previous_ns = 0;
++    static u64 updates = 0;
++    static u64 shortest_ns = ~u64{0};
++    static u64 longest_ns = 0;
++    static u64 under_1ms = 0;
++    static u64 over_2ms = 0;
++    static u64 over_5ms = 0;
++    static u64 over_16ms = 0;
++    static u64 window_ns = 0;
++    if (previous_ns) {
++      const u64 gap = now_ns - previous_ns;
++      ++updates;
++      shortest_ns = std::min(shortest_ns, gap);
++      longest_ns = std::max(longest_ns, gap);
++      if (gap < 1000000) {
++        ++under_1ms;
++      }
++      if (gap > 2000000) {
++        ++over_2ms;
++      }
++      if (gap > 5000000) {
++        ++over_5ms;
++      }
++      if (gap > 16000000) {
++        ++over_16ms;
++      }
++    }
++    previous_ns = now_ns;
++    if (!window_ns) {
++      window_ns = now_ns;
++      return;
++    }
++    if (now_ns - window_ns < 1000000000) {
++      return;
++    }
++    REXLOG_INFO(
++        "timestamp bundle cadence: {} updates in {:.2f}s, gap shortest {:.3f} ms, longest "
++        "{:.3f} ms, {} under 1 ms, {} over 2 ms, {} over 5 ms, {} over 16 ms",
++        updates, static_cast<f64>(now_ns - window_ns) / 1e9,
++        static_cast<f64>(shortest_ns) / 1e6, static_cast<f64>(longest_ns) / 1e6, under_1ms,
++        over_2ms, over_5ms, over_16ms);
++    updates = 0;
++    shortest_ns = ~u64{0};
++    longest_ns = 0;
++    under_1ms = 0;
++    over_2ms = 0;
++    over_5ms = 0;
++    over_16ms = 0;
++    window_ns = now_ns;
++  };
++
++  const auto update_timestamps = [timestamp_bundle, report_cadence]() {
+     // Interrupt time counts 100 ns units since the title started; system time is absolute.
+     const u64 ticks = Clock::QueryGuestTickCount();
+     const u64 frequency = std::max<u64>(1, Clock::GetGuestTickFrequency());
+@@ -137,6 +199,10 @@
+         ticks / frequency * 10000000 + ticks % frequency * 10000000 / frequency;
+     timestamp_bundle->system_time = Clock::QueryGuestSystemTime();
+     timestamp_bundle->tick_count = Clock::GetGuestUptimeMillis();
++    report_cadence(static_cast<u64>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now().time_since_epoch())
++            .count()));
+   };
+   update_timestamps();
+   timestamp_bundle->reserved = 0;

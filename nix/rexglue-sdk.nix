@@ -215,6 +215,11 @@ llvmPackages_20.stdenv.mkDerivation {
     # arithmetic residue -- 0032 found 8.45 million NaN a second and not one infinity
     # (D-025, J4-08, mandate B; diagnostic, three synthetic tests).
     ../patches/rexglue-sdk/0033-nan-payload-tally.patch
+    # 0034: the first write that is not a number in each of the eight regions, with its
+    # constant and value, and the real cadence of KeTimeStampBundle, which bounds how
+    # small a delta a title can observe (D-025, J4-09; diagnostic, both validated by the
+    # owner). The timer period is counted, never changed.
+    ../patches/rexglue-sdk/0034-first-write-per-region-and-clock-cadence.patch
   ];
 
   nativeBuildInputs = [
