@@ -4672,3 +4672,74 @@ testerait : lire le triplet au moment de l'émission et comparer le nombre décl
 tampon. Cela demande une exécution, donc l'arbitrage du porteur sur la reprise du pilotage.
 
 Rien de tout cela ne sort du **niveau 1** du §54.2.
+
+## 61. Le descripteur trouvé : l'émetteur lit un triplet de huit octets
+
+Le §60 concluait, par un résultat négatif, que l'indice de registre devait venir des données. Le code
+le confirme, et il est entièrement lisible.
+
+### 61.1 Pourquoi aucune recherche d'immédiat ne pouvait aboutir
+
+`sub_827399C0`, appelé par `sub_82739C48`, construit l'en-tête ainsi :
+
+```
+addi   r9,r28,-1        count − 1
+rlwinm r9,r9,16,0,15    (count − 1) << 16
+addi   r10,r30,4096     index + 0x1000
+rlwinm r7,r10,2,0,29    (index + 0x1000) × 4
+or     r9,r7,r9         l'en-tête de type 0
+stwu   r9,4(r3)         écrit dans l'anneau
+rlwinm r31,r28,2,0,29   count × 4, la taille en octets
+mr     r4,r30 ; mr r5,r31 ; addi r3,r3,4 ; bl 0x82833540   memcpy
+```
+
+**Le `0x4000` du bloc des constantes naît de `0x1000 × 4`.** Il n'apparaît donc jamais comme un
+immédiat, et les trois recherches du §60 ne pouvaient rien trouver. Pour `index = 0` la base vaut
+`0x4000`, c'est-à-dire c0 ; pour `index = 64`, `0x4100`, c'est-à-dire c64 — la bande des familles
+articulées. L'indice est bien une **donnée**.
+
+### 61.2 Le descripteur, champ par champ
+
+Le prologue de la même fonction parcourt une table :
+
+```
+lwz  r11,20(r4)      le décalage de la table, dans l'argument r4
+add  r11,r11,r4      l'adresse de la table
+addi r26,r11,20      le premier enregistrement, 20 octets plus loin
+lwz  r11,16(r11)     une longueur, à +16
+add  r25,r11,r26     la fin de la table
+```
+
+puis, par enregistrement :
+
+| Décalage | Taille | Contenu | Registre |
+|---|---|---|---|
+| +0 | `u16` | **l'indice de la première constante** | `r30` |
+| +2 | `u16` | **le nombre de registres déclaré** | `r28` |
+| +4 | `u32` | **le décalage de la source** | `r10` |
+
+L'enregistrement fait **huit octets** (`addi r26,r11,4` après un premier `addi r11,r26,4`), et
+l'adresse de la source vaut `décalage + r24`, où `r24` est le troisième argument de la fonction.
+La boucle s'arrête à `r25`, la fin de la table.
+
+C'est exactement le triplet *(registre, nombre, pointeur)* annoncé au §60.3 comme hypothèse. Il
+cesse d'en être une : **il est lu dans le code**.
+
+Une remarque qui compte pour la suite : le nombre est un `u16` **et il n'est pas contraint** à cet
+endroit. Le §58 a mesuré des formes allant jusqu'à 624 registres, ce qui tient largement dans un
+`u16` ; rien ici ne vérifie que ce nombre corresponde aux données disponibles à la source.
+
+### 61.3 Ce que cela change, et ce que cela ne démontre pas
+
+La question du producteur est maintenant posée au bon endroit. Elle n'est plus « quelle fonction
+écrit c64-c191 » mais **« qui remplit ces enregistrements, et avec quel rapport entre le nombre
+déclaré et les données réellement présentes à la source »**.
+
+L'hypothèse du §60.3 — un nombre déclaré dépassant les données valides de son tampon — devient
+**directement vérifiable**, puisque les deux grandeurs à comparer sont désormais nommées : `r28` d'un
+côté, l'étendue de la source de l'autre. Le protocole est au document
+`docs/J4_NAN_BUFFER_PROTOCOL.md`.
+
+Elle **reste une hypothèse**. Rien de ce qui précède ne la démontre : le code montre qu'un nombre
+déclaré existe et qu'il n'est pas vérifié, pas qu'il soit faux. Et tout ceci demeure au **niveau 1**
+du §54.2 — des motifs binaires.
