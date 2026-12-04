@@ -3597,3 +3597,58 @@ regardé une seule région.
 | La scène d'avant est saine : 112 dessins, aucune indexation dynamique, aucun NaN | §44.2 |
 | `sub_826C13E8` ne crée ni ne propage : 360 085 appels/s, tous finis | §41.2 |
 | Le chemin GPU est innocenté, dix mécanismes fermés | §22 à §30 |
+
+## 45. La cadence de l'horloge est fidèle : le candidat du temps nul est écarté
+
+Run `j409-first-064217Z`, correctif 0034, second instrument. Mesure autonome, sans essai du porteur.
+
+### 45.1 Le relevé
+
+Sur **320 fenêtres d'une seconde** et **320 181 rafraîchissements**, y compris sous la charge des
+menus jusqu'à 400 dessins par trame :
+
+| Mesure | Valeur |
+|---|---|
+| Rafraîchissements par seconde | 1 000 à 1 001 |
+| Écarts au-delà de **2 ms** | **2 sur 320 181**, soit 0,0006 % |
+| Écarts au-delà de **5 ms** | **0** |
+| Écarts au-delà de **16 ms** | **0** |
+| Écart le plus long de tout le run | **2,707 ms** |
+
+Les écarts très courts qui apparaissent — jusqu'à 0,003 ms — sont la compensation du minuteur après
+un écart légèrement long, et non une anomalie : le compte par seconde reste à 1 000.
+
+### 45.2 Ce que cela écarte
+
+`KeTimeStampBundle` avance donc **fidèlement à la milliseconde**. Deux conséquences :
+
+- à 60 images par seconde la trame dure 16,7 ms, donc un écart calculé **par trame** vaut une
+  quinzaine de tops et **ne peut pas être nul** ;
+- un titre qui lirait la structure **deux fois dans la même milliseconde** verrait bien un écart
+  nul — mais il le verrait **aussi sur la console**, où l'interruption d'horloge bat au même rythme
+  d'une milliseconde. Ce ne serait donc pas un défaut du portage.
+
+**Le candidat « division par un écart de temps nul causé par notre minuteur » est écarté.** C'est
+le second mécanisme que je proposais pour la graine, et le second que la mesure vide. Le premier
+était le chemin `vmsum3fp128` / `vrsqrtefp` de `sub_826C13E8`, disculpé au §41.
+
+### 45.3 Limite de ce relevé
+
+Il mesure la cadence du **rafraîchissement**, pas les lectures du titre : celles-ci sont de simples
+accès à la mémoire invitée et n'atteignent jamais le SDK. Le relevé **borne ce qui est possible** —
+et la borne est serrée — sans montrer ce que le titre fait. Et il a été pris au lanceur et dans les
+menus, pas pendant un match ni pendant la scène articulée, faute d'avoir pu les atteindre lors de
+ce run.
+
+### 45.4 Le premier instrument attend une scène articulée
+
+Le premier write non fini **par région** est construit et en place, et il n'a **rien émis** : sur
+tous les écrans de menu traversés — jusqu'à 407 dessins par trame et 17 familles — **aucune région
+n'a reçu une seule valeur non finie**. Ce qui confirme le §44.2 par un autre chemin : les menus sans
+géométrie articulée sont sains.
+
+La navigation à l'aveugle a buté sur un écran que rien ne franchit : à 190 et 207 dessins par
+trame, A fait basculer deux états et les six autres entrées ne produisent rien. Ce n'est pas une
+liste mais un dialogue, et les deux chemins qui avaient lancé un match lors des runs précédents —
+`LS_DOWN` puis A, et `LS_LEFT` puis A — n'y mènent plus, la surbrillance n'étant pas conservée
+entre les passages.
