@@ -134,3 +134,48 @@ relancé ne puisse pas les contourner par inadvertance.
 
 Les investigations statiques sur les valeurs non numériques se poursuivent : elles ne demandent ni
 exécution du jeu ni injection.
+
+### 7. Réserves H1 à H7 de la revue indépendante
+
+Traitées avant toute reprise du pilotage, comme demandé. Le nombre de cas synthétiques passe de 12 à
+**20**, tous des chemins d'échec.
+
+| Réserve | Traitement | Vérifié par |
+|---|---|---|
+| **H1** réutilisation des PID | un PID n'est pas une identité : le champ 22 de `/proc/<pid>/stat`, l'instant de démarrage, est enregistré avec lui. `guard_kill` **refuse** de signaler un PID dont l'identité a changé et rend 3 | cas 13 |
+| **H2** descendants réadoptés | chaque processus est lancé dans **son propre groupe**, et le groupe est balayé **même si son chef est déjà mort**. Un cgroup dédié par `systemd-run --user --scope` est disponible et ferme le cas résiduel du `setsid` volontaire | cas 14, cas 19 |
+| **H3** commandes bloquantes dans les attentes | tout prédicat passe par `guard__run_bounded`, qui lui donne son propre délai et le tue. Vaut aussi pour les fonctions shell, que `timeout(1)` ne sait pas borner | cas 15 |
+| **H4** perte du registre | le registre n'est **plus** tronqué quand un arrêt échoue : les entrées non nettoyées y restent, avec le code de retour, et une liste de survivants est écrite | cas 16 |
+| **H5** réactivation par variable d'environnement | la variable, le démon et ses fonctions sont **supprimés**, pas mis à zéro. Le refus est l'absence du mécanisme | cas 9, deux cas |
+| **H6** course entre vérification du focus et injection | **non réparable** par une vérification plus stricte : entre la lecture du focus et l'envoi, le focus peut changer. Le mécanisme est retiré, donc la course n'a plus d'objet. C'est la raison d'être de O-3 | cas 5 |
+| **H7** divergence documentation / implémentation | un cas vérifie que toute réserve **nommée** dans la bibliothèque est aussi **exercée** par un cas ; un autre que le registre écrit autant de champs qu'il en documente | cas 17, cas 18 |
+
+### 8. Groupe de processus ou cgroup dédié : l'étude demandée
+
+| | Groupe de processus | Scope systemd (cgroup) |
+|---|---|---|
+| dépendance | aucune, `setsid` suffit | session utilisateur systemd |
+| privilège requis | aucun | **aucun** — `systemd-run --user`, vérifié sur cette machine |
+| modification de réglage système | aucune | **aucune** |
+| descendant appelant `setsid` | **s'échappe** | **retenu** |
+| arrêt garanti de tout le sous-arbre | non | oui, par `systemctl --user stop` |
+| disponible dans le bac à sable Nix | oui | non |
+
+Les deux sont implémentés. Le groupe de processus est le **défaut**, parce qu'il n'a aucune
+dépendance et que les tests tournent dans un bac à sable sans systemd ; `GUARD_SCOPE=1` demande le
+mode fort. Le cas 19 couvre la branche cgroup avec un gestionnaire de session simulé, donc elle est
+réellement exercée et non seulement écrite.
+
+### 9. Quatre défauts de plus, trouvés par l'écriture des cas
+
+1. `guard_kill` **sortait tôt** quand le chef de groupe était déjà mort, laissant vivants les
+   membres réadoptés — exactement le cas que H2 vise.
+2. La branche cgroup **ne définissait pas le PID** : le bloc qui le lit était resté dans la seule
+   branche `setsid`.
+3. Mon cas H5 attrapait un **commentaire** expliquant le mécanisme retiré : un contrôle incapable de
+   distinguer une explication d'un appel interdirait de documenter l'histoire.
+4. Mon cas H4 **confondait sa question avec celle de H1** : il exigeait qu'un survivant soit
+   rapporté comme « à nous » alors qu'un PID réutilisé doit justement être signalé autrement.
+
+Les deux derniers sont des défauts de mes tests, pas du code ; ils sont consignés parce qu'un test
+faux donne une assurance fausse.

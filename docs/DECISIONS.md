@@ -36,6 +36,7 @@
 | D-025 | Démarche expérimentale accélérée : exécution par Remote Control, diagnostics en métadonnées, contrôles de B2 en diagnostics | **Acceptée** (2026-11-30) ; fusion toujours soumise à l'accord du porteur |
 | D-026 | Dérogation G-4 à C-a : la copie de test fixe `function_table_base` à la valeur calculée, pour que la table de `default.xex` sorte de l'image de `fifadllzf.xex` | **Acceptée** (2026-12-01) ; appliquée par Remote Control, réversible par `table-base --restore` |
 | D-027 | Discipline de cycle de vie des processus du harnais de pilotage, et retrait de l'injection globale de commandes | **Acceptée** (2026-12-04) après INC-001 ; restrictions en vigueur jusqu'à arbitrage de `docs/J4_DRIVE_HARNESS_OPTIONS.md` |
+| D-028 | Dispositif de pilotage : O-3 retenue (interface privée interne au processus), O-4 reportée, O-1 écartée, O-2 en repli | **Acceptée** (2026-12-04) ; reprise des lancements automatisés soumise à validation |
 
 ---
 
@@ -1398,3 +1399,32 @@ une attente sans délai maximal reste invisible tant que ce qu'elle attend finit
 harnais, qui contrôle avec soin les écritures, les modes, les objets de mémoire partagée et les
 données propriétaires, ne regardait pas une seule fois les processus qu'il avait lancés. La règle
 porte donc sur le cycle de vie, pas sur un incident.
+
+## D-028 — Dispositif de pilotage du titre : O-3 retenue
+
+**Acceptée** le 2026-12-04, sur la base de `docs/J4_DRIVE_HARNESS_OPTIONS.md`.
+
+| Option | Arbitrage du porteur |
+|---|---|
+| **O-3** — interface privée de pilotage de l'hôte | **Validée** |
+| **O-4** — session graphique de test isolée | **Reportée** ; conserver les conditions graphiques actuelles |
+| **O-1** — manette virtuelle par `uinput` | **Définitivement écartée pour ce projet** |
+| **O-2** — manette virtuelle interne à SDL | **Conservée en repli**, sans implémentation immédiate |
+
+### Ce que cela autorise
+
+L'implémentation d'un pilote HID privé **exclusivement interne au processus du jeu**, la
+reconstruction du SDK et de l'hôte, et les tests synthétiques.
+
+### Ce que cela n'autorise pas
+
+La reprise des lancements et des navigations automatisés, qui reste soumise à validation après revue
+indépendante du dispositif. `ydotool` n'est pas réintroduit, et O-4 ne doit pas être mise en œuvre :
+les conditions graphiques actuelles sont conservées pour ne pas déplacer la référence des mesures en
+cours sur les valeurs non numériques.
+
+### Conséquence sur O-1
+
+Écartée définitivement, elle cesse d'être une branche à maintenir : la bibliothèque de pilotage ne
+doit contenir aucun chemin vers un périphérique d'entrée global, et le harnais doit le vérifier
+plutôt que le documenter.

@@ -634,32 +634,44 @@ in
   # subshell that then killed what the subshell had just started.
   drive-guard-selftest =
     pkgs.runCommand "drive-guard-selftest"
-      { nativeBuildInputs = [ pkgs.procps pkgs.coreutils pkgs.gnugrep ]; } ''
+      { nativeBuildInputs = [ pkgs.procps pkgs.coreutils pkgs.gnugrep pkgs.util-linux ]; } ''
         set -euo pipefail
         mkdir -p "$out"
         ${pkgs.bash}/bin/bash ${self}/tools/harness/drive_guard_test.sh > "$out/selftest.txt" 2>&1 \
           || { cat "$out/selftest.txt"; exit 1; }
         tail -n 2 "$out/selftest.txt"
-        grep -q "^12 passed, 0 failed$" "$out/selftest.txt" \
+        grep -q "^20 passed, 0 failed$" "$out/selftest.txt" \
           || { echo "the case count changed; update this check"; cat "$out/selftest.txt"; exit 1; }
         for c in "gives up with 124" \
                  "does not kill it" \
                  "takes its children with it" \
                  "not orphaned" \
-                 "belongs to the game" \
+                 "H6 no focus-gated injection" \
                  "when the game it watches stops" \
                  "matches the caller" \
                  "no wait loop built on pgrep" \
-                 "refused while the restriction stands" \
+                 "no path re-enables global injection" \
+                 "setting the old variable changes nothing" \
                  "reported as findings" \
                  "before the registry is open" \
-                 "leaves nothing"; do
+                 "leaves nothing" \
+                 "H1 a reused pid is refused" \
+                 "H2 a reparented grandchild" \
+                 "H3 a predicate that blocks" \
+                 "H4 a survivor stays in the registry" \
+                 "H7 the guard claims no reserve" \
+                 "H7 the registry writes as many fields" \
+                 "dedicated cgroup scope"; do
           grep -q "^ok   .*$c" "$out/selftest.txt" || { echo "case not run: $c"; exit 1; }
         done
         # Restriction E stands in the code, not only in a document: nothing may start an input
         # daemon or inject without the owner setting GUARD_ALLOW_YDOTOOL.
-        grep -q 'GUARD_ALLOW_YDOTOOL:-0' ${self}/tools/harness/drive_guard.sh \
-          || { echo "the injection refusal is gone from the guard"; exit 1; }
+        # H5: the refusal is the absence of the mechanism, not a flag defaulted off. Comments are
+        # stripped so the guard may still explain what was withdrawn and why.
+        if ${pkgs.gnused}/bin/sed 's/#.*//' ${self}/tools/harness/drive_guard.sh \
+             | grep -qE 'GUARD_ALLOW_YDOTOOL|ydotoold|ydotool'; then
+          echo "a path to global input injection is back in the guard"; exit 1
+        fi
       '';
 
   milestone-selftest = pkgs.runCommand "milestone-selftest" { } ''
