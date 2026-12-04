@@ -1,0 +1,136 @@
+# Registre des incidents
+
+> Ouvert le 2026-12-04. Un incident est un événement d'exécution qui a échappé au harnais, qu'il
+> ait causé un dommage ou non. Les faits **vérifiés** et les conséquences **possibles mais non
+> démontrées** sont séparés dans chaque fiche, et cette séparation est la raison d'être du registre.
+
+| ID | Date | Sujet | État |
+|---|---|---|---|
+| INC-001 | 2026-12-03 → 2026-12-04 | Processus et démon d'injection survivant à leur session | Corrigé pour la partie harnais ; dispositif d'injection suspendu, solution pérenne soumise |
+
+---
+
+## INC-001 — Processus et démon d'injection survivant à leur session
+
+**Signalé par le porteur** le 2026-12-04 : « Y a 5 tâches en cours c'est normal ? ». Non, ce n'était
+pas normal. Sans ce signalement je ne l'aurais pas vu : aucun contrôle du harnais ne regardait les
+processus que le harnais lui-même avait lancés.
+
+### 1. Faits vérifiés
+
+**Les processus trouvés vivants le 2026-12-04 vers 16h55**, par `pgrep` avant leur arrêt :
+
+| PID | Nature | Lancé | Durée de vie | Sortie produite |
+|---|---|---|---|---|
+| 380396 | shell en attente sur `pgrep -f to_skinned` | 2026-12-04 08:47:13 | ≈ 8 h 08 | 0 octet |
+| 464046 | shell en attente sur `pgrep -f to_skinned` | 2026-12-04 09:02:55 | ≈ 7 h 52 | 0 octet |
+| 577508 | enveloppe `to_skinned.sh 2>&1 \| tail -4` | 2026-12-04 09:33:04 | ≈ 7 h 22 | 0 octet |
+| 577510 | `to_skinned.sh` lui-même, enfant du précédent | idem | idem | — |
+| 542450 | `ydotoold --socket-path=…` | **2026-12-03 11:57** | **≈ 29 h** | — |
+
+Les dates de lancement des quatre shells sont celles de création de leurs fichiers de sortie ; celle
+du démon est l'horodatage de création de sa socket, `srw------- purple users, 3 déc. 11:57`.
+
+**Le défaut qui a immobilisé deux d'entre eux.** Ils exécutaient :
+
+```bash
+until ! pgrep -f to_skinned >/dev/null; do sleep 10; done
+```
+
+La chaîne `to_skinned` figure dans leur **propre ligne de commande**. `pgrep -f` les trouvait donc
+eux-mêmes, la condition ne pouvait jamais devenir vraie, et ils attendaient leur propre disparition.
+Aucune de ces attentes n'avait de délai maximal.
+
+**Le mécanisme d'injection.** `press.sh` envoie les touches par `ydotool` à travers une socket, soit
+une injection au niveau du noyau, dirigée vers **la fenêtre qui possède le focus**. Le script ne
+vérifie ni l'existence du processus du jeu, ni la propriété de la fenêtre focalisée. Vérifié par
+lecture du script : aucun appel à un contrôle de focus ou de fenêtre.
+
+**Les attentes non bornées de `to_skinned.sh`.** Le script contient **une seule** boucle non bornée,
+sa première :
+
+```bash
+until grep -aq 'a frame), ' "$R/start.log" 2>/dev/null; do sleep 3; done
+```
+
+Toutes les boucles suivantes sont bornées par `seq` : 30 appuis, puis 4, puis 3 passes de 7
+combinaisons. Leur durée totale maximale est d'environ 500 à 600 secondes.
+
+**Ce qui a été nettoyé** : les quatre shells arrêtés par SIGTERM, le démon arrêté, la socket
+supprimée. Vérifié ensuite : aucun processus du harnais vivant, aucun objet de mémoire partagée
+`/dev/shm/xenia_memory_*` résiduel.
+
+### 2. Conséquences possibles mais non démontrées
+
+**Le script orphelin a-t-il envoyé des touches ?** Non démontré, mais borné par un raisonnement sur
+sa structure. Ses boucles d'appui durent au plus 600 secondes avant qu'il ne se termine de lui-même.
+Une durée de vie de 7 h 22 implique donc qu'il se trouvait soit dans sa **première** attente — avant
+tout appui — soit bloqué **dans** un appel à `ydotool`. Dans le premier cas il n'a envoyé aucune
+touche ; dans le second, au plus la touche sur laquelle il s'est bloqué. Aucune de ces deux branches
+ne produit un flux de frappes parasites. Je ne peux pas départager les deux après coup.
+
+**Des frappes ont-elles atteint une fenêtre du porteur ?** Non démontré, dans un sens ni dans
+l'autre. Aucune trace ne l'enregistre, et c'est précisément une lacune : rien dans le harnais ne
+consignait la destination d'une injection.
+
+**Le démon a-t-il servi à une injection non voulue pendant ses 29 heures ?** Non démontré. Il
+n'injecte rien de lui-même : il agit sur demande d'un client écrivant dans sa socket. Celle-ci était
+en mode 0600 et possédée par le porteur, donc seuls ses propres processus pouvaient s'en servir. Le
+risque est donc une **capacité laissée ouverte**, et non un acte constaté.
+
+**Coût en ressources** : négligeable et non mesuré ; quatre shells dormant sur `sleep` et un démon au
+repos.
+
+### 3. La classe de défaut, et non seulement les cinq processus
+
+Le défaut n'est pas « j'ai oublié de tuer cinq processus ». C'est que **chaque script avait été écrit
+pour l'exécution qui réussit**. Une attente sans délai maximal est invisible tant que ce qu'elle
+attend finit par arriver ; elle ne devient un défaut que le jour où cela n'arrive pas. Et le harnais,
+qui vérifie avec soin les écritures de fichiers, les modes, les objets de mémoire partagée et les
+données propriétaires, ne regardait **pas une seule fois** les processus qu'il avait lancés.
+
+### 4. Correction apportée
+
+`tools/harness/drive_guard.sh`, vérifié par `tools/harness/drive_guard_test.sh` et par le contrôle
+`drive-guard-selftest` de `nix flake check` — **douze cas, tous des chemins d'échec**.
+
+| Exigence du porteur | Mise en œuvre |
+|---|---|
+| supprimer les attentes se détectant elles-mêmes | aucune fonction d'attente ne prend un motif de nom de processus ; elles prennent un PID exact, un fichier ou une commande. `guard_pattern_is_self` existe pour le cas où un motif est inévitable, et un cas de test vérifie que le propre nom du script est reconnu. Un cas de test refuse toute boucle `until`/`while` sur `pgrep` dans la bibliothèque. |
+| suivre les PID exacts | `guard_spawn` enregistre `$!` dans un registre par session |
+| délais maximaux partout | `guard_wait_pid`, `guard_wait_until`, `guard_wait_file` rendent **124** à expiration, comme `timeout(1)` |
+| nettoyage en sortie normale, en erreur, en interruption | gestionnaires sur `EXIT`, `INT`, `TERM` ; `guard_kill` descend l'arbre des descendants, les plus profonds d'abord, avec un second balayage |
+| encadrer `ydotoold` | démarré par le garde seulement, arrêté par lui, et **refusé** sans `GUARD_ALLOW_YDOTOOL=1` |
+| vérifier sockets et mémoire partagée | `guard_report_leftovers` les énumère et rend un code non nul s'il en reste |
+| interdire une injection non vérifiable | `guard_target_is_verified` exige que le processus du jeu soit vivant **et** que la fenêtre focalisée lui appartienne ; sans commande de focus, la réponse est non |
+
+### 5. Trois défauts trouvés par ces tests, et non par relecture
+
+Ils sont consignés parce qu'ils valident la méthode : écrire les cas d'échec d'abord trouve ce que la
+relecture ne trouve pas.
+
+1. **`setsid` dédouble le PID.** Il bifurque quand l'appelant est déjà chef de groupe ; `$!` nomme
+   alors un processus qui sort aussitôt, pendant que le véritable enfant reçoit un autre PID. Le
+   registre aurait contenu un PID déjà mort et l'enfant aurait été l'orphelin que ce fichier existe
+   pour empêcher. `setsid` a été retiré.
+2. **Un enfant d'arrière-plan maintient ouvert le tube d'une substitution de commande.**
+   `pid=$(guard_spawn …)` bloquait jusqu'à la fin de l'enfant : un lanceur qui attend exactement
+   aussi longtemps que ce qu'il lance. D'où l'argument de journal obligatoire de `guard_spawn`.
+3. **Le gestionnaire `EXIT` est hérité par les sous-shells.** Il s'exécutait à la fin de chaque
+   substitution de commande et **tuait le processus que celle-ci venait de lancer**. Résolu en
+   comparant `BASHPID`, et non `$$`, qui vaut la même chose dans un sous-shell.
+
+Un quatrième a été trouvé par le bac à sable Nix : `/usr/bin/env` n'y existe pas, donc un script
+auxiliaire lancé par son shebang n'y démarrait pas et le cas rapportait un survivant alors qu'il
+n'avait jamais commencé.
+
+### 6. Restrictions en vigueur
+
+Posées par le porteur le 2026-12-04, en attente de validation d'un dispositif d'injection pérenne
+(`docs/J4_DRIVE_HARNESS_OPTIONS.md`) : aucun usage de `ydotool`, aucune injection globale, aucun
+lancement automatisé du jeu, aucune modification des paramètres de sécurité du système. Les deux
+premières sont inscrites **dans le code** du garde et vérifiées par un cas de test, afin qu'un script
+relancé ne puisse pas les contourner par inadvertance.
+
+Les investigations statiques sur les valeurs non numériques se poursuivent : elles ne demandent ni
+exécution du jeu ni injection.

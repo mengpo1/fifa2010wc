@@ -624,6 +624,44 @@ in
   # repository alone: the generated code comes from a B2 run over the game's own files. This
   # tool keeps that state and puts it back (D-031, J4-01), and its tests check that it never
   # copies a file of the game.
+  # Incident INC-001 (docs/INCIDENTS.md): four shells and an input daemon outlived their session,
+  # two of them waiting on a process-name pattern their own command line contained. The guard of
+  # tools/harness/drive_guard.sh answers that, and this runs its twelve scenario cases. They are
+  # failure-path cases on purpose: a wait with no deadline is invisible on the run that works, so
+  # each case drives the guard into a state it must refuse and checks that it refuses. Three real
+  # defects were found by these cases and not by reading -- setsid splitting the recorded pid, a
+  # background child holding a command substitution's pipe open, and an EXIT trap inherited by a
+  # subshell that then killed what the subshell had just started.
+  drive-guard-selftest =
+    pkgs.runCommand "drive-guard-selftest"
+      { nativeBuildInputs = [ pkgs.procps pkgs.coreutils pkgs.gnugrep ]; } ''
+        set -euo pipefail
+        mkdir -p "$out"
+        ${pkgs.bash}/bin/bash ${self}/tools/harness/drive_guard_test.sh > "$out/selftest.txt" 2>&1 \
+          || { cat "$out/selftest.txt"; exit 1; }
+        tail -n 2 "$out/selftest.txt"
+        grep -q "^12 passed, 0 failed$" "$out/selftest.txt" \
+          || { echo "the case count changed; update this check"; cat "$out/selftest.txt"; exit 1; }
+        for c in "gives up with 124" \
+                 "does not kill it" \
+                 "takes its children with it" \
+                 "not orphaned" \
+                 "belongs to the game" \
+                 "when the game it watches stops" \
+                 "matches the caller" \
+                 "no wait loop built on pgrep" \
+                 "refused while the restriction stands" \
+                 "reported as findings" \
+                 "before the registry is open" \
+                 "leaves nothing"; do
+          grep -q "^ok   .*$c" "$out/selftest.txt" || { echo "case not run: $c"; exit 1; }
+        done
+        # Restriction E stands in the code, not only in a document: nothing may start an input
+        # daemon or inject without the owner setting GUARD_ALLOW_YDOTOOL.
+        grep -q 'GUARD_ALLOW_YDOTOOL:-0' ${self}/tools/harness/drive_guard.sh \
+          || { echo "the injection refusal is gone from the guard"; exit 1; }
+      '';
+
   milestone-selftest = pkgs.runCommand "milestone-selftest" { } ''
     set -euo pipefail
     mkdir -p "$out"

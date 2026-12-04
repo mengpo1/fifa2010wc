@@ -35,6 +35,7 @@
 | D-024 | C2.1 de B2 : les six messages du constructeur de code de ReXGlue v0.11.0 reconnus et comptés à part, chacun bloquant (option B) | **Acceptée** (2026-11-30) ; mise en œuvre soumise à revue ; aucune génération autorisée |
 | D-025 | Démarche expérimentale accélérée : exécution par Remote Control, diagnostics en métadonnées, contrôles de B2 en diagnostics | **Acceptée** (2026-11-30) ; fusion toujours soumise à l'accord du porteur |
 | D-026 | Dérogation G-4 à C-a : la copie de test fixe `function_table_base` à la valeur calculée, pour que la table de `default.xex` sorte de l'image de `fifadllzf.xex` | **Acceptée** (2026-12-01) ; appliquée par Remote Control, réversible par `table-base --restore` |
+| D-027 | Discipline de cycle de vie des processus du harnais de pilotage, et retrait de l'injection globale de commandes | **Acceptée** (2026-12-04) après INC-001 ; restrictions en vigueur jusqu'à arbitrage de `docs/J4_DRIVE_HARNESS_OPTIONS.md` |
 
 ---
 
@@ -1364,3 +1365,36 @@ ouverts, mesurés au rapport §21 : la simulation figée (priorité absolue), le
 tribunes, et l'écran noir avec les saccades audio.
 
 Jalon restaurable créé après G-8 : `j4-g8-match-2026-12-03`.
+
+## D-027 — Cycle de vie des processus du harnais, et retrait de l'injection globale
+
+**Acceptée** le 2026-12-04, à la suite de l'incident INC-001 (`docs/INCIDENTS.md`), signalé par le
+porteur et non détecté par le harnais.
+
+### Ce qui est décidé
+
+Tout processus lancé par le harnais de pilotage est enregistré par son **PID exact**, toute attente a
+un **délai maximal**, aucune attente ne repose sur un motif de nom de processus susceptible de la
+désigner elle-même, et les enfants sont nettoyés en sortie normale, en erreur et sur interruption.
+La mise en œuvre est `tools/harness/drive_guard.sh`, vérifiée par le contrôle
+`drive-guard-selftest` de `nix flake check` — douze cas, tous des chemins d'échec.
+
+L'injection globale de commandes par `ydotool` est **retirée**. Le refus est inscrit dans le code du
+garde, et non seulement dans un document : `guard_ydotoold_start` et `guard_inject` rendent 2 sans
+`GUARD_ALLOW_YDOTOOL=1`, et un cas de test vérifie ce refus. Une injection dont la destination ne peut
+pas être vérifiée est refusée, la vérification exigeant que le processus du jeu soit vivant **et** que
+la fenêtre focalisée lui appartienne.
+
+### Ce que la décision n'autorise pas
+
+Aucun lancement automatisé du jeu, aucune injection, aucune modification des paramètres de sécurité
+du système, jusqu'à l'arbitrage des options de `docs/J4_DRIVE_HARNESS_OPTIONS.md`. Les
+investigations statiques se poursuivent.
+
+### Pourquoi la règle porte sur la classe et non sur les cinq processus
+
+Le défaut n'était pas un oubli d'arrêt. Chaque script avait été écrit pour l'exécution qui réussit :
+une attente sans délai maximal reste invisible tant que ce qu'elle attend finit par arriver. Et le
+harnais, qui contrôle avec soin les écritures, les modes, les objets de mémoire partagée et les
+données propriétaires, ne regardait pas une seule fois les processus qu'il avait lancés. La règle
+porte donc sur le cycle de vie, pas sur un incident.
