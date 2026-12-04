@@ -3154,7 +3154,7 @@ fiable. Les prochains essais sont donc à ma charge.
 
 ## 39. Huit millions de NaN par seconde, et pas un seul infini
 
-Run `j408-split-051029Z`, 4 décembre. **J'ai atteint le match seul**, sans solliciter le porteur :
+Run `j408-split-041047Z`, 4 décembre. **J'ai atteint le match seul**, sans solliciter le porteur :
 `[hid] mnk_mode = true` rend le clavier manette, et la phase se lit dans la signature des dessins
 et dans le débit des maths vectorielles — 0 hors match, 507 780/s dedans. La séquence utile, pour
 mémoire : START au titre, puis A, A, START, A jusqu'au premier menu (53 dessins/trame), puis START
@@ -3235,7 +3235,7 @@ synthétiques** propres.
 
 ## 40. Les charges des NaN : propagation d'un NaN canonique, et une rétractation de ma rétractation
 
-Run `j408-payload-053708Z`, 4 décembre, match atteint seul. Correctif 0033.
+Run `j408-payload-042318Z`, 4 décembre, match atteint seul. Correctif 0033.
 
 ### 40.1 Quatre charges, et deux seulement portent le trafic
 
@@ -3316,7 +3316,7 @@ ces signaux ne regarde l'image.
 
 ## 41. La fonction que j'avais désignée est disculpée par la mesure
 
-Run `j408-plane-061517Z`, 4 décembre, match atteint seul. Sonde privée, sixième passe.
+Run `j408-plane-043740Z`, 4 décembre, match atteint seul. Sonde privée, sixième passe.
 
 ### 41.1 Le dispositif
 
@@ -3378,7 +3378,7 @@ qui y écrit. Aucune régénération, une seule réédition de liens.
 
 ## 42. La contamination prise en flagrant délit : une graine de 720 NaN, puis la saturation
 
-Run `j408-plane-061517Z`, 416 à 464 fenêtres d'une seconde couvrant le lanceur, les menus, un écran
+Run `j408-plane-043740Z`, 416 à 464 fenêtres d'une seconde couvrant le lanceur, les menus, un écran
 de personnages et un match.
 
 ### 42.1 Les NaN sont strictement liés au rendu articulé
@@ -3513,3 +3513,87 @@ passer par un appel que le SDK pourrait intercepter. Ce qui est mesurable est la
 du rafraîchissement : si le minuteur ne tient pas la milliseconde et avance par bonds, la fenêtre
 pendant laquelle un écart vaut zéro s'élargit d'autant. C'est l'autre instrument à écrire, et il
 est indépendant du premier.
+
+## 44. La contamination commence avant le match, et deux de mes lectures tombent
+
+Le porteur rapporte, le 4 décembre : **« Les joueurs ne sont jamais apparus lors de mes précédents
+essais, même brièvement. »** La prédiction du §42.4 n'est donc **pas** confirmée, et il demande de
+vérifier si la contamination commence pendant les menus, le chargement ou les cinématiques, avant
+que le terrain n'apparaisse. Elle commence là, et la mesure le dit sans ambiguïté.
+
+### 44.1 Correction de provenance, d'abord
+
+Les §39 à §43 nommaient les runs `j408-split-051029Z`, `j408-payload-053708Z` et
+`j408-plane-061517Z`. **Ces noms sont faux** : les runs réels sont `j408-split-041047Z`,
+`j408-payload-042318Z` et `j408-plane-043740Z`. Les chiffres viennent bien des journaux réels — ils
+ont été lus par le chemin enregistré au moment de la mesure — mais les étiquettes que j'ai écrites
+étaient inventées, et la provenance est exactement ce qui rend une mesure vérifiable. Corrigé
+partout.
+
+### 44.2 La contamination commence 83 secondes avant le match
+
+| Évènement | Instant |
+|---|---|
+| Dernière seconde **sans aucun** NaN | 05:41:20 |
+| **Première** seconde avec des NaN | **05:41:21** (114 327 NaN) |
+| Première seconde au régime de maths du match | **05:42:44** |
+
+**Quatre-vingt-trois secondes** séparent les deux. À l'instant de la première contamination, la
+trame porte 1 878 dessins et le débit des maths vectorielles vaut 108 par seconde : ce n'est pas un
+match.
+
+Et la scène de cet instant est caractérisée par son recensement :
+
+| Instant | Familles | Dessins | Dont à indexation dynamique | NaN |
+|---|---|---|---|---|
+| 05:41:19 | 14 | 112 | **0** | **0** |
+| 05:41:22 | 29 | 1 947 | **1 599** | oui |
+| 05:41:26 | 60 | 4 228 | 1 673 | oui |
+
+À 05:41:19 la scène est plate : quatorze familles, cent douze dessins, **aucune** indexation
+dynamique, aucun NaN. À 05:41:22 la géométrie articulée arrive en force — 1 599 dessins
+dynamiques, dont une famille de 1 182 dessins à 490 index — et les NaN sont là.
+
+**La contamination commence donc à l'instant exact où la géométrie articulée apparaît pour la
+première fois**, dans la séquence d'avant-match, et elle persiste. Quand le match démarre, l'état
+est déjà saturé : c'est pourquoi les joueurs n'apparaissent **jamais**, même brièvement. La mesure
+et l'observation du porteur concordent, et c'est ma prédiction qui était fausse — les deux secondes
+saines ont bien eu lieu, mais quatre-vingt-trois secondes trop tôt pour qu'un œil au coup d'envoi
+les voie.
+
+### 44.3 Retrait de la graine d'une matrice et de la propagation hiérarchique
+
+Le §43 affirmait une graine de **720 NaN par seconde, soit une matrice 3×4 par trame**, puis une
+propagation en arbre. **Les deux sont retirés.** Le 720 était la part de la seule région `c64-95` ;
+la première seconde contaminée en porte en réalité **114 327**, répartis d'un coup sur cinq régions :
+
+| Seconde | c0-31 | c32-63 | c64-95 | c96-127 | c128-159 | c160-191 | c192-223 | c224-255 |
+|---|---|---|---|---|---|---|---|---|
+| 05:41:20 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **05:41:21** | **71 036** | 7 211 | 720 | 0 | 0 | 960 | 0 | **34 400** |
+| 05:41:22 | 106 560 | 10 800 | 1 080 | 0 | 0 | 1 440 | 0 | 51 600 |
+| 05:41:23 | 32 370 | 2 906 | **158 132** | **114 272** | **89 956** | 65 328 | 34 080 | 21 608 |
+| 05:41:24 | 6 750 | **0** | 267 480 | 193 200 | 152 640 | 109 920 | 58 080 | 12 960 |
+
+Il n'y a pas de graine minuscule : l'apparition est **large et simultanée**, la plus forte dans
+`c0-31` et `c224-255` — les régions que les familles **visibles** déclarent. Puis, deux secondes
+plus tard, l'image **bascule** : `c0-31` retombe à 6 750, `c32-63` passe à **zéro**, et la bande
+`c64-c191` prend l'essentiel.
+
+Une apparition simultanée dans cinq régions suivie d'une redistribution n'est pas la signature
+d'un NaN unique descendant un arbre d'os. **Je ne retiens donc plus la propagation hiérarchique**,
+comme le porteur le demande, et j'écarte l'arithmétique qui la soutenait : elle venait d'avoir
+regardé une seule région.
+
+### 44.4 Ce qui reste établi après ces retraits
+
+| Fait | Source |
+|---|---|
+| Les NaN sont strictement liés aux dessins à indexation dynamique : 0 sur 1,9 M sans, 95,9 % sur 432 M avec | §42.1 |
+| Toutes les valeurs non finies sont des NaN ; **zéro infini**, jamais, nulle part | §39.1 |
+| Deux charges seulement, `0x7FC00000` et son opposé, la mantisse ne varie pas | §40.1 |
+| Les valeurs sont déjà des NaN dans la mémoire d'où elles viennent | §38.4 |
+| La contamination commence avec le premier dessin articulé, 83 s avant le match | §44.2 |
+| La scène d'avant est saine : 112 dessins, aucune indexation dynamique, aucun NaN | §44.2 |
+| `sub_826C13E8` ne crée ni ne propage : 360 085 appels/s, tous finis | §41.2 |
+| Le chemin GPU est innocenté, dix mécanismes fermés | §22 à §30 |
