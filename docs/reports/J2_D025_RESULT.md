@@ -4212,3 +4212,74 @@ Et la détection de séquences est le troisième instrument de cette session à 
 bornes — après les compteurs de région de 0029 et le placement dans une fonction virtuelle du §50.
 Les trois ont en commun de n'avoir **aucun test synthétique**, ce que le mandat D exige. Les deux
 instruments qui en ont — `ConstantLoadWatch` et `NaNPayloadTally` — n'ont jamais menti.
+
+## 54. Réconciliation du §53.2, et trois niveaux de preuve qu'il faut cesser de confondre (mandat B)
+
+### 54.1 Les trois occurrences manquantes
+
+Le porteur relève que le tableau du §53.2 donne 85 + 13 = **98** occurrences pour **101** annoncées.
+Les trois manquantes sont dans la ligne même de l'instrument, et c'est ma prose qui les a omises :
+
+```
+device state values with a full exponent, 8 distinct kept, 3 past the bound: ...
+```
+
+**98 dans les huit catégories retenues + 3 au-delà de la borne = 101.** Il existait donc au moins
+**neuf** motifs distincts, et trois occurrences appartiennent à des motifs que ma borne de huit a
+écartés. L'instrument l'a dit ; je ne l'ai pas reporté.
+
+Et un relevé d'une autre seconde montre que la composition **varie**, avec des motifs que le premier
+n'avait pas :
+
+```
+7 distinct kept, 0 past the bound: ffc00000x46 7fc00000x2 ffca3000x1 ffca2000x1
+                                   ffffffffx7 ffca0000x1 ffff0000x2
+```
+
+`ffca0000`, `ffca2000`, `ffca3000` et `ffff0000` ne sont **pas** le NaN canonique : exposant plein,
+mais mantisse quelconque. Le rapport entre les deux charges canoniques varie aussi fortement — 46
+contre 2 ici, 48 contre 37 là. La borne est donc relevée, et le §53.2 corrigé : il annonçait
+« 85 sur 101 », ce qui est vrai pour **cet** échantillon et non une proportion stable.
+
+### 54.2 Trois niveaux de preuve, et où en sont mes résultats
+
+Le porteur demande de distinguer systématiquement :
+
+| Niveau | Ce que c'est | Ce que mes instruments en établissent |
+|---|---|---|
+| **1** | un **motif binaire compatible** avec un NaN : exposant plein, mantisse non nulle | **tout ce que j'ai mesuré**, sans exception |
+| **2** | une valeur **effectivement interprétée comme flottant** par le matériel ou le code | **aucun** résultat ne l'établit |
+| **3** | une valeur **effectivement employée dans une transformation** de sommets | **aucun** résultat ne l'établit |
+
+C'est une révision sérieuse de la portée de tout ce qui précède, et elle est juste.
+
+`0xFFFFFFFF` est l'entier −1 et porte un exposant plein : niveau 1 sans être un flottant. Un champ
+de la structure d'état peut contenir un handle, un masque ou un compteur, et mon test de forme ne
+les distingue pas. Les motifs `0xFFCAxxxx` relevés ci-dessus ressemblent d'ailleurs davantage à des
+adresses qu'à des flottants.
+
+Ce qui **atténue** le doute, sans le lever, pour les constantes du GPU : les registres `c0` à `c255`
+sont le bloc des constantes **flottantes** de l'étage sommet, lu par `SQ_VS_CONST`, et les charges y
+sont massivement les deux canoniques (§40). Mais même là, un titre peut y ranger des entiers qu'un
+shader lit par opérations binaires, et je n'ai pas mesuré qu'un shader les lise (§36 : la causalité
+n'est pas démontrée, et `float_dynamic_addressing` est précisément ce qui l'empêche).
+
+**Donc** : « 8,45 millions de NaN par seconde » doit se lire « 8,45 millions de mots par seconde
+dont le motif binaire est celui d'un NaN ». La différence n'est pas rhétorique : elle sépare un fait
+mesuré d'une conclusion sur le rendu.
+
+### 54.3 Les conclusions qui en dépendent, réexaminées
+
+| Conclusion | Niveau atteint | État |
+|---|---|---|
+| Les constantes de sommet reçoivent massivement des motifs de NaN canonique | 1 | tient |
+| **Zéro** motif d'infini, nulle part, jamais | 1 | tient — et c'est un résultat négatif, donc robuste |
+| Deux charges dominantes seulement, mantisse invariable | 1 | tient pour les constantes ; **faux pour la structure d'état**, qui en porte au moins neuf |
+| Les motifs sont déjà présents dans la mémoire d'où ils viennent | 1 | tient |
+| `sub_82739C48` transmet et ne fabrique pas | 1 | tient, mais seulement au niveau 1 |
+| La structure d'état porte « les mêmes NaN » que les constantes | 1 | **affaibli** : mêmes motifs pour 85 sur 101 d'un échantillon, avec au moins sept autres motifs présents |
+| Les joueurs sont invisibles **parce que** leurs transformations ne sont pas des nombres | 3 | **non établi**, et ne l'a jamais été |
+
+La dernière ligne est la plus importante. Le faisceau du §30 reste un faisceau : dix mécanismes de
+rendu écartés par mesure, et une corrélation forte avec les familles articulées. Il ne contient
+aucune preuve de niveau 3.
