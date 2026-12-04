@@ -3313,3 +3313,65 @@ shaders** employés, lui, distingue les écrans sans ambiguïté : le lanceur es
 Le dernier pas dépend de la position de la sélection, qui n'est pas mémorisée entre les passages :
 il faut sonder les directions jusqu'à la signature de chargement (> 800 dessins/trame). Aucun de
 ces signaux ne regarde l'image.
+
+## 41. La fonction que j'avais désignée est disculpée par la mesure
+
+Run `j408-plane-061517Z`, 4 décembre, match atteint seul. Sonde privée, sixième passe.
+
+### 41.1 Le dispositif
+
+`sub_826C13E8` est la fonction la plus chaude d'un match et son corps enchaîne exactement les
+opérations qui peuvent fabriquer un NaN canonique sans passer par un infini : deux soustractions de
+vecteurs, un produit vectoriel, `vmsum3fp128`, `vrsqrtefp`, puis deux `vnmsubfp`. Ses trois vecteurs
+d'entrée vivent en mémoire invitée aux adresses `r6`, `r7` et `r8` ; son résultat est écrit à
+`r3 + 32`.
+
+La sonde lit les trois entrées **avant** l'appel, laisse le corps réel s'exécuter, lit la sortie
+**après**, et classe chaque appel en quatre : créé (entrées finies, sortie non), propagé (une
+entrée déjà fautive, sortie fautive), nettoyé (entrée fautive, sortie finie), ou fini de bout en
+bout. Une capture **bornée** à seize mots était prévue pour la première création.
+
+### 41.2 Le résultat
+
+```
+plane: 360085 calls in the last second, 0 created a value that is not a number from finite
+inputs, 0 propagated one, 0 cleaned one, 360085 finite throughout, 0 with an argument that was
+not a vector address
+```
+
+**360 085 appels par seconde, tous finis en entrée et finis en sortie.** Aucune création, aucune
+propagation. La capture de première création n'a jamais été émise, parce qu'il n'y a jamais eu de
+création.
+
+### 41.3 Ce que cela élimine
+
+| Lecture | État |
+|---|---|
+| `sub_826C13E8` crée le NaN | **écartée par mesure** |
+| `sub_826C13E8` propage un NaN reçu | **écartée** : ses entrées sont toujours finies |
+| Le candidat du §40.3 agit **à ce site** | **écarté** : c'est le site qui fait la suite en cause, et il est propre |
+
+Et une conséquence qui me revient : la demande d'arbitrage sur une régénération
+`[vector_math] = exact`, que j'avais retirée au §39.3 puis réinstallée au §40.3, **perd son site**.
+Le candidat subsiste comme **classe** — une divergence d'ordre de sommation peut agir dans
+n'importe laquelle des milliers de fonctions employant `vmsum3fp128`, et la régénération reste le
+seul test qui les couvre toutes d'un coup — mais plus aucun site n'est nommé pour l'étayer.
+
+Je le dis sans détour : j'ai retiré cette demande sur un mécanisme mal spécifié, l'ai réinstallée
+sur un mécanisme corrigé, et la mesure vient de retirer le seul site qui la motivait. Elle reste
+soumise au porteur, **en priorité basse** : trouver où le NaN naît vaut mieux que régénérer pour
+tester une classe entière à l'aveugle.
+
+### 41.4 Ce que la mesure dit aussi, et qui est utile
+
+Cette fonction traite 360 000 triplets de points par seconde, **tous finis**. Les données
+géométriques qu'elle consomme sont donc saines. Le NaN ne vient pas de la géométrie que ce chemin
+manipule : il vient d'ailleurs, et « ailleurs » est désormais plus petit.
+
+### 41.5 Le pas suivant, qui ne demande pas de régénération
+
+Le NaN arrive dans le bloc de constantes par des paquets de type 0, c'est-à-dire copié depuis un
+tampon du titre. Ce tampon existe donc en mémoire invitée, **déjà rempli de `0x7FC00000`**, avant
+tout envoi au GPU. Le localiser est un balayage borné de la mémoire invitée à la recherche de
+longues suites de ce motif : cela nomme les tableaux source, et la sonde peut ensuite surveiller
+qui y écrit. Aucune régénération, une seule réédition de liens.
