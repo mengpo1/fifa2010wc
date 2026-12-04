@@ -4743,3 +4743,25 @@ côté, l'étendue de la source de l'autre. Le protocole est au document
 Elle **reste une hypothèse**. Rien de ce qui précède ne la démontre : le code montre qu'un nombre
 déclaré existe et qu'il n'est pas vérifié, pas qu'il soit faux. Et tout ceci demeure au **niveau 1**
 du §54.2 — des motifs binaires.
+
+### 61.4 Qui remplit la table : recherche statique, résultat négatif
+
+La signature d'un remplisseur est précise — un `u16` en +0, un `u16` en +2, un `u32` en +4, sur une
+même base — et seize fonctions la présentent. C'est trop pour une réponse, et la signature est
+générique : toute structure de huit octets portant deux demi-mots et un mot la produit.
+
+Le candidat le plus plausible par le module, `sub_82726A90`, est **écarté par lecture** : il écrit en
+outre un octet en +8, donc son enregistrement n'a pas huit octets, et il compare à `0x4002` en
+chargeant `0x1A23A6` — une autre structure, probablement un descripteur de ressource.
+
+Je n'identifie donc pas le remplisseur statiquement, et je m'arrête là plutôt que d'enchaîner sur
+des ressemblances. La voie efficace est la mesure : lire les enregistrements à l'émission, ce que le
+protocole décrit et ce qui demande une exécution.
+
+Deux tâches statiques restent ouvertes, avec leur portée :
+
+1. **L'allocateur du titre**, pour obtenir une borne exacte du tampon (voie A du protocole).
+   Identifier l'allocation du jeu est un travail d'ampleur, et je ne l'ai pas entamé cette nuit
+   plutôt que de l'entamer mal.
+2. **L'écriture du champ de longueur en +16 de la table**, qui donnerait le nombre d'enregistrements
+   et donc son producteur. Même difficulté que le remplisseur.
