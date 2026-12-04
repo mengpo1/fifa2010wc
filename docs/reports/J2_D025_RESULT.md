@@ -3934,3 +3934,72 @@ sur `CountConstantWrites`, c'est-à-dire la sortir dans un en-tête testable com
 n'a pas eu.
 
 C'est la dette de diagnostic qui se rappelle : l'instrument sans test est celui qui mentira.
+
+## 50. La contradiction résolue : j'avais instrumenté une fonction que le moteur Vulkan contourne
+
+Run `j409-differential-092259Z`, correctif 0036.
+
+### 50.1 Le différentiel
+
+```
+from memory 0 0 0 0 0 0 0 2928
+WriteRegistersFromMem called 0 times, 0 of them into the block, carrying 0 dwords
+```
+
+**Zéro appel**, pas même un seul, alors que `from_memory` compte 2 928 mots. C'est la troisième
+issue que le correctif prévoyait, et elle désigne mon placement.
+
+### 50.2 La cause
+
+```cpp
+// src/gpu/xenos/command_processor.h:240
+virtual void WriteRegistersFromMem(u32 start_index, u32* base, u32 num_registers);
+
+// src/gpu/xenos/vulkan/command_processor.h:274
+void WriteRegistersFromMem(u32 start_index, u32* base, u32 num_registers) override;
+```
+
+La fonction est **virtuelle**, et `VulkanCommandProcessor` la **redéfinit**. La redéfinition traite
+elle-même les plages de constantes et sort par des **retours anticipés** ; elle ne retombe sur
+`CommandProcessor::WriteRegistersFromMem` qu'en dernier recours.
+
+J'ai instrumenté la version de la **classe de base**. Nous employons le moteur **Vulkan**. Mes
+instruments n'ont donc jamais tourné pour ces écritures — ni la surveillance des correctifs 0031 et
+0035, ni le différentiel de 0036.
+
+### 50.3 Ce que cela rétablit et ce que cela établit
+
+**Rétabli** : le compteur `from_memory` du correctif 0029 est dans `WriteALURangeFromMem`, qui
+n'est **pas** virtuelle. Il mesure donc réellement quelque chose — les mots *demandés* par le
+chemin mémoire —, et la prémisse du §48.2, que j'avais retirée au §49.3, **tient** : `c32-63` et
+`c224-255` sont bien alimentées par `LOAD_ALU_CONSTANT`.
+
+Cela explique aussi son excès apparent sur le total au registre (205 600 contre 103 200 mots par
+seconde pour `c224-255`) : la redéfinition Vulkan **filtre**, et n'écrit qu'un sous-ensemble de ce
+que le paquet demande. `from_memory` compte la demande, `at_the_register` l'aboutissement. Les deux
+sont justes et ne mesurent pas la même chose — ce que le §48.4 soupçonnait sans pouvoir le montrer.
+
+**Établi, et c'est un résultat neuf** : le rapport d'adresse du correctif 0035 est dans
+`ExecutePacketType3_LOAD_ALU_CONSTANT`, **non virtuelle**, et ce gestionnaire tourne — il compte
+25 380 chargements par seconde dans la scène contaminée. Son **silence** n'est donc pas un défaut
+d'instrument : **aucun de ces chargements ne porte de NaN dans ses données source**.
+
+Les constantes chargées depuis la mémoire sont donc **saines**. Les NaN arrivent par les **paquets
+de type 0**, que le titre assemble dans son flux de commandes, et où aucune adresse de tampon
+n'existe. C'est ce que 0030 montrait déjà en volume — 6,2 des 6,58 millions de mots par seconde par
+cette voie — et qui est maintenant établi pour les NaN eux-mêmes.
+
+### 50.4 Conséquences pour la suite
+
+| Point | État |
+|---|---|
+| La voie « nommer le tampon source par l'adresse d'un chargement » | **fermée**, et pour la bonne raison : les chargements sont propres |
+| Les instruments des correctifs 0031, 0035 et 0036 | **inopérants** tels que placés ; à déplacer dans `WriteALURangeFromMem`, non virtuelle, s'ils doivent servir |
+| Le compteur `from_memory` de 0029 | **réhabilité**, en lisant « mots demandés » et non « mots écrits » |
+| Le §49.3, qui retirait la prémisse du §48.2 | **annulé** : la prémisse tient |
+
+Et la leçon de méthode, qui est à moi : dans une hiérarchie où le moteur graphique redéfinit la
+moitié du chemin, **placer un compteur dans la classe de base ne mesure rien**. Les quatre
+instruments qui ont donné des résultats solides — 0030, 0032, 0033, 0034 — sont tous dans
+`WriteRegister`, qui n'est pas virtuelle. Ce n'était pas un choix éclairé de ma part ; c'est une
+chance que je transforme en règle.
