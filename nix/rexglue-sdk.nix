@@ -230,6 +230,7 @@ llvmPackages_20.stdenv.mkDerivation {
     ../patches/rexglue-sdk/0036-settle-the-counter-contradiction.patch
     ../patches/rexglue-sdk/0037-route-b-at-the-vulkan-override.patch
     ../patches/rexglue-sdk/0038-tests-for-the-region-arithmetic.patch
+    ../patches/rexglue-sdk/0039-type-0-packet-shapes.patch
   ];
 
   nativeBuildInputs = [

@@ -4480,3 +4480,73 @@ caractère à celles qu'elles remplacent, donc aucune mesure antérieure n'est i
 
 Reste sans test, et assumé : les correctifs 0022 à 0028, qui ne font que recopier des registres dans
 une ligne de compte rendu, et les sondes privées, dont la détection de séquences est traitée à part.
+
+## 58. Les émetteurs : ce que le code généré donne, ce qu'il ne peut pas donner, et la mesure qui tranche
+
+### 58.1 Le mécanisme d'émission, lu dans le code invité
+
+`sub_82739C48` réserve de la place par `sub_82733598`, qui renvoie un pointeur d'écriture, puis pousse
+les mots par `stwu rX,4(r3)`. C'est la mécanique d'écriture dans l'anneau, et elle est lisible.
+
+Un seul détail évite une erreur : le `ori r17,r17,16384` de cette fonction met un **drapeau** à 0x4000
+dans l'argument `r4`, ce n'est pas une base de paquet. La ressemblance est trompeuse.
+
+### 58.2 Les deux émetteurs que la recherche statique atteint
+
+En exigeant qu'un `ori` avec une base du bloc alimente **effectivement** l'écriture dans l'anneau, le
+code généré n'en livre que deux, et tous deux la même forme :
+
+```
+lis  r11,47          → 0x002F0000
+ori  r11,r11,16384   → 0x002F4000
+stwu r11,4(r3)       → en-tête dans l'anneau
+li   r5,192 ; bl 0x82833540   → 192 octets recopiés derrière
+```
+
+`0x002F4000` se décode sans ambiguïté : type **0**, `count-1 = 0x2F` donc **48 registres**,
+`one_reg = 0`, `base_index = 0x4000` donc **c0**. Soit c0 à c11, recopiés tels quels depuis un tampon.
+Les deux fonctions sont `sub_820C5EC8` et `sub_82740EC0`.
+
+Et c'est tout. Les 254 autres bases possibles n'apparaissent nulle part comme immédiat alimentant
+l'anneau. **La recherche statique ne peut pas aller plus loin** : les bases visant c64 et au-delà sont
+calculées à l'exécution. Ce n'est pas un échec de la méthode, c'est son résultat, et il désigne
+l'instrument suivant.
+
+### 58.3 La mesure, correctif 0039
+
+Les formes de paquets de type 0 touchant le bloc, mesurées. **La table a saturé** : 24 formes
+retenues, **98 031 occurrences au-delà de la borne**. Les 24 ne sont donc **pas** l'ensemble, et la
+borne le dit elle-même — c'est précisément ce que la discipline du mandat D demande.
+
+D'abord la convergence : la forme `base 4000, 48 registres` arrive **456 696 fois**, avec seulement
+3 192 mots non numériques. C'est exactement la forme des deux émetteurs trouvés statiquement. Analyse
+statique et mesure se rejoignent sur la même signature.
+
+Puis le résultat qui tranche. La base `4100`, c'est-à-dire **c64**, le début de la bande des familles
+articulées, arrive sous cinq formes :
+
+| Registres | Portée | Paquets | Mots non numériques | |
+|---|---|---|---|---|
+| 240 | c64 à c123 | 8 910 | 47 040 | contaminée |
+| 224 | c64 à c119 | 3 211 | **0** | **propre** |
+| 208 | c64 à c115 | 104 | **0** | **propre** |
+| 96 | c64 à c87 | 162 | 13 632 | contaminée |
+| 64 | c64 à c79 | 5 127 | 33 132 | contaminée |
+
+**La même destination reçoit des charges propres et des charges contaminées.** La différence n'est
+donc pas la destination : c'est la **source**. Plusieurs chemins d'émission écrivent la même bande de
+constantes, et certains seulement portent des non-nombres.
+
+C'est le discriminant que la remontée au producteur attendait. Jusqu'ici l'enquête cherchait « qui
+écrit c64-c191 » ; la question devient « qu'est-ce qui distingue le chemin de 224 registres, propre,
+du chemin de 240 registres, contaminé ». Les deux visent presque la même plage, à quatre constantes
+près.
+
+Autres formes contaminées relevées : `43a0` = c232 sur 16 registres, 44 868 paquets et 91 656 mots non
+numériques ; `4290` = c164 sur 288 registres ; `4170` = c92 sur 304 registres ; `4390` = c228 sur 32.
+
+### 58.4 Ce que cela n'établit pas
+
+Rien ici ne sort du **niveau 1** du §54.2. Et la saturation impose une réserve : une forme absente de
+la table n'est pas une forme absente du jeu. Le prochain relevé doit relever la borne avant de
+prétendre à un inventaire.
