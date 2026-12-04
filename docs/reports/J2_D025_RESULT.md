@@ -4143,3 +4143,72 @@ prochaine extension, et elle est d'une ligne.
 
 Le dernier maillon manquant est donc le producteur lui-même, et la cible est désormais précise :
 le code qui écrit dans la plage `0x980`-`0x3b5c` de la structure `0xb94c0680`.
+
+## 53. Les valeurs, et non les formes : le §51 tient, le §52 est en partie retiré
+
+Run `j409-values-*`. J'ai compté des **formes** là où il fallait comparer des **valeurs**, et je
+reprends les deux sections précédentes à la lumière de la mesure qui manquait.
+
+### 53.1 L'alerte, et ce qu'elle valait
+
+Les quatre champs fixes de tête de la structure valent :
+
+```
+0x10 = ff8013a0    0x18 = ff80000b    0x1c = ffffffff    0x20 = ffffffd0
+```
+
+`0xffffffff` est l'entier **−1** et `0xffffffd0` est **−48**. Mon test de forme, qui ne regarde que
+l'exposant, les compte comme des NaN alors que ce sont des **sentinelles entières**. J'en ai conclu
+que le §51 tombait. **Cette conclusion était excessive**, et la mesure suivante l'a montré.
+
+### 53.2 Les valeurs distinctes, et le verdict
+
+| Valeur | Occurrences | Ce que c'est |
+|---|---|---|
+| **`7fc00000`** | **37** | NaN silencieux **canonique** |
+| **`ffc00000`** | **48** | le même, signe inversé |
+| `ffffffff` | 8 | entier −1 |
+| `ff8013a0`, `ff80000b`, `ffffffd0`, `ffca3000`, `ffca2000` | 1 chacune | entiers ou handles |
+
+Sur **101** mots à exposant plein, **85 sont le NaN canonique** — exactement les deux charges
+mesurées au registre du GPU (§40), et dans un rapport comparable, 48 négatifs pour 37 positifs.
+Les sentinelles entières existent, et j'avais raison sur les champs de tête, mais elles sont
+**minoritaires** : douze sur cent un.
+
+**Le §51 tient donc** : la structure d'état du titre porte les mêmes NaN canoniques que les
+constantes du GPU, et `sub_82739C48` transmet au lieu de fabriquer. Le producteur est en amont.
+
+### 53.3 Ce que le §52 perd
+
+La « séquence contiguë de 12 Kio », `[0xae0..0x3ae4]`, est un **artefact de ma détection de
+séquences** et elle est retirée. Le défaut :
+
+```cpp
+if (runs && previous + 4 == offset) { run_end[runs - 1] = offset; }
+else if (runs < kRunsKept) { ... }
+previous = offset;          // mis à jour même quand l'offset est abandonné
+```
+
+Les huit emplacements pleins, un offset non adjacent est abandonné — mais `previous` avance quand
+même. Le prochain offset qui tombe à `previous + 4` **étend alors la dernière séquence
+enregistrée**, par-dessus tout ce qui a été abandonné entre les deux. Cent un mots épars ont ainsi
+produit une plage de douze kilooctets. Corrigé par un drapeau qui n'autorise l'extension que si
+l'offset prolonge réellement la séquence du dernier emplacement, et les séquences au-delà de la
+borne sont désormais **comptées**.
+
+Ce que le §52 **garde** : les quatre champs fixes de tête, présents aux mêmes offsets dans les deux
+relevés ; les suites de mots consécutifs réellement observées dans l'échantillon des seize
+(`0x980 0x984 0x988 …`), qui ne dépendent pas de la détection fautive ; et le déplacement du point
+de départ entre relevés, `0x980` contre `0xb80`.
+
+### 53.4 La leçon, et elle est deux fois la même
+
+La distinction entre les **charges** des NaN était le résultat le plus solide de cette enquête
+(§40 : deux charges seulement, mantisse invariable). J'avais l'outil pour ne pas confondre un
+entier `-1` avec un NaN, et je ne l'ai pas employé avant de conclure. Puis, en corrigeant, j'ai
+conclu trop vite dans l'autre sens.
+
+Et la détection de séquences est le troisième instrument de cette session à mentir par un défaut de
+bornes — après les compteurs de région de 0029 et le placement dans une fonction virtuelle du §50.
+Les trois ont en commun de n'avoir **aucun test synthétique**, ce que le mandat D exige. Les deux
+instruments qui en ont — `ConstantLoadWatch` et `NaNPayloadTally` — n'ont jamais menti.
