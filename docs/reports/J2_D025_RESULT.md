@@ -4442,3 +4442,41 @@ région c0-c31 n'est contaminée qu'à 1,7 %, ce qui la distingue nettement des 
 
 Tout cela reste du **niveau 1** du §54.2 : des motifs binaires. Rien n'établit encore qu'un shader
 lise ces mots comme des flottants, ni qu'il s'en serve dans une transformation.
+
+## 57. Les quatre instruments qui portent les conclusions ont enfin des tests (mandat A)
+
+Le recensement du §55 a relevé que 0030, 0032 et 0034 — les instruments dont dépendent le §30, le
+§39, le §44, le §46 et le §51 — n'avaient **aucun** test synthétique, et que leur arithmétique était
+enfouie dans le .cpp, donc intestable là où elle se trouvait.
+
+Le correctif 0038 la déplace **sans la changer** dans `constant_watch.h`, et **fait pointer le code
+exécuté sur ces fonctions**. Ce point est le seul qui compte : une copie parallèle aurait passé ses
+tests pendant que le chemin réel gardait son défaut. `kConstantRegions` et `kConstantsPerRegion` sont
+désormais des alias de l'en-tête, pour que les deux ne puissent plus diverger.
+
+Huit cas, suivant la liste du porteur :
+
+| Catégorie demandée | Cas |
+|---|---|
+| limites de régions | les deux bornes du bloc, et c31/c32, c63/c64, c191, c255 |
+| offsets | les quatre mots d'une constante tombent sur elle, pas sur la voisine |
+| compteurs d'occurrences | une seconde écriture dans la même région ne change rien |
+| séquences disjointes | cinq régions en une seconde restent cinq, et c96 n'est pas impliqué |
+| dépassements de capacité | un indice de région hors bornes est **compté** et jamais écrit |
+| entier contre flottant | `ffffffff`, `ffffffd0`, `ffca3000`, `ffff0000` classés NaN **par forme** |
+
+Le dernier cas mérite d'être lu comme une limite inscrite, pas comme un succès : il **affirme** que
+`0xFFFFFFFF`, l'entier −1, est classé comme un motif de NaN. C'est le comportement correct d'un test
+de bits et c'est exactement la limite du §54.2. L'inscrire dans la suite empêche de la redécouvrir
+comme une surprise.
+
+Un cas vérifie aussi que c4, c32, c92, c96, c128, c164, c192 et c229 — les constantes nommées au §46
+— tombent bien dans les régions 0, 1, 2, 3, 4, 5, 6 et 7. Si l'arithmétique avait été fausse, ces
+lignes auraient nommé les mauvaises régions.
+
+Construit au chemin attendu `dyspr9zkvj1vsakgx8da0w57z2k172v7`, **2303 tests, 100 % passés**, les
+huit nouveaux présents par leur nom. Les expressions extraites sont identiques caractère pour
+caractère à celles qu'elles remplacent, donc aucune mesure antérieure n'est invalidée.
+
+Reste sans test, et assumé : les correctifs 0022 à 0028, qui ne font que recopier des registres dans
+une ligne de compte rendu, et les sondes privées, dont la détection de séquences est traitée à part.

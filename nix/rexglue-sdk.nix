@@ -229,6 +229,7 @@ llvmPackages_20.stdenv.mkDerivation {
     # the next line reports none (D-025, J4-09; diagnostic, report §49).
     ../patches/rexglue-sdk/0036-settle-the-counter-contradiction.patch
     ../patches/rexglue-sdk/0037-route-b-at-the-vulkan-override.patch
+    ../patches/rexglue-sdk/0038-tests-for-the-region-arithmetic.patch
   ];
 
   nativeBuildInputs = [
