@@ -3066,3 +3066,88 @@ est fiable : au repos elle est stable à ±0,5 dessin, et chaque appui utile la 
 **où j'en suis**, pas **ce que l'écran propose**. Progression obtenue en aveugle : 30 → 53 → 72 →
 198 → 403 → 165 → 190/207 → 212, avec le débit des maths vectorielles resté à **0**, donc hors
 match. Atteindre un match exige de connaître les intitulés, ce que seul le porteur voit.
+
+## 38. Le ballon qui bouge, et le zéro du correctif 0031
+
+Run `j408-source2-034913Z`, 4 décembre. Le porteur a amené le jeu jusqu'à un match et rapporte :
+**« au départ du match j'ai vu le ballon et il a bougé (pour la passe de début de match) »**.
+
+### 38.1 Ce que le ballon tranche, et que douze mesures n'avaient pas tranché
+
+| Lecture | État après cette observation |
+|---|---|
+| Blocage de l'état d'engagement | **écartée** : l'engagement a lieu, le ballon part |
+| La simulation du match ne tourne pas | **écartée** : le ballon se déplace selon le jeu |
+| La géométrie articulée ne s'affiche pas | **la seule debout** |
+
+Un ballon est un maillage **non articulé** : il déclare ses constantes statiquement, ne lit donc
+que des valeurs finies, et il s'affiche **et** se déplace correctement. Les joueurs sont articulés,
+indexent leurs constantes à l'exécution, et la région qu'ils peuvent atteindre est remplie de
+non-nombres. C'est la séparation la plus propre obtenue depuis le début de cette enquête : la même
+trame, la même cible, la même caméra, le même instant — et ce qui est non articulé apparaît quand
+ce qui est articulé manque.
+
+### 38.2 Mesures du match en mouvement
+
+| Mesure | Match figé (3 déc.) | Match en mouvement (4 déc.) |
+|---|---|---|
+| Maths vectorielles | 507 780/s, **compte fixe** | 509 769/s, variable |
+| Dessins par trame | 687 à 715, **invariants à 0,2** | 855, et les comptes par famille **varient** |
+| Familles en forme de joueur | sept à **42-44**, invariantes | 56, 56, 56, 36, 32, six à 28, 22 |
+| Bande `c64-c191` | 100 % non finie | **100 % non finie** |
+| Constantes non finies déclarées | 0 dans toutes les familles statiques | **0** |
+| Dessins abandonnés | 0 | **0** |
+
+Les comptes par famille qui **varient** sont la signature d'un écrêtage qui varie, donc d'une
+caméra et d'entités qui bougent — là où le match figé les tenait invariants à la décimale. L'état
+du jeu est donc meilleur qu'au §30, et le défaut des constantes est **inchangé**.
+
+### 38.3 Le correctif 0031 rend zéro, et ce zéro est le résultat
+
+```
+constants c64-c191 in the memory they come from: 0 writes, 0 dwords, 0 NaN, 0 infinities,
+0 finite, 0 zero; 0 destination ranges, 0 writes past the bound
+```
+
+Zéro écriture, dans un match où 0030 compte **6,58 millions** de mots écrits dans le bloc **dans la
+même seconde** — dont environ 405 000 seulement par le chemin mémoire.
+
+J'avais écrit que `WriteRegistersFromMem` était « le point unique où les mots sources d'une écriture
+de constante sont lus ». **C'était faux, pour la seconde fois sur la même question.** Les 6,2
+millions restants arrivent par des **paquets PM4 de type 0**, qui écrivent registre par registre
+directement depuis l'anneau et ne traversent **aucune** des deux aides que j'avais instrumentées.
+
+Je garde le correctif 0031 et son zéro. Une mesure qui ne trouve rien là où l'on attendait quelque
+chose est un résultat : retirer l'instrument retirerait la preuve que le chemin mémoire ne porte
+pas ce trafic.
+
+### 38.4 Ce que cela répond quand même, et sans instrument de plus
+
+Au point `WriteRegister`, la valeur écrite est **exactement** celle que le titre a placée dans son
+flux de commandes : entre les deux il n'y a qu'un échange d'octets. Les 2,9 millions de mots non
+finis par seconde que 0030 y compte dans `c64-c95`, et les 100 % de `c96-c191`, sont donc des
+valeurs **déjà non finies dans la mémoire d'où elles viennent**.
+
+**La première question du mandat A est répondue : oui.** Le correctif 0030 l'avait établi dès le
+3 décembre, et c'est moi qui n'en avais pas vu la portée — j'ai cherché un instrument de plus là où
+la mesure existante suffisait.
+
+### 38.5 Le correctif 0032
+
+Il ajoute, au point qui voit réellement le trafic, le **partage NaN contre infinis** par région de
+32 constantes, et garde la **première** écriture fautive — indice de constante et valeur brute —
+rapportée une seule fois pour tout le run. Un infini naît d'une division ou d'une réciproque de
+zéro, ou d'un débordement ; un NaN d'un `0 × ∞`, d'un `∞ − ∞` ou d'une racine de négatif. Savoir
+lequel domine dit quoi chercher en amont, et les compter ensemble perd exactement cela.
+
+La classification réutilise `ShapeOf` de `gpu/xenos/constant_watch.h`, qui porte les douze tests
+synthétiques de 0031, plutôt qu'une seconde copie du même test de bits. Le correctif ne suit pas de
+plages de destination sur ce chemin : un paquet de type 0 écrit un mot, donc une table de plages
+déborderait ses seize entrées immédiatement et ne rapporterait que sa propre borne.
+
+### 38.6 Un progrès de méthode : je n'ai plus besoin du porteur pour atteindre un match
+
+`[hid] mnk_mode = true` rend le clavier manette (§37), et le porteur m'a indiqué que j'étais au
+menu de lancement. La navigation à l'aveugle reste guidée par la signature des dessins et par le
+débit des maths vectorielles, qui vaut 0 hors match et ~510 000/s en match — un signal binaire
+fiable. Les prochains essais sont donc à ma charge.

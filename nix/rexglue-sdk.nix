@@ -207,6 +207,10 @@ llvmPackages_20.stdenv.mkDerivation {
     # destination ranges bounded (D-025, J4-08, mandate A; diagnostic). The logic is a
     # header with twelve synthetic tests, the first of this series to carry any.
     ../patches/rexglue-sdk/0031-constant-source-watch.patch
+    # 0032: the NaN and infinity split at WriteRegister, where the traffic really is --
+    # 0031 returned zero because the band is written by PM4 type 0 packets, which pass
+    # through no helper (D-025, J4-08, mandate A; diagnostic).
+    ../patches/rexglue-sdk/0032-nan-infinity-split.patch
   ];
 
   nativeBuildInputs = [
