@@ -238,6 +238,14 @@ llvmPackages_20.stdenv.mkDerivation {
     ../patches/rexglue-sdk/0044-descriptor-watch.patch
     ../patches/rexglue-sdk/0045-install-the-shape-test-and-the-descriptor-logic.patch
     ../patches/rexglue-sdk/0046-decode-the-descriptor-records.patch
+    # 0047: the join between a type-0 packet and the guest site that reserved the room it was
+    # written in -- the two address spaces, the aliases, the ring coming round, address reuse,
+    # indirect buffers, reservations holding several packets, and the bound that is checked
+    # (D-025, J4-17; 21 synthetic cases).
+    ../patches/rexglue-sdk/0047-the-reservation-journal.patch
+    # 0048: the command processor records which buffer it is executing and the guest address of
+    # each packet header, and asks the journal who reserved that room (D-025, J4-17; diagnostic).
+    ../patches/rexglue-sdk/0048-join-the-packets-to-their-reservations.patch
   ];
 
   nativeBuildInputs = [

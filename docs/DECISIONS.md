@@ -48,6 +48,7 @@
 | D-037 | Discipline de cycle de vie des processus du harnais, et retrait de l'injection globale de commandes | **Acceptée (2026-12-04) après INC-001** |
 | D-038 | Dispositif de pilotage : O-3 retenue (interface privée interne au processus), O-4 reportée, O-1 écartée, O-2 en repli | **Acceptée (2026-12-04) ; reprise des lancements soumise à validation** |
 | D-039 | Harnais de pilotage réduit : cycle de vie confié à systemd, aucun signal direct, aucune suppression, aucun repli | **Acceptée** (2026-12-05) après trois revues défavorables du harnais complet |
+| D-040 | Identification dynamique des émetteurs de la route A : jointure mesurée entre un paquet et le site qui a réservé sa place ; route B dépriorisée | **Acceptée** (2026-12-05) sur la piste 1 soumise au porteur |
 
 ---
 
@@ -1486,3 +1487,41 @@ rouvert : il est conservé tel quel, et seul un défaut concret le ferait repren
 code ; l'effacer rendrait illisibles les réserves H8 à H14, HID-01 à HID-04, R1 à R3, F1 à F14 et
 D1 à D3. Les cas de régression portant sur des propriétés conservées ont été repris dans la nouvelle
 suite ; ceux portant uniquement sur les mécanismes retirés restent là-bas.
+
+## D-040 — Identification dynamique des émetteurs de la route A
+
+**Décidée le 2026-12-05 par le porteur**, sur l'option 1 des deux soumises au terme du §63.
+
+### Ce qui la motive
+
+Le §63 a mesuré que `sub_827399C0` alimente la route B, qui a porté 58 064 208 mots sans un seul qui
+ne soit un nombre. L'hypothèse du dépassement de longueur de tampon n'est pas réfutée en général :
+elle est **privée de son sujet** pour cet émetteur, et doit être revisée vers ce qui alimente la
+route A. Trois recherches statiques exhaustives n'ont pas su nommer cet émetteur, les bases
+contaminées étant calculées à l'exécution.
+
+### Ce qui est décidé
+
+| | |
+|---|---|
+| Piste retenue | instrumenter l'anneau de commandes et la fonction de réservation du titre, et joindre les deux par mesure |
+| Route B | **dépriorisée** dans les conditions mesurées ; l'étude de ses tampons et de son allocateur reste reportée |
+| Portée | observer **toutes** les formes qui touchent le bloc de constantes flottantes — contaminées comme propres — et non seulement c64 à c223 |
+| Fiabilité | une correspondance d'adresse seule ne suffit pas : espaces physique et virtuel, alias, retours au début de l'anneau, réutilisation des adresses, tampons indirects, réservations à plusieurs paquets, ordre temporel et événements perdus sont traités par du code et non par des précautions de rédaction (§64.3) |
+| Rôles | réservataire, émetteur effectif et producteur des données sont distingués, et le producteur n'est **pas** observé par cet instrument (§64.2) |
+| Essai | un seul lancement, dix minutes au plus arrêt compris, cgroup obligatoire, pilote O-3 désactivé, navigation personnelle du porteur |
+
+### Ce qui change dans la conduite de l'essai
+
+Le marqueur de géométrie articulée **ne déclenche plus rien**. Il ne démontre ni l'apparition des
+joueurs ni le début du match : lors de l'essai précédent il s'est déclenché à 17:24:52 et le
+minuteur de soixante secondes qu'il armait a arrêté le jeu à 17:25:56, ce que le porteur a perçu
+comme un plantage au coup d'envoi. La fenêtre de collecte commence désormais quand **le porteur**
+signale le coup d'envoi, et rien d'autre ne ferme le jeu avant le budget.
+
+### Ce que cela n'autorise pas
+
+Aucun nouveau chantier de navigation automatisée. Aucune correction spéculative des longueurs de
+tampon. Aucune présomption de dépassement de tampon, d'erreur de calcul vectoriel ni de corruption
+des transformations du squelette : le mandat l'interdit explicitement, et la mesure est là pour
+trancher.

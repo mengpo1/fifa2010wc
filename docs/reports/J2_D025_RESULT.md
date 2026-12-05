@@ -4963,3 +4963,112 @@ de l'arrêt. Cela peut être la conséquence d'un démontage en cours de tampon 
 Et ce que le porteur a perçu comme un plantage au coup d'envoi était **mon arrêt** : la géométrie
 articulée est apparue à 17:24:52, mon minuteur de soixante secondes a stoppé le jeu à 17:25:56.
 Aucune signature de plantage dans le journal, aucun rapport de crash.
+
+## 64. L'instrument de jointure, et le troisième constructeur d'en-tête que la préparation a trouvé
+
+Mandat J4-17, pistes A et B. Le §63 a éliminé `sub_827399C0` : il alimente la route B, qui a porté
+58 064 208 mots sans un seul qui ne soit un nombre. Les non-nombres arrivent par la route A, et
+trois recherches statiques exhaustives n'ont pas su nommer ses émetteurs, leurs bases étant
+calculées à l'exécution. L'instrument ci-dessous les mesure.
+
+### 64.1 Ce que la fonction de réservation est, lue dans le code généré
+
+`sub_827337C8` n'est pas une hypothèse : son corps dit ce qu'elle fait.
+
+```
+lwz    r11,48(r3)        le curseur d'écriture
+rlwinm r30,r4,2,0,29     r4 dwords, donc r30 octets
+lwz    r10,52(r3)        la limite
+add    r11,r30,r11       où l'écriture finirait
+cmplw  cr6,r11,r10
+ble    cr6,loc_82733834  cela tient : rendre le curseur
+bl     0x82733598        cela ne tient pas : vider
+... bl 0x82732ab8        toujours pas : faire de la place
+lwz    r3,48(r31)        rendre le curseur, ou zéro en cas d'échec
+```
+
+Donc `r4` compte des dwords, la valeur de retour est le premier octet que l'appelant peut écrire, et
+l'adresse de retour de l'appelant est le site qui va y écrire un paquet.
+
+**Correction d'une formulation du mandat** : `sub_82733598` n'est pas une seconde fonction de
+réservation. C'est le vidage que la réservation appelle quand la place manque. Elle est instrumentée
+quand même, parce qu'elle borne une époque et qu'un anneau qui revient à son début redistribue les
+mêmes adresses.
+
+### 64.2 Les trois rôles, et celui que l'instrument observe réellement
+
+| Rôle | Ce que l'instrument en dit |
+|---|---|
+| **Réservataire** | Observé : l'adresse de retour de l'appelant de `sub_827337C8`. |
+| **Émetteur effectif** | Déduit, et seulement sous condition : il coïncide avec le réservataire quand la réservation ne portait que ce paquet. La position du paquet dans sa réservation est relevée précisément pour que ce cas se distingue de l'autre. |
+| **Producteur des données** | **Pas observé du tout.** Rien dans cet instrument n'autorise une conclusion à son sujet. |
+
+### 64.3 Les sept exigences de fiabilité, et où chacune est tenue par du code
+
+| Exigence | Réponse dans `include/rex/gpu/emitter_join.h` |
+|---|---|
+| Espaces physique et virtuel | Les 29 bits de poids faible ne nomment un octet physique que dans les quatre miroirs à partir de `0x80000000`. `IsPhysicalWindow` dit de quel côté une adresse se trouve, et une correspondance qui traverse la frontière est marquée `across_spaces` et **n'est pas** comptée comme attribuée. |
+| Alias mémoire | La jointure se fait sur la forme canonique, et les fenêtres effectivement vues de chaque côté sont enregistrées en ensembles de bits, pour qu'une jointure qui ne tient que par le masque soit lisible comme telle. |
+| Retours au début de l'anneau | Le décalage de lecture est déjà pris modulo la capacité par le lecteur : l'adresse jointe est celle de l'en-tête du paquet, pas un cumul. |
+| Réutilisation des adresses | Quand plus d'une réservation vivante couvre l'adresse, le résultat est `ambiguous` et **n'est pas** compté comme attribué, quoi que disent les numéros de séquence. Une correspondance d'adresse seule ne suffit pas. |
+| Tampons indirects | Le tampon d'où vient un paquet voyage avec lui, et une forme arrivant de deux sortes de tampon porte `kinds_disagree`. Le registre du tampon courant est sauvé et restauré autour d'un tampon imbriqué — sans quoi tout paquet suivant un tampon indirect serait attribué à la base de celui-ci. |
+| Réservations à plusieurs paquets | La position du paquet dans sa réservation est relevée en intervalle par réservataire. Un intervalle réduit au début prouve un paquet par réservation ; tout autre intervalle prouve le contraire. |
+| Ordre temporel, événements perdus | Le journal est borné et écrase son entrée la plus ancienne : une réservation dont les paquets s'exécutent tard a disparu. C'est compté en évictions et la recherche est comptée non attribuée, jamais devinée. `full()` dit si la borne a été atteinte. |
+
+Vingt cas synthétiques, positifs et négatifs, couvrent ces règles
+(`tests/unit/gpu/emitter_join_test.cpp`).
+
+### 64.4 Le piège d'implémentation qui aurait produit une mesure nulle et crédible
+
+`rexgpu-xenos-base` est une bibliothèque **statique** liée dans `rexgpu-xenos-null` **et** dans
+`rexgpu-xenos-vulkan`. Un singleton défini là existerait en deux exemplaires : la sonde aurait
+rempli l'un et le processeur de commandes aurait lu l'autre, et chaque recherche serait revenue non
+attribuée — un résultat nul causé par l'instrument. Le journal est donc défini dans `rexbase`, qui
+est partagée.
+
+C'est un argument, pas une mesure. `InstanceTag()` rend l'adresse du journal, les deux côtés
+l'impriment, et si les deux diffèrent la jointure ne dit rien. Le rapport le dira au lieu de
+présenter des zéros comme un résultat.
+
+### 64.5 Ce que la préparation a trouvé sans lancer le jeu
+
+`sub_827337C8` n'a que **quatorze sites d'appel**, dans treize fonctions. `sub_827399C0` — l'émetteur
+de la route B déjà identifié — en est un : c'est un **témoin positif**, ses formes doivent
+s'attribuer à `0x82739A38`.
+
+Une recherche exhaustive des constructeurs d'en-tête de type 0 vers le bloc de constantes (la forme
+`((index + 0x1000) * 4) | ((count - 1) << 16)`) donne trois candidats, dont un faux positif :
+
+- `sub_827399C0` — route B, déjà mesurée.
+- `sub_8273AB70` — **nouveau**. `sub_8273AB70(objet, premier_constante, source, nombre_constantes)`
+  émet exactement un paquet : en-tête, remplissage à zéro, la copie des constantes, remplissage.
+- `sub_8272C628` — **faux positif** : ce sont des mises à jour de champs de bits (`rlwimi` dans les
+  bits 16 à 27, masque `0xFFF0000`), pas des en-têtes.
+
+L'arithmétique de `sub_8273AB70` reproduit **toutes** les formes mesurées, contaminées et propres :
+
+| Forme mesurée | Arguments qui la produisent | dwords réservés |
+|---|---|---|
+| base `0x4000` = c0, 48 registres (propre) | premier 0, 12 constantes | 49 |
+| base `0x40b0` = c44, 16 registres | premier 44, 4 constantes | 17 |
+| base `0x4060` = c24, 144 registres | premier 24, 36 constantes | 145 |
+| base `0x4130` = c76, 560 registres | premier 76, 140 constantes | 561 |
+| base `0x4240` = c144, 112 registres | premier 144, 28 constantes | 113 |
+
+Et voici la réserve, qui est la raison de l'essai : **les sept sites d'appel directs de
+`sub_8273AB70` emploient tous des immédiats** — c252, c500, c0, c256, c244, c4 — et **aucun** ne
+produit c24, c44, c76 ni c144. La correspondance ci-dessus est donc une correspondance **de forme**,
+pas une correspondance démontrée. Trois lectures restent ouvertes : un appel indirect par pointeur de
+fonction, un quatrième chemin que le motif de recherche manque, ou un site mal attribué.
+
+C'est exactement ce que la mesure tranche, et c'est pour cela que la deuxième trame d'appel est
+relevée : si la route A s'attribue à `0x8273ABBC` — l'intérieur de `sub_8273AB70` — alors cette
+fonction est l'émetteur et la trame au-dessus nomme qui l'a appelée.
+
+### 64.6 Détail de convention relevé dans le code, qui aurait faussé la lecture
+
+`sub_8273AB70` écrit son en-tête par `stwu r11,4(r3)` : le curseur rendu par la réservation désigne
+le **dernier dword écrit**, pas le premier libre. L'en-tête d'un paquet se trouve donc à
+`réservation + 4`, et la position relevée pour un paquet seul dans sa réservation vaut 1 et non 0.
+C'est consigné ici pour que la lecture du rapport ne prenne pas cette unité pour un empilement de
+plusieurs paquets.

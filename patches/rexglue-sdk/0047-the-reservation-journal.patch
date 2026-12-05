@@ -1,0 +1,978 @@
+--- a/include/rex/gpu/emitter_join.h
++++ b/include/rex/gpu/emitter_join.h
+@@ -0,0 +1,455 @@
++/**
++ * @file        include/rex/gpu/emitter_join.h
++ *
++ * @brief       Joining a type-0 packet to the guest site that reserved the room it was written in.
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#pragma once
++
++#include <algorithm>
++#include <array>
++
++#include <rex/types.h>
++
++/**
++ * Report section 63 measured that sub_827399C0 feeds route B, which carries 58,064,208 dwords
++ * without one word that is not a number. The words that are not numbers arrive by route A, the
++ * scalar path, and three exhaustive static searches of the guest code failed to name its emitter:
++ * the bases that reach c24, c44, c76 and c144 are computed at run time, so no immediate carries
++ * them.
++ *
++ * So the emitter is measured instead. sub_827337C8, read back from the generated code, is the
++ * reservation: r4 holds a count of dwords, it checks that the cursor at +48 of its object plus four
++ * times that count still fits under the limit at +52, calls sub_82733598 to flush and sub_82732AB8
++ * to make room when it does not, and returns the cursor -- or zero when it failed. The caller of
++ * that function is the site that is about to write a packet.
++ *
++ * This header holds the join and performs no I/O: it reads no memory, holds no pointer into the
++ * guest and cannot be the thing that faults. It is installed, so the private probe that hooks the
++ * guest function and the command processor that executes the packets share this code rather than a
++ * copy of it.
++ *
++ * The owner's seven reliability requirements, and where each is answered by code rather than by
++ * prose:
++ *
++ *   1. **Physical and virtual address spaces.** The low 29 bits of a guest address name a byte of
++ *      physical memory only inside the four 512 MB mirrors that begin at 0x80000000. Below that
++ *      address the same 29 bits mean a different byte, so masking there is not a translation.
++ *      IsPhysicalWindow says which side an address is on, and an Attribution that crosses the
++ *      boundary is marked `across_spaces` and is **not** counted as attributed.
++ *
++ *   2. **Memory aliases.** Within the physical mirrors the same byte has four names. The join is
++ *      done on the canonical form, and the windows actually seen on each side are recorded as bit
++ *      sets, so a join that only works because of the mask is visible as such instead of being
++ *      asserted.
++ *
++ *   3. **Returns to the start of the ring.** The ring's read offset is already taken modulo its
++ *      capacity by the reader, so the address this join is given is the address of the packet
++ *      header and not a running total.
++ *
++ *   4. **Address reuse.** A ring that wraps hands the same address out twice. When more than one
++ *      live reservation covers the address, the Attribution is `ambiguous` and is **not** counted
++ *      as attributed, whatever the sequence numbers say. An address match alone is not enough.
++ *
++ *   5. **Indirect buffers.** The buffer a packet came from travels with it as a BufferKind, and a
++ *      shape that arrives from two kinds of buffer has `kinds_disagree` set.
++ *
++ *   6. **Reservations holding several packets.** The offset of the packet inside its reservation is
++ *      recorded as a range per reserver. A reserver whose range is `0..0` wrote one packet per
++ *      reservation; any other range proves the reservation held more than one, which is exactly the
++ *      case where the reserver is not demonstrated to be the writer of this packet.
++ *
++ *   7. **Temporal order and lost events.** The journal is bounded and overwrites its oldest entry,
++ *      so a reservation whose packets execute late is gone by then. That is counted as an eviction
++ *      and the lookup is counted as unattributed, never guessed. `full()` says whether the bound was
++ *      ever reached at all.
++ *
++ * And the distinction the owner asked for, stated where it cannot be lost:
++ *
++ *   - The **reserver** is what this instrument observes: the guest site that called the reservation.
++ *   - The **emitter** is whoever wrote the header word. It coincides with the reserver only when the
++ *     reservation held that one packet, which requirement 6 above makes visible.
++ *   - The **producer** of the values is not observed here at all. Nothing in this header licenses a
++ *     conclusion about it.
++ */
++namespace rex::gpu {
++
++/**
++ * Guest physical addresses mirror every 512 MB. The constant is the one the command processor's own
++ * access helper uses (src/gpu/xenos/physical_memory.h, kPhysicalAddressMask).
++ */
++inline constexpr u32 kEmitterPhysicalMask = 0x1FFFFFFFU;
++
++/** The first of the four 512 MB mirrors of physical memory. Below it, the guest's virtual region. */
++inline constexpr u32 kFirstPhysicalWindow = 0x80000000U;
++
++/** The canonical physical form of a guest address: the byte it names inside the mirror. */
++[[nodiscard]] constexpr u32 CanonicalPhysical(u32 address) noexcept {
++  return address & kEmitterPhysicalMask;
++}
++
++/** Which 512 MB window an address falls in, 0 to 7. Kept so that a cross-window join is visible. */
++[[nodiscard]] constexpr u32 AddressWindow(u32 address) noexcept { return address >> 29; }
++
++/**
++ * Whether the low 29 bits of this address name a byte of physical memory. True in the four mirrors
++ * at 0x80000000, 0xA0000000, 0xC0000000 and 0xE0000000; false in the guest's virtual region, where
++ * masking is not a translation.
++ */
++[[nodiscard]] constexpr bool IsPhysicalWindow(u32 address) noexcept {
++  return address >= kFirstPhysicalWindow;
++}
++
++/** Which buffer a packet was executed from. */
++enum class BufferKind : u8 {
++  kUnknown = 0,
++  kPrimaryRing = 1,
++  kIndirect = 2,
++  kDirect = 3,
++};
++
++[[nodiscard]] constexpr const char* NameOfBufferKind(BufferKind kind) noexcept {
++  switch (kind) {
++    case BufferKind::kPrimaryRing: return "the primary ring";
++    case BufferKind::kIndirect:    return "an indirect buffer";
++    case BufferKind::kDirect:      return "a direct buffer";
++    case BufferKind::kUnknown:     break;
++  }
++  return "an unknown buffer";
++}
++
++/** One reservation: the room a guest site asked for, and which site asked. */
++struct Reservation final {
++  u32 raw_start = 0;        /**< The address as the guest function returned it. */
++  u32 start = 0;            /**< CanonicalPhysical(raw_start). */
++  u32 bytes = 0;            /**< Zero means the slot holds nothing. */
++  u32 reserver = 0;         /**< The guest address the reservation returns to. */
++  u32 reserver_caller = 0;  /**< One frame further up, or zero when it could not be read. */
++  u64 sequence = 0;         /**< Monotonic: orders this reservation against every other. */
++  u64 flushes = 0;          /**< Flushes counted when it was taken. */
++
++  [[nodiscard]] constexpr bool live() const noexcept { return bytes != 0; }
++
++  /** Whether `canonical` is one of this reservation's bytes. A dead slot covers nothing. */
++  [[nodiscard]] constexpr bool Covers(u32 canonical) const noexcept {
++    return bytes != 0 && canonical >= start && (canonical - start) < bytes;
++  }
++};
++
++/** What the journal can say about one packet address. */
++struct Attribution final {
++  bool attributed = false;    /**< Exactly one live reservation covers it, in the same space. */
++  bool ambiguous = false;     /**< More than one does, so the address alone decides nothing. */
++  bool across_spaces = false; /**< The match needed the mask to cross the virtual/physical line. */
++  u32 candidates = 0;
++  u32 reserver = 0;
++  u32 reserver_caller = 0;
++  u64 sequence = 0;
++  u64 flushes = 0;
++  u32 word_in_reservation = 0; /**< Where the packet sits inside the reservation, in words. */
++  u32 reservation_words = 0;
++};
++
++/** The journal's own numbers, copied out so a report never holds the lock while it formats. */
++struct JournalCounters final {
++  u64 notes = 0;
++  u64 notes_of_nothing = 0;
++  u64 evictions = 0;
++  u64 lookups = 0;
++  u64 attributed = 0;
++  u64 ambiguous = 0;
++  u64 across_spaces = 0;
++  u64 unattributed = 0;
++  u64 sequence = 0;
++  u64 flushes = 0;
++  u32 windows_noted = 0;
++  u32 windows_looked_up = 0;
++  bool full = false;
++};
++
++/**
++ * The reservations recently taken, bounded and oldest-first-out. No locking: the singleton that
++ * owns one of these holds the lock, so the rule is in one place and this class stays testable.
++ */
++class ReservationJournal final {
++ public:
++  /**
++   * Chosen so that the journal holds more reservations than the GPU thread can fall behind by. It
++   * is a bound all the same, and evictions() and full() say when it was reached, because a bound
++   * that is never checked is a result that cannot be trusted.
++   */
++  static constexpr u32 kSlots = 2048;
++
++  /** Records a reservation. A zero size is counted and dropped: it names no byte. */
++  void Note(u32 address, u32 bytes, u32 reserver, u32 reserver_caller, u64 flushes) noexcept {
++    ++notes_;
++    windows_noted_ |= 1U << AddressWindow(address);
++    if (bytes == 0) {
++      ++notes_of_nothing_;
++      return;
++    }
++    const u32 slot = static_cast<u32>(next_ % kSlots);
++    if (slots_[slot].live()) {
++      ++evictions_;
++    }
++    ++sequence_;
++    slots_[slot] = Reservation{address,  CanonicalPhysical(address), bytes,
++                               reserver, reserver_caller,            sequence_,
++                               flushes};
++    ++next_;
++    if (next_ >= kSlots) {
++      full_ = true;
++    }
++  }
++
++  /** What can be said about the address of a packet header. */
++  [[nodiscard]] Attribution Attribute(u32 address) noexcept {
++    ++lookups_;
++    windows_looked_up_ |= 1U << AddressWindow(address);
++    const u32 canonical = CanonicalPhysical(address);
++    Attribution out{};
++    const Reservation* newest = nullptr;
++    for (const Reservation& kept : slots_) {
++      if (!kept.Covers(canonical)) {
++        continue;
++      }
++      ++out.candidates;
++      if (newest == nullptr || kept.sequence > newest->sequence) {
++        newest = &kept;
++      }
++    }
++    if (newest == nullptr) {
++      ++unattributed_;
++      return out;
++    }
++    out.reserver = newest->reserver;
++    out.reserver_caller = newest->reserver_caller;
++    out.sequence = newest->sequence;
++    out.flushes = newest->flushes;
++    out.word_in_reservation = (canonical - newest->start) / 4U;
++    out.reservation_words = newest->bytes / 4U;
++    out.across_spaces = IsPhysicalWindow(newest->raw_start) != IsPhysicalWindow(address);
++    if (out.candidates > 1) {
++      // Requirement 4. The newest is reported so the ambiguity can be read, but the caller is told
++      // not to believe it.
++      out.ambiguous = true;
++      ++ambiguous_;
++      return out;
++    }
++    if (out.across_spaces) {
++      // Requirement 1. The low bits agreed, but one address is virtual and the other physical, so
++      // they are not demonstrated to name the same byte.
++      ++across_spaces_;
++      return out;
++    }
++    out.attributed = true;
++    ++attributed_;
++    return out;
++  }
++
++  [[nodiscard]] constexpr u64 notes() const noexcept { return notes_; }
++  [[nodiscard]] constexpr u64 notes_of_nothing() const noexcept { return notes_of_nothing_; }
++  [[nodiscard]] constexpr u64 evictions() const noexcept { return evictions_; }
++  [[nodiscard]] constexpr u64 lookups() const noexcept { return lookups_; }
++  [[nodiscard]] constexpr u64 attributed() const noexcept { return attributed_; }
++  [[nodiscard]] constexpr u64 ambiguous() const noexcept { return ambiguous_; }
++  [[nodiscard]] constexpr u64 across_spaces() const noexcept { return across_spaces_; }
++  [[nodiscard]] constexpr u64 unattributed() const noexcept { return unattributed_; }
++  [[nodiscard]] constexpr bool full() const noexcept { return full_; }
++  [[nodiscard]] constexpr u32 windows_noted() const noexcept { return windows_noted_; }
++  [[nodiscard]] constexpr u32 windows_looked_up() const noexcept { return windows_looked_up_; }
++  [[nodiscard]] constexpr u64 sequence() const noexcept { return sequence_; }
++
++  /** Every number at once, for a report. `flushes` is the caller's to fill: the journal counts none. */
++  [[nodiscard]] constexpr JournalCounters counters() const noexcept {
++    return JournalCounters{notes_,      notes_of_nothing_,  evictions_,       lookups_,
++                           attributed_, ambiguous_,         across_spaces_,   unattributed_,
++                           sequence_,   0,                  windows_noted_,   windows_looked_up_,
++                           full_};
++  }
++
++ private:
++  std::array<Reservation, kSlots> slots_{};
++  u64 next_ = 0;
++  u64 sequence_ = 0;
++  u64 notes_ = 0;
++  u64 notes_of_nothing_ = 0;
++  u64 evictions_ = 0;
++  u64 lookups_ = 0;
++  u64 attributed_ = 0;
++  u64 ambiguous_ = 0;
++  u64 across_spaces_ = 0;
++  u64 unattributed_ = 0;
++  u32 windows_noted_ = 0;
++  u32 windows_looked_up_ = 0;
++  bool full_ = false;
++};
++
++/**
++ * The reservers of each packet shape. Keyed exactly as PacketShapeTally is -- (base, registers,
++ * one_register) -- so the two tables can be read side by side.
++ */
++class EmitterTally final {
++ public:
++  static constexpr u32 kSlots = 64;
++  static constexpr u32 kReserversPerShape = 4;
++  static constexpr u32 kNoSlot = ~0U;
++  /** Every one of a shape's first packets is attributed, so a shape seen once is still named. */
++  static constexpr u64 kAlwaysAttributeUpTo = 64;
++  /** After that, one in this many, to keep a hot path cheap. Deterministic, so tests can reach it. */
++  static constexpr u64 kAttributeOneIn = 256;
++
++  struct Reserver final {
++    u32 address = 0;
++    u32 caller = 0;
++    u64 packets = 0;
++    u32 first_word_in_reservation = 0;
++    u32 last_word_in_reservation = 0;
++    u32 smallest_reservation_words = 0;
++    u32 largest_reservation_words = 0;
++
++    /** Requirement 6: true only when every packet seen sat at the start of its own reservation. */
++    [[nodiscard]] constexpr bool always_at_the_start() const noexcept {
++      return packets != 0 && first_word_in_reservation == 0 && last_word_in_reservation == 0;
++    }
++  };
++
++  struct Shape final {
++    u32 base_index = 0;
++    u32 registers = 0;
++    bool one_register = false;
++    u64 packets = 0;
++    u64 nan_words = 0;
++    u64 nan_packets = 0;
++    u64 attempts = 0;
++    u64 attributed = 0;
++    u64 ambiguous = 0;
++    u64 across_spaces = 0;
++    u64 unattributed = 0;
++    u32 reserver_count = 0;
++    u64 reservers_past_the_bound = 0;
++    std::array<Reserver, kReserversPerShape> reservers{};
++    BufferKind kind = BufferKind::kUnknown;
++    bool kinds_disagree = false;
++    u32 first_packet_address = 0;
++    bool any_address = false;
++  };
++
++  /** Returns the slot of this shape, or kNoSlot when the table is full. */
++  u32 Note(u32 base_index, u32 registers, bool one_register, BufferKind kind,
++           u32 packet_address) noexcept {
++    for (u32 slot = 0; slot < kinds_; ++slot) {
++      Shape& kept = shapes_[slot];
++      if (kept.base_index != base_index || kept.registers != registers ||
++          kept.one_register != one_register) {
++        continue;
++      }
++      ++kept.packets;
++      if (kept.kind != kind) {
++        kept.kinds_disagree = true;
++      }
++      return slot;
++    }
++    if (kinds_ >= kSlots) {
++      ++past_the_bound_;
++      return kNoSlot;
++    }
++    const u32 slot = kinds_++;
++    Shape& fresh = shapes_[slot];
++    fresh = Shape{};
++    fresh.base_index = base_index;
++    fresh.registers = registers;
++    fresh.one_register = one_register;
++    fresh.packets = 1;
++    fresh.kind = kind;
++    fresh.first_packet_address = packet_address;
++    fresh.any_address = true;
++    return slot;
++  }
++
++  /**
++   * Whether this packet should cost a journal lookup. Every one of the first kAlwaysAttributeUpTo,
++   * then one in kAttributeOneIn. No sampling decision is hidden: attempts() is reported next to
++   * packets, so the counts are read as counts of attempts and not of packets.
++   */
++  [[nodiscard]] bool ShouldAttribute(u32 slot) const noexcept {
++    if (slot >= kinds_) {
++      return false;
++    }
++    const u64 packets = shapes_[slot].packets;
++    return packets <= kAlwaysAttributeUpTo || (packets % kAttributeOneIn) == 0;
++  }
++
++  void NoteAttribution(u32 slot, const Attribution& what) noexcept {
++    if (slot >= kinds_) {
++      return;
++    }
++    Shape& kept = shapes_[slot];
++    ++kept.attempts;
++    if (what.ambiguous) {
++      ++kept.ambiguous;
++      return;
++    }
++    if (what.across_spaces) {
++      ++kept.across_spaces;
++      return;
++    }
++    if (!what.attributed) {
++      ++kept.unattributed;
++      return;
++    }
++    ++kept.attributed;
++    for (u32 i = 0; i < kept.reserver_count; ++i) {
++      Reserver& reserver = kept.reservers[i];
++      if (reserver.address != what.reserver) {
++        continue;
++      }
++      ++reserver.packets;
++      reserver.first_word_in_reservation =
++          std::min(reserver.first_word_in_reservation, what.word_in_reservation);
++      reserver.last_word_in_reservation =
++          std::max(reserver.last_word_in_reservation, what.word_in_reservation);
++      reserver.smallest_reservation_words =
++          std::min(reserver.smallest_reservation_words, what.reservation_words);
++      reserver.largest_reservation_words =
++          std::max(reserver.largest_reservation_words, what.reservation_words);
++      return;
++    }
++    if (kept.reserver_count >= kReserversPerShape) {
++      ++kept.reservers_past_the_bound;
++      return;
++    }
++    Reserver& fresh = kept.reservers[kept.reserver_count++];
++    fresh.address = what.reserver;
++    fresh.caller = what.reserver_caller;
++    fresh.packets = 1;
++    fresh.first_word_in_reservation = what.word_in_reservation;
++    fresh.last_word_in_reservation = what.word_in_reservation;
++    fresh.smallest_reservation_words = what.reservation_words;
++    fresh.largest_reservation_words = what.reservation_words;
++  }
++
++  /** Words of this packet that are not numbers. A packet with any of them counts once as well. */
++  void AddNaN(u32 slot, u64 words) noexcept {
++    if (slot >= kinds_ || words == 0) {
++      return;
++    }
++    shapes_[slot].nan_words += words;
++    ++shapes_[slot].nan_packets;
++  }
++
++  [[nodiscard]] constexpr u32 kinds() const noexcept { return kinds_; }
++  [[nodiscard]] constexpr u64 past_the_bound() const noexcept { return past_the_bound_; }
++  [[nodiscard]] constexpr const Shape& shape(u32 slot) const noexcept { return shapes_[slot]; }
++
++ private:
++  std::array<Shape, kSlots> shapes_{};
++  u32 kinds_ = 0;
++  u64 past_the_bound_ = 0;
++};
++
++}  // namespace rex::gpu
+--- a/include/rex/gpu/emitter_journal.h
++++ b/include/rex/gpu/emitter_journal.h
+@@ -0,0 +1,57 @@
++/**
++ * @file        include/rex/gpu/emitter_journal.h
++ *
++ * @brief       The one reservation journal of the process, and the lock that guards it.
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#pragma once
++
++#include <rex/platform.h>
++#include <rex/types.h>
++
++#include <rex/gpu/emitter_join.h>
++
++/**
++ * The guest writes its packets on the thread that calls the reservation; the command processor
++ * executes them on its own thread. So the journal is shared between threads and the lock is here,
++ * in one place, rather than in <rex/gpu/emitter_join.h>, which stays lock-free and testable.
++ *
++ * Where this is defined matters, and getting it wrong would have produced a measurement that looked
++ * fine and meant nothing. rexgpu-xenos-base is a **static** library linked into both
++ * rexgpu-xenos-null and rexgpu-xenos-vulkan, so a singleton defined there exists twice: the probe
++ * would fill one copy and the Vulkan command processor would read the other, and every lookup would
++ * come back unattributed -- a null result caused by the instrument. It is defined in rexbase, which
++ * is a shared library that the drivers and the host both link, so there is one copy.
++ *
++ * That is an argument, not a measurement, so InstanceTag() returns the address of the journal.
++ * Both sides report it. If the two differ, there are two journals and the join says nothing; the
++ * report says so instead of presenting zeros as a finding.
++ */
++namespace rex::gpu {
++
++class REX_API EmitterJoin final {
++ public:
++  /** Records a reservation. Called from the guest thread, by the probe that hooks the reservation. */
++  static void NoteReservation(u32 address, u32 bytes, u32 reserver, u32 reserver_caller);
++
++  /** Records a flush of the command buffer. It bounds an epoch; it reserves nothing. */
++  static void NoteFlush();
++
++  /** What the journal can say about the address of a packet header. */
++  [[nodiscard]] static Attribution Attribute(u32 address);
++
++  /** Every number at once, with the flushes filled in. */
++  [[nodiscard]] static JournalCounters Counters();
++
++  /** The address of the journal. Equal on both sides exactly when there is one of them. */
++  [[nodiscard]] static const void* InstanceTag();
++
++ private:
++  EmitterJoin() = delete;
++};
++
++}  // namespace rex::gpu
+--- a/src/base/emitter_journal.cpp
++++ b/src/base/emitter_journal.cpp
+@@ -0,0 +1,50 @@
++/**
++ * @file        src/base/emitter_journal.cpp
++ *
++ * @brief       The one reservation journal of the process.
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#include <rex/gpu/emitter_journal.h>
++
++#include <mutex>
++
++namespace rex::gpu {
++namespace {
++
++std::mutex g_lock;
++ReservationJournal g_journal;
++u64 g_flushes = 0;
++
++}  // namespace
++
++void EmitterJoin::NoteReservation(u32 address, u32 bytes, u32 reserver, u32 reserver_caller) {
++  const std::lock_guard<std::mutex> held(g_lock);
++  g_journal.Note(address, bytes, reserver, reserver_caller, g_flushes);
++}
++
++void EmitterJoin::NoteFlush() {
++  const std::lock_guard<std::mutex> held(g_lock);
++  ++g_flushes;
++}
++
++Attribution EmitterJoin::Attribute(u32 address) {
++  const std::lock_guard<std::mutex> held(g_lock);
++  return g_journal.Attribute(address);
++}
++
++JournalCounters EmitterJoin::Counters() {
++  const std::lock_guard<std::mutex> held(g_lock);
++  JournalCounters out = g_journal.counters();
++  out.flushes = g_flushes;
++  return out;
++}
++
++const void* EmitterJoin::InstanceTag() {
++  return static_cast<const void*>(&g_journal);
++}
++
++}  // namespace rex::gpu
+--- a/src/base/CMakeLists.txt
++++ b/src/base/CMakeLists.txt
+@@ -29,6 +29,7 @@
+           process_control.cpp
+           driver_context.cpp
+           driver_select.cpp
++          emitter_journal.cpp
+           platform/file.cpp
+           process_lifecycle.cpp
+           ring_buffer.cpp
+--- a/tests/unit/gpu/emitter_join_test.cpp
++++ b/tests/unit/gpu/emitter_join_test.cpp
+@@ -0,0 +1,384 @@
++/**
++ * @file        tests/unit/gpu/emitter_join_test.cpp
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#include "rex_test.h"
++
++#include <rex/types.h>
++
++#include <rex/gpu/emitter_join.h>
++
++using rex::gpu::AddressWindow;
++using rex::gpu::Attribution;
++using rex::gpu::BufferKind;
++using rex::gpu::CanonicalPhysical;
++using rex::gpu::EmitterTally;
++using rex::gpu::IsPhysicalWindow;
++using rex::gpu::Reservation;
++using rex::gpu::ReservationJournal;
++
++namespace {
++
++// The four mirrors of physical memory, and one address in the virtual region below them.
++constexpr u32 kCached = 0x80001000U;
++constexpr u32 kPhysical16M = 0xA0001000U;
++constexpr u32 kPhysical64K = 0xC0001000U;
++constexpr u32 kPhysical4K = 0xE0001000U;
++constexpr u32 kVirtual = 0x00001000U;
++
++// A plausible reserver: the return address inside the guest site that asked for the room.
++constexpr u32 kReserver = 0x82739C4CU;
++constexpr u32 kOtherReserver = 0x828F20C4U;
++constexpr u32 kCaller = 0x8273A110U;
++
++Reservation Res(u32 start, u32 bytes) {
++  return Reservation{start, CanonicalPhysical(start), bytes, kReserver, kCaller, 1, 0};
++}
++
++}  // namespace
++
++// ---------------------------------------------------------------------------------------------
++// Requirement 1 and 2: the two address spaces, and the aliases inside the physical one.
++// ---------------------------------------------------------------------------------------------
++
++REX_TEST_CASE("the four physical mirrors name the same byte and the virtual region does not",
++              "[gpu]") {
++  CHECK(CanonicalPhysical(kCached) == 0x1000U);
++  CHECK(CanonicalPhysical(kPhysical16M) == 0x1000U);
++  CHECK(CanonicalPhysical(kPhysical64K) == 0x1000U);
++  CHECK(CanonicalPhysical(kPhysical4K) == 0x1000U);
++  // The mask alone cannot tell this one apart, which is the whole reason IsPhysicalWindow exists.
++  CHECK(CanonicalPhysical(kVirtual) == 0x1000U);
++
++  CHECK(IsPhysicalWindow(kCached));
++  CHECK(IsPhysicalWindow(kPhysical4K));
++  CHECK_FALSE(IsPhysicalWindow(kVirtual));
++  CHECK_FALSE(IsPhysicalWindow(0x7FFFFFFFU));
++  CHECK(IsPhysicalWindow(0x80000000U));
++
++  CHECK(AddressWindow(kVirtual) == 0U);
++  CHECK(AddressWindow(kCached) == 4U);
++  CHECK(AddressWindow(kPhysical16M) == 5U);
++  CHECK(AddressWindow(kPhysical64K) == 6U);
++  CHECK(AddressWindow(kPhysical4K) == 7U);
++}
++
++REX_TEST_CASE("a reservation covers its own bytes and nothing else", "[gpu]") {
++  const Reservation res = Res(kPhysical64K, 64);
++  CHECK(res.live());
++  CHECK(res.Covers(0x1000U));           // the first byte
++  CHECK(res.Covers(0x1000U + 63U));     // the last byte
++  CHECK_FALSE(res.Covers(0x1000U + 64U));  // one past the end
++  CHECK_FALSE(res.Covers(0x0FFFU));        // one before the start
++
++  // A slot that holds nothing covers nothing, including its own start address.
++  const Reservation empty = Res(kPhysical64K, 0);
++  CHECK_FALSE(empty.live());
++  CHECK_FALSE(empty.Covers(0x1000U));
++}
++
++REX_TEST_CASE("a reservation taken in one mirror is found from another", "[gpu]") {
++  ReservationJournal journal;
++  journal.Note(kPhysical64K, 64, kReserver, kCaller, 0);
++  // The guest reserved through the 64 KB mirror; the command processor reads the primary ring
++  // through whatever window the ring was registered in. Both name the same byte.
++  const Attribution what = journal.Attribute(kCached);
++  CHECK(what.attributed);
++  CHECK_FALSE(what.across_spaces);
++  CHECK(what.reserver == kReserver);
++  CHECK(what.word_in_reservation == 0U);
++  CHECK(what.reservation_words == 16U);
++  // Which windows were involved is recorded, so a join that needed the mask can be read as such.
++  CHECK(journal.windows_noted() == (1U << 6));
++  CHECK(journal.windows_looked_up() == (1U << 4));
++}
++
++REX_TEST_CASE("a match that crosses the virtual and physical spaces is not an attribution",
++              "[gpu]") {
++  ReservationJournal journal;
++  journal.Note(kVirtual, 64, kReserver, kCaller, 0);
++  const Attribution what = journal.Attribute(kPhysical64K);
++  // The low 29 bits agree. That is not a translation, and the result says so.
++  CHECK(what.candidates == 1U);
++  CHECK_FALSE(what.attributed);
++  CHECK(what.across_spaces);
++  CHECK(journal.across_spaces() == 1U);
++  CHECK(journal.attributed() == 0U);
++}
++
++// ---------------------------------------------------------------------------------------------
++// Requirement 4: address reuse.
++// ---------------------------------------------------------------------------------------------
++
++REX_TEST_CASE("two live reservations over one address make the answer ambiguous", "[gpu]") {
++  ReservationJournal journal;
++  journal.Note(kPhysical64K, 64, kReserver, kCaller, 0);
++  journal.Note(kPhysical64K, 64, kOtherReserver, kCaller, 1);  // the ring came round again
++  const Attribution what = journal.Attribute(kPhysical64K);
++  CHECK(what.candidates == 2U);
++  CHECK(what.ambiguous);
++  CHECK_FALSE(what.attributed);
++  // The newest is reported so the ambiguity can be read, but it is not credited.
++  CHECK(what.reserver == kOtherReserver);
++  CHECK(journal.ambiguous() == 1U);
++  CHECK(journal.attributed() == 0U);
++}
++
++REX_TEST_CASE("a partial overlap is ambiguous too", "[gpu]") {
++  ReservationJournal journal;
++  journal.Note(0xC0001000U, 64, kReserver, kCaller, 0);
++  journal.Note(0xC0001020U, 64, kOtherReserver, kCaller, 0);
++  CHECK(journal.Attribute(0xC0001030U).ambiguous);   // inside both
++  CHECK(journal.Attribute(0xC0001000U).attributed);  // inside the first alone
++  CHECK(journal.Attribute(0xC0001050U).attributed);  // inside the second alone
++}
++
++// ---------------------------------------------------------------------------------------------
++// Requirement 7: the bound, the evictions, and what is never guessed.
++// ---------------------------------------------------------------------------------------------
++
++REX_TEST_CASE("an address no reservation covers is unattributed, not guessed", "[gpu]") {
++  ReservationJournal journal;
++  journal.Note(kPhysical64K, 64, kReserver, kCaller, 0);
++  const Attribution what = journal.Attribute(0xC0009000U);
++  CHECK(what.candidates == 0U);
++  CHECK_FALSE(what.attributed);
++  CHECK_FALSE(what.ambiguous);
++  CHECK(what.reserver == 0U);
++  CHECK(journal.unattributed() == 1U);
++}
++
++REX_TEST_CASE("the journal evicts its oldest entry and counts it", "[gpu]") {
++  ReservationJournal journal;
++  const u32 first = 0xC0000000U;
++  // One distinct reservation per slot, then one more.
++  for (u32 i = 0; i < ReservationJournal::kSlots; ++i) {
++    journal.Note(first + i * 64U, 64, kReserver + i * 4U, kCaller, 0);
++  }
++  CHECK(journal.full());
++  CHECK(journal.evictions() == 0U);
++  CHECK(journal.Attribute(first).attributed);
++
++  journal.Note(first + ReservationJournal::kSlots * 64U, 64, kOtherReserver, kCaller, 0);
++  CHECK(journal.evictions() == 1U);
++  // The oldest is gone, so its packets can no longer be attributed -- and they are not attributed
++  // to its successor either.
++  const Attribution what = journal.Attribute(first);
++  CHECK_FALSE(what.attributed);
++  CHECK(what.candidates == 0U);
++  CHECK(journal.Attribute(first + ReservationJournal::kSlots * 64U).attributed);
++}
++
++REX_TEST_CASE("the journal is not full before its bound is reached", "[gpu]") {
++  ReservationJournal journal;
++  for (u32 i = 0; i < ReservationJournal::kSlots - 1U; ++i) {
++    journal.Note(0xC0000000U + i * 64U, 64, kReserver, kCaller, 0);
++  }
++  CHECK_FALSE(journal.full());
++  CHECK(journal.notes() == ReservationJournal::kSlots - 1U);
++}
++
++REX_TEST_CASE("a reservation of nothing is counted and stored nowhere", "[gpu]") {
++  ReservationJournal journal;
++  journal.Note(kPhysical64K, 0, kReserver, kCaller, 0);
++  CHECK(journal.notes() == 1U);
++  CHECK(journal.notes_of_nothing() == 1U);
++  CHECK(journal.sequence() == 0U);
++  CHECK_FALSE(journal.Attribute(kPhysical64K).attributed);
++}
++
++// ---------------------------------------------------------------------------------------------
++// Requirement 6: one reservation, several packets.
++// ---------------------------------------------------------------------------------------------
++
++REX_TEST_CASE("the offset of a packet inside its reservation is recorded", "[gpu]") {
++  ReservationJournal journal;
++  journal.Note(0xC0001000U, 128, kReserver, kCaller, 0);
++  CHECK(journal.Attribute(0xC0001000U).word_in_reservation == 0U);
++  CHECK(journal.Attribute(0xC0001020U).word_in_reservation == 8U);
++  CHECK(journal.Attribute(0xC000107CU).word_in_reservation == 31U);
++  CHECK(journal.Attribute(0xC0001000U).reservation_words == 32U);
++}
++
++REX_TEST_CASE("a reserver that writes several packets per reservation is distinguished from one "
++              "that writes a single one",
++              "[gpu]") {
++  EmitterTally tally;
++  const u32 one = tally.Note(0x4130, 560, false, BufferKind::kPrimaryRing, 0xC0001000U);
++  const u32 many = tally.Note(0x4060, 144, false, BufferKind::kPrimaryRing, 0xC0002000U);
++
++  // The first reserver asks for exactly one packet's room each time.
++  Attribution alone{};
++  alone.attributed = true;
++  alone.reserver = kReserver;
++  alone.reserver_caller = kCaller;
++  alone.word_in_reservation = 0;
++  alone.reservation_words = 561;
++  tally.NoteAttribution(one, alone);
++  tally.NoteAttribution(one, alone);
++  CHECK(tally.shape(one).reservers[0].always_at_the_start());
++
++  // The second packs three packets into one reservation.
++  for (u32 word : {0U, 145U, 290U}) {
++    Attribution packed{};
++    packed.attributed = true;
++    packed.reserver = kOtherReserver;
++    packed.word_in_reservation = word;
++    packed.reservation_words = 435;
++    tally.NoteAttribution(many, packed);
++  }
++  const EmitterTally::Reserver& packed = tally.shape(many).reservers[0];
++  CHECK_FALSE(packed.always_at_the_start());
++  CHECK(packed.first_word_in_reservation == 0U);
++  CHECK(packed.last_word_in_reservation == 290U);
++  CHECK(packed.packets == 3U);
++  CHECK(packed.smallest_reservation_words == 435U);
++}
++
++// ---------------------------------------------------------------------------------------------
++// The shape table: the key, the bound, the sampling, and the kinds of buffer.
++// ---------------------------------------------------------------------------------------------
++
++REX_TEST_CASE("a shape is keyed by its base, its count and its one-register bit", "[gpu]") {
++  EmitterTally tally;
++  const u32 a = tally.Note(0x4130, 560, false, BufferKind::kPrimaryRing, 0xC0001000U);
++  const u32 again = tally.Note(0x4130, 560, false, BufferKind::kPrimaryRing, 0xC0003000U);
++  CHECK(a == again);
++  CHECK(tally.shape(a).packets == 2U);
++  CHECK(tally.shape(a).first_packet_address == 0xC0001000U);  // the first, never overwritten
++
++  CHECK(tally.Note(0x4130, 560, true, BufferKind::kPrimaryRing, 0U) != a);
++  CHECK(tally.Note(0x4130, 559, false, BufferKind::kPrimaryRing, 0U) != a);
++  CHECK(tally.Note(0x4131, 560, false, BufferKind::kPrimaryRing, 0U) != a);
++  CHECK(tally.kinds() == 4U);
++}
++
++REX_TEST_CASE("a shape arriving from two kinds of buffer is marked", "[gpu]") {
++  EmitterTally tally;
++  const u32 slot = tally.Note(0x4060, 144, false, BufferKind::kPrimaryRing, 0U);
++  CHECK_FALSE(tally.shape(slot).kinds_disagree);
++  tally.Note(0x4060, 144, false, BufferKind::kPrimaryRing, 0U);
++  CHECK_FALSE(tally.shape(slot).kinds_disagree);
++  tally.Note(0x4060, 144, false, BufferKind::kIndirect, 0U);
++  CHECK(tally.shape(slot).kinds_disagree);
++}
++
++REX_TEST_CASE("the shape table has a bound and says when it is past it", "[gpu]") {
++  EmitterTally tally;
++  for (u32 i = 0; i < EmitterTally::kSlots; ++i) {
++    CHECK(tally.Note(0x4000 + i, 4, false, BufferKind::kPrimaryRing, 0U) == i);
++  }
++  CHECK(tally.kinds() == EmitterTally::kSlots);
++  CHECK(tally.Note(0x5000, 4, false, BufferKind::kPrimaryRing, 0U) == EmitterTally::kNoSlot);
++  CHECK(tally.past_the_bound() == 1U);
++}
++
++REX_TEST_CASE("the first packets of a shape are all attributed, then one in kAttributeOneIn",
++              "[gpu]") {
++  EmitterTally tally;
++  const u32 slot = tally.Note(0x4130, 560, false, BufferKind::kPrimaryRing, 0U);
++  CHECK(tally.ShouldAttribute(slot));  // packets == 1
++  for (u64 i = 2; i <= EmitterTally::kAlwaysAttributeUpTo; ++i) {
++    tally.Note(0x4130, 560, false, BufferKind::kPrimaryRing, 0U);
++    CHECK(tally.ShouldAttribute(slot));
++  }
++  // Just past the always-attribute window, and not on a sampling boundary.
++  tally.Note(0x4130, 560, false, BufferKind::kPrimaryRing, 0U);
++  CHECK(tally.shape(slot).packets == EmitterTally::kAlwaysAttributeUpTo + 1U);
++  CHECK_FALSE(tally.ShouldAttribute(slot));
++  // Walk to the next multiple of kAttributeOneIn.
++  while (tally.shape(slot).packets < EmitterTally::kAttributeOneIn) {
++    tally.Note(0x4130, 560, false, BufferKind::kPrimaryRing, 0U);
++  }
++  CHECK(tally.shape(slot).packets == EmitterTally::kAttributeOneIn);
++  CHECK(tally.ShouldAttribute(slot));
++  CHECK_FALSE(tally.ShouldAttribute(EmitterTally::kNoSlot));
++}
++
++REX_TEST_CASE("an ambiguous or cross-space attempt credits no reserver", "[gpu]") {
++  EmitterTally tally;
++  const u32 slot = tally.Note(0x4130, 560, false, BufferKind::kPrimaryRing, 0U);
++
++  Attribution ambiguous{};
++  ambiguous.ambiguous = true;
++  ambiguous.reserver = kReserver;  // the journal reports it; the tally must not believe it
++  tally.NoteAttribution(slot, ambiguous);
++
++  Attribution crossed{};
++  crossed.across_spaces = true;
++  crossed.reserver = kReserver;
++  tally.NoteAttribution(slot, crossed);
++
++  Attribution nothing{};
++  tally.NoteAttribution(slot, nothing);
++
++  const EmitterTally::Shape& shape = tally.shape(slot);
++  CHECK(shape.attempts == 3U);
++  CHECK(shape.ambiguous == 1U);
++  CHECK(shape.across_spaces == 1U);
++  CHECK(shape.unattributed == 1U);
++  CHECK(shape.attributed == 0U);
++  CHECK(shape.reserver_count == 0U);
++}
++
++REX_TEST_CASE("a shape keeps four reservers and counts the rest", "[gpu]") {
++  EmitterTally tally;
++  const u32 slot = tally.Note(0x4130, 560, false, BufferKind::kPrimaryRing, 0U);
++  for (u32 i = 0; i < EmitterTally::kReserversPerShape; ++i) {
++    Attribution what{};
++    what.attributed = true;
++    what.reserver = kReserver + i * 4U;
++    what.reservation_words = 561;
++    tally.NoteAttribution(slot, what);
++  }
++  CHECK(tally.shape(slot).reserver_count == EmitterTally::kReserversPerShape);
++  CHECK(tally.shape(slot).reservers_past_the_bound == 0U);
++
++  Attribution fifth{};
++  fifth.attributed = true;
++  fifth.reserver = 0x81000000U;
++  tally.NoteAttribution(slot, fifth);
++  CHECK(tally.shape(slot).reserver_count == EmitterTally::kReserversPerShape);
++  CHECK(tally.shape(slot).reservers_past_the_bound == 1U);
++  CHECK(tally.shape(slot).attributed == EmitterTally::kReserversPerShape + 1U);
++
++  // A reserver already known is counted again rather than taking a new slot.
++  Attribution known{};
++  known.attributed = true;
++  known.reserver = kReserver;
++  tally.NoteAttribution(slot, known);
++  CHECK(tally.shape(slot).reserver_count == EmitterTally::kReserversPerShape);
++  CHECK(tally.shape(slot).reservers[0].packets == 2U);
++}
++
++REX_TEST_CASE("words that are not numbers are counted by word and by packet", "[gpu]") {
++  EmitterTally tally;
++  const u32 slot = tally.Note(0x4060, 144, false, BufferKind::kPrimaryRing, 0U);
++  tally.AddNaN(slot, 47);
++  tally.AddNaN(slot, 0);  // a clean packet is not a packet with none of them: it is not counted
++  tally.AddNaN(slot, 121);
++  CHECK(tally.shape(slot).nan_words == 168U);
++  CHECK(tally.shape(slot).nan_packets == 2U);
++  tally.AddNaN(EmitterTally::kNoSlot, 5);  // must not write anywhere
++  CHECK(tally.shape(slot).nan_words == 168U);
++}
++
++REX_TEST_CASE("the counters come out together", "[gpu]") {
++  ReservationJournal journal;
++  journal.Note(kPhysical64K, 64, kReserver, kCaller, 7);
++  CHECK(journal.Attribute(kPhysical64K).attributed);
++  CHECK_FALSE(journal.Attribute(0xC0009000U).attributed);
++  const rex::gpu::JournalCounters counters = journal.counters();
++  CHECK(counters.notes == 1U);
++  CHECK(counters.lookups == 2U);
++  CHECK(counters.attributed == 1U);
++  CHECK(counters.unattributed == 1U);
++  CHECK(counters.sequence == 1U);
++  CHECK(counters.windows_noted == (1U << 6));
++  CHECK_FALSE(counters.full);
++  CHECK(counters.flushes == 0U);  // the journal counts no flushes; the owner of the lock does
++}
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -38,6 +38,7 @@
+   gpu/draw_state_test.cpp
+   gpu/constant_watch_test.cpp
+   gpu/descriptor_watch_test.cpp
++  gpu/emitter_join_test.cpp
+   gpu/dxbc_operand_test.cpp
+   gpu/present_policy_test.cpp
+   gpu/vblank_pacing_test.cpp
