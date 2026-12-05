@@ -4868,3 +4868,98 @@ matrices de squelette. Rien ne l'établit.
    par conjecture.
 5. **La navigation vers un match reste non résolue** : les appuis arrivent, la transition n'est pas
    démontrée.
+
+## 63. `sub_827399C0` alimente la route propre : une branche entière est éliminée
+
+Essai à navigation manuelle du porteur, pilote O-3 désactivé, un seul lancement. **144 secondes sur
+600**, neuf contrôles passés, aucun résidu — vérifié indépendamment du harnais. Le porteur a atteint
+le coup d'envoi en **82 secondes**, là où mes navigations automatisées ne franchissaient pas le
+premier menu.
+
+### 63.1 Le décodage est confirmé par une mesure indépendante
+
+Les correctifs du §62.4 posés, la sonde relève neuf descripteurs. Et la jointure, cette fois,
+**correspond** :
+
+| Descripteur | Route B, mesurée côté GPU |
+|---|---|
+| c60 + 16 registres | 4 constantes depuis c60 |
+| c240 + 64 registres | 16 constantes depuis c240 |
+| c244 + 48 registres | 12 constantes depuis c244 |
+| c248 + 32 registres | 8 constantes depuis c248 |
+| c252 + 16 registres | 4 constantes depuis c252 |
+
+**Les cinq intervalles de destination de la route B ont chacun un descripteur, et la route B n'a
+aucun intervalle sans descripteur.** Les unités concordent aussi — l'indice en constantes, le nombre
+en registres, quatre pour une — ce qui valide la correction du §62.4 par une voie entièrement
+indépendante : la table lue d'un côté, les paquets reçus de l'autre.
+
+Quatre descripteurs n'ont pas d'intervalle correspondant : c316, c500, c504, c508. Tous sont des
+constantes **de pixel**, au-delà de c255, que la fenêtre de l'instrument de route B exclut par
+construction. C'est une cohérence, non un écart.
+
+### 63.2 Et la route B ne porte aucun NaN
+
+Dans ce run, en match :
+
+```
+route B at the Vulkan override: 2 626 255 writes, 58 064 208 dwords,
+                                0 NaN, 0 infinities
+route A at the register, NaN par région : 36 | 0 | 36880 | 22816 | 20736 | 12656 | 6400 | 84
+```
+
+Cinquante-huit millions de mots par la route par intervalle, **pas un seul motif de NaN**. Et la
+route A, scalaire, en porte des dizaines de milliers par seconde dans les régions c64 à c223 — la
+bande des familles articulées.
+
+### 63.3 Ce que cela élimine
+
+**L'émetteur que je viens d'identifier alimente la route propre.** `sub_827399C0`, sa table de
+descripteurs, ses nombres déclarés et ses tampons sources ne sont **pas** là où les NaN naissent.
+
+Cela élimine une branche entière de l'enquête, y compris l'hypothèse du §60.3 **telle qu'elle visait
+cet émetteur** : un nombre déclaré dépassant les données de son tampon ne peut pas expliquer des NaN
+sur une route dont la sortie n'en contient aucun. L'hypothèse n'est pas réfutée en général — elle
+est **privée de son sujet** et doit être revisée vers ce qui alimente la route A.
+
+Et il faut le dire : **les tampons n'ont pas été inspectés.** Le compteur rapporte `bound 0 words`
+pour les neuf descripteurs, donc l'adresse source traduite n'est toujours pas lisible par la
+traduction virtuelle — le motif en est au §63.5. La conclusion ci-dessus ne repose donc pas sur la
+lecture des tampons, mais sur la **sortie** mesurée de la route, ce qui est une preuve plus directe.
+
+### 63.4 Où viser désormais, et un fait nouveau
+
+Les formes contaminées de la route A dans ce run :
+
+| Base | Registres | Paquets | Mots non numériques | Position |
+|---|---|---|---|---|
+| `4130` = c76 | 560 | 59 | 24 176 | registres 0 à 559, **tout le paquet** |
+| `4240` = c144 | 112 | 144 | 15 456 | 0 à 111, tout le paquet |
+| `40b0` = c44 | 16 | 78 | 31 | 0 à 14 |
+| `4060` = c24 | 144 | 189 | 168 | **registres 84 à 130** |
+
+La dernière ligne est nouvelle et contredit la lecture dominante du §59 : les non-nombres y occupent
+une **bande au milieu** du paquet, ni le début ni la queue. Le §59 relevait seize formes sur
+trente-sept dont les trois dernières constantes étaient contaminées ; voici un cas où la
+contamination est strictement intérieure. La forme « queue du bloc » n'est donc pas une loi, ce que
+le §59 disait déjà, et l'existence d'une bande intérieure l'affaiblit encore.
+
+### 63.5 Pourquoi les tampons restent illisibles, et ce que je n'en conclus pas
+
+L'adresse que l'émetteur recopie se calcule, instruction par instruction, en
+`((r31 & 0x1FFFFFFF) + bit) + 0xC0000000`. La fenêtre `0xC0000000` est un intervalle **physique** de
+la console, et `be_ptr::TryGetHost` traduit une adresse **virtuelle** : elle refuse donc, à juste
+titre, et la sonde ne lit rien.
+
+Conformément à la consigne du porteur, **je n'en tire aucune conclusion sur les tampons.** Ce qu'il
+faudrait est une traduction physique, et je ne l'ai pas cherchée dans le SDK avant d'en avoir le
+besoin démontré — ce qui n'est plus le cas pour cet émetteur, puisque sa route est propre.
+
+### 63.6 Deux observations mineures, consignées
+
+Le titre a écrit `E gpu indirect buffer failed to execute a packet` sur sa dernière ligne, au moment
+de l'arrêt. Cela peut être la conséquence d'un démontage en cours de tampon ; je ne l'interprète pas.
+
+Et ce que le porteur a perçu comme un plantage au coup d'envoi était **mon arrêt** : la géométrie
+articulée est apparue à 17:24:52, mon minuteur de soixante secondes a stoppé le jeu à 17:25:56.
+Aucune signature de plantage dans le journal, aucun rapport de crash.
