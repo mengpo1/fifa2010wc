@@ -729,9 +729,16 @@ run "M3 the unit name is unique even across a command substitution" '
   guard_begin "'"$WORK"'/m3" >/dev/null
   first=$(guard_spawn worker - sleep 60) || exit 1
   second=$(guard_spawn worker - sleep 60) || exit 1
-  # Two units, and the uniqueness must not come from a counter the subshell loses: it comes from the
-  # work directory name, which mktemp already made unique on disk.
+  # Two units, and -- this is the part the earlier case could not see -- the uniqueness must come
+  # from the work directory suffix rather than from a counter the subshell loses or from $RANDOM.
+  # Reinstating the lost counter left the old case green, so it proved only "not a pure function of
+  # the label", which another case already proved.
   [ "$(sort -u "$GUARD_SCOPES" | wc -l)" = "2" ] || exit 1
+  for u in $(awk "{print \$2}" "$GUARD_SCOPES"); do
+    suffix=${u%.scope}; suffix=${suffix##*-}
+    # Six characters of mktemp alphabet, which neither a counter nor $RANDOM produces.
+    printf "%s" "$suffix" | grep -qE "^[A-Za-z0-9]{6}$" || { echo "not an mktemp suffix: $u"; exit 1; }
+  done
   guard_alive "$first" && guard_alive "$second" || exit 1
   guard__signal "$first" "$(guard__identity "$first")" KILL
   guard__signal "$second" "$(guard__identity "$second")" KILL
@@ -761,6 +768,46 @@ run "L6 a dangling symlink over a registered socket is reported, not forgotten" 
   grep -q "no longer the registered inode" "$GUARD_UNRESOLVED" || exit 1
   ! guard_report_leftovers "'"$WORK"'/l6/none-*" >/dev/null || exit 1
   rm -f "$sock"
+  guard_resolve >/dev/null'
+
+run "D1 a spawn whose pid report is lost still leaves its scope accounted for" '
+  export MOCKDIR="'"$WORK"'/d1"; mkdir -p "$MOCKDIR"
+  echo active > "$MOCKDIR/state"; echo 1 > "$MOCKDIR/tasks"
+  PATH="'"$WORK"'/mock/bin:$PATH"
+  GUARD_SCOPE=require
+  guard_begin "'"$WORK"'/d1" >/dev/null
+  # A wrapper whose pid report never lands: the state directory is read-only for it. The command
+  # still runs inside the scope, so a live process in an orphaned unit is the outcome -- and before
+  # this was fixed, nothing was recorded anywhere and the session closed saying "no leftovers".
+  GUARD_SPAWN_LOSE_PID=1
+  guard_spawn stubborn - sleep 60 >/dev/null 2>&1 && exit 1
+  grep -q "wc2010-drive-" "$GUARD_SCOPES" || { echo "the scope was not recorded"; exit 1; }
+  grep -q "unaccounted for" "$GUARD_UNRESOLVED" || { echo "no reason recorded"; exit 1; }
+  GUARD_SCOPE_STOP_WAIT=2
+  guard_cleanup && { echo "the cleanup claimed success"; exit 1; }
+  ! guard_report_leftovers "'"$WORK"'/d1/none-*" >/dev/null || { echo "it said no leftovers"; exit 1; }
+  # And clause 8 must refuse the next session over it.
+  guard_begin "'"$WORK"'/d1" >/dev/null 2>&1; [ "$?" -eq 2 ] || exit 1
+  guard_resolve "'"$WORK"'/d1" >/dev/null'
+
+run "D2 a post-mortem sweep does nothing once the root is no longer the recorded process" '
+  guard_begin "'"$WORK"'/d2" >/dev/null
+  # A tree the guard holds no entry for. The sweep used to signal whatever was a child of that pid
+  # at that moment, with no check that the root was ever ours.
+  bash -c "sleep 300 & echo \$! > '"$WORK"'/d2/kid.pid; wait" >/dev/null 2>&1 &
+  root=$!
+  for _ in $(seq 1 10); do [ -s "'"$WORK"'/d2/kid.pid" ] && break; sleep 1; done
+  kid=$(cat "'"$WORK"'/d2/kid.pid" 2>/dev/null || echo "")
+  [ -n "$kid" ] || exit 1
+  # An identity that is not the root s own: the sweep must refuse outright.
+  guard__signal_descendants "$root" KILL "999999999"
+  sleep 1
+  kill -0 "$kid" 2>/dev/null || { echo "the kid was killed on a foreign identity"; exit 1; }
+  # With the right identity it does its job.
+  guard__signal_descendants "$root" KILL "$(guard__identity "$root")"
+  sleep 1
+  kill -0 "$kid" 2>/dev/null && { echo "the kid survived a verified sweep"; exit 1; }
+  kill -KILL "$root" 2>/dev/null
   guard_resolve >/dev/null'
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

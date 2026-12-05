@@ -439,3 +439,57 @@ la session avec une entrée de scope conservée et un `guard_resolve` à faire �
 voulu : mieux vaut une entrée à résoudre qu'un nettoyage faussement déclaré.
 
 **L'essai attend une troisième revue ciblée.**
+
+### 21. La troisième revue : R3 non régressée, R1 et R2 non levées. Et un défaut que j'avais introduit
+
+Verdict du 2026-12-05 : **R3 non régressée**, **R1 non levée de peu**, **R2 non levée**. L'essai n'a
+pas été lancé.
+
+**D1 est un défaut que j'ai créé en corrigeant M5 au tour précédent.** En déplaçant
+`guard__record_scope` après le rapport de PID — pour répondre à l'objection « ne pas enregistrer une
+unité peut-être jamais créée » — le chemin « n'a jamais rapporté de PID » n'enregistrait plus **rien
+du tout**. La revue l'a reproduit sur le vrai gestionnaire de session : un processus vivant ignorant
+`SIGTERM`, dans un scope orphelin, registres vides, `guard_end` à 0, **« aucun résidu »**, et la
+session suivante s'ouvrant proprement par-dessus. C'est la clause même de R2, et la signature
+d'INC-001.
+
+La correction renverse mon raisonnement : le vrai défaut de M5 était d'**arrêter** une unité par son
+nom, ce que l'unicité des noms a réglé. Enregistrer tôt ne coûte rien — une unité jamais créée lit
+`stopped` et est écartée sans dommage — tandis qu'enregistrer tard coûte la seule garantie dont R2
+parle. Le dossier de travail reste aussi en place, pour que la clause 8 refuse la session suivante.
+
+**D2** était une lacune de R1 : `guard__signal_descendants` ne vérifiait pas que **la racine** fût
+encore le processus enregistré. Il signalait donc les enfants de ce PID *à cet instant*, et la revue
+l'a démontré en tuant l'enfant d'un arbre dont le garde n'avait aucune entrée. Pire : un processus
+enregistré est réadopté par init, donc son PID quitte `/proc` en deux cents millisecondes, et les
+trois balayages post-mortem tournaient tous sur un PID qui n'était plus le nôtre. L'identité de
+chaque enfant était bien contrôlée — ce n'était donc pas H8, mais autre chose : signaler des
+sous-arbres jamais prouvés nôtres, dans la fenêtre de recyclage même qui avait servi à justifier le
+retrait du dernier `kill` direct.
+
+Trois points moins graves du même passage : `guard_begin` affectait le registre **avant** de valider,
+si bien qu'un second appel refusé repointait la session ouverte vers le dossier qu'il venait de
+rejeter (D3) ; `guard__identity` **forkait** deux fois, donc sous épuisement de processus — l'état
+qu'un titre emballé crée — elle rendait vide pour un processus bien vivant, que les deux attentes
+bornées lisaient alors comme « déjà parti » ; et l'absence de `pgrep` rendait le contrôle de groupe
+silencieusement vide.
+
+### 22. Un cas qui ne pouvait pas échouer, et une prémisse fausse
+
+La revue a relevé que mon cas **M3** restait vert quand on réinstallait le défaut exact qu'il nomme :
+il prouvait « le nom n'est pas une fonction pure de l'étiquette », ce qu'un autre cas prouvait déjà.
+Il vérifie maintenant que le suffixe **est** celui de `mktemp` — six caractères que ni un compteur ni
+`$RANDOM` ne produisent.
+
+Et mon propre cas **D2** échouait sur une **prémisse fausse** : `bash -c "… ; sleep 300"` **exec** sa
+dernière commande simple, donc la racine *devenait* le `sleep` et l'enfant d'arrière-plan n'était
+plus son descendant. Le code était correct ; c'est le cas qui testait autre chose que ce qu'il
+annonçait. Corrigé par un `wait` final.
+
+### 23. État
+
+**59 cas** de harnais, **18** de confinement réel, CI verte. Les deux correctifs bloquants ont été
+vérifiés en **cassant la production** : retirer la garde de racine fait échouer **D2** ; retirer
+l'enregistrement du scope à l'allumage fait échouer **H11**, **F3** et **M3**.
+
+**L'essai attend une quatrième revue ciblée.** Trois revues l'ont refusé, et chacune avait raison.

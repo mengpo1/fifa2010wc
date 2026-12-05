@@ -71,10 +71,17 @@ guard__label_ok() {
 # for such entries, which reopened the very hazard the check exists to close.
 
 guard__identity() {
-  local pid="${1:?}" stat
-  stat=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
+  local pid="${1:?}" line rest
+  # No fork: `cat` and `awk` would each need one, and under fork exhaustion -- the state a runaway
+  # title creates -- this returned nothing for a process that was very much alive, which the two
+  # bounded waits then read as "already gone". Found by the third review.
+  { read -r line < "/proc/$pid/stat"; } 2>/dev/null || return 1
   # The comm field may contain spaces and parentheses, so count from the last ')'.
-  printf '%s\n' "${stat##*) }" | awk '{print $20}'
+  rest=${line##*) }
+  local -a fields=($rest)
+  # Field 22 of stat is field 20 of the remainder, the start time in clock ticks since boot.
+  [ "${#fields[@]}" -ge 20 ] || return 1
+  printf '%s\n' "${fields[19]}"
 }
 
 guard_alive() { kill -0 "${1:?}" 2>/dev/null; }
@@ -96,28 +103,29 @@ guard_is_the_same_process() {
 # Opens the registry and installs the traps. Clause 8: refuses while an unresolved registry exists,
 # because opening over one would forget processes that are still alive.
 guard_begin() {
-  GUARD_STATE_DIR="${1:?guard_begin needs a state directory}"
-  mkdir -p "$GUARD_STATE_DIR" || return 1
-  GUARD_PROCS="$GUARD_STATE_DIR/guard.procs"
-  GUARD_SOCKETS="$GUARD_STATE_DIR/guard.sockets"
-  GUARD_SCOPES="$GUARD_STATE_DIR/guard.scopes"
-  GUARD_UNRESOLVED="$GUARD_STATE_DIR/guard.unresolved"
+  # Validated into locals and assigned only on success: assigning first meant a refused second call
+  # repointed an already-open session's registry at the directory it had just rejected, so that
+  # session's entries became unreachable. Found by the third review.
+  local dir="${1:?guard_begin needs a state directory}"
+  mkdir -p "$dir" || return 1
+  local procs="$dir/guard.procs" sockets="$dir/guard.sockets"
+  local scopes="$dir/guard.scopes" unresolved="$dir/guard.unresolved"
   # The half-written files of an interrupted cleanup count too: a cleanup killed between truncating
   # its `.kept` file and moving it into place leaves them behind, and a session opening cleanly over
   # them would forget whatever they hold.
   local stale_kept=0 leftover
-  for leftover in "$GUARD_STATE_DIR"/guard.*.kept; do
+  for leftover in "$dir"/guard.*.kept "$dir"/spawn.* "$dir"/capture.*; do
     [ -e "$leftover" ] && stale_kept=1
   done
-  for leftover in "$GUARD_STATE_DIR"/spawn.* "$GUARD_STATE_DIR"/capture.*; do
-    [ -e "$leftover" ] && stale_kept=1
-  done
-  if [ -s "$GUARD_PROCS" ] || [ -s "$GUARD_SOCKETS" ] || [ -s "$GUARD_SCOPES" ] ||
-     [ -s "$GUARD_UNRESOLVED" ] || [ "$stale_kept" = "1" ]; then
-    guard__log "an unresolved registry is in $GUARD_STATE_DIR; inspect it, then guard_resolve"
-    guard__log "  processes: $(wc -l < "$GUARD_PROCS" 2>/dev/null || echo 0), sockets: $(wc -l < "$GUARD_SOCKETS" 2>/dev/null || echo 0), scopes: $(wc -l < "$GUARD_SCOPES" 2>/dev/null || echo 0)"
+  if [ -s "$procs" ] || [ -s "$sockets" ] || [ -s "$scopes" ] || [ -s "$unresolved" ] ||
+     [ "$stale_kept" = "1" ]; then
+    guard__log "an unresolved registry is in $dir; inspect it, then guard_resolve"
+    guard__log "  processes: $(wc -l < "$procs" 2>/dev/null || echo 0), sockets: $(wc -l < "$sockets" 2>/dev/null || echo 0), scopes: $(wc -l < "$scopes" 2>/dev/null || echo 0)"
     return 2
   fi
+  GUARD_STATE_DIR="$dir"
+  GUARD_PROCS="$procs"; GUARD_SOCKETS="$sockets"
+  GUARD_SCOPES="$scopes"; GUARD_UNRESOLVED="$unresolved"
   : > "$GUARD_PROCS"; : > "$GUARD_SOCKETS"; : > "$GUARD_SCOPES"
   rm -f "$GUARD_UNRESOLVED"
   # BASHPID and not $$: inside a subshell $$ still holds the parent's pid, so a cleanup guarded on
@@ -201,13 +209,13 @@ guard__capture_bounded() {
     if [ "$waited" -ge $(( limit * 10 )) ]; then
       local probe_identity
       probe_identity=$(guard__identity "$probe" 2>/dev/null) || probe_identity=""
-      guard__signal_descendants "$probe" KILL
+      guard__signal_descendants "$probe" KILL "$probe_identity"
       # No identity readable means no /proc entry, which means the process is already gone -- so the
       # wait below returns at once and there is nothing to signal. Killing on an unreadable identity
       # would be killing a pid that may since have been recycled, which is the whole hazard.
       [ -n "$probe_identity" ] && { guard__signal "$probe" "$probe_identity" KILL || true; }
       wait "$probe" 2>/dev/null
-      guard__signal_descendants "$probe" KILL
+      guard__signal_descendants "$probe" KILL "$probe_identity"
       rm -f "$out"
       # 124 on expiry, as clause 3 of this file's contract says every wait does.
       return 124
@@ -404,6 +412,9 @@ guard_spawn() {
   # It is a file and not a `bash -c` string because systemd-run puts the command line through
   # systemd's own expansion, where `$$` means a literal dollar sign: the pid file then contained
   # "$" and the registry recorded "$" as a pid. Found by the real cgroup confinement test.
+  # A test hook, and the only one in this file: the lost-pid path cannot be reached otherwise
+  # without filling a disk, and it is the path whose silence the third review reproduced.
+  [ "${GUARD_SPAWN_LOSE_PID:-0}" = "1" ] && pidfile="$work/unwritable/pid"
   local wrapper="$work/wrapper.sh"
   cat > "$wrapper" <<'WRAPPER'
 printf '%s\n' "$$" > "$1"
@@ -432,6 +443,15 @@ WRAPPER
       systemd-run --user --scope --quiet --collect --unit="$unit" -- \
         bash "$wrapper" "$pidfile" "$failfile" "$@" </dev/null >>"$log" 2>&1 &
     fi
+    # Recorded here, at launch, and not after the pid report. Moving it later -- to answer M5, which
+    # objected to recording a unit that may never have been created -- opened a worse hole: the
+    # "never reported a pid" path then recorded nothing anywhere, so a live process in an orphaned
+    # scope ended with "no leftovers" and an empty registry. The third review reproduced it.
+    #
+    # M5's real defect was *stopping* a unit by name, and unique names fixed that. A unit that was
+    # never created reads `stopped` and is dropped by guard__stop_scopes with no harm, so recording
+    # early costs nothing and recording late costs the one guarantee R2 is about.
+    guard__record_scope "$label" "$unit"
     wrapped=1
   elif command -v setsid >/dev/null 2>&1; then
     if [ "$log" = "-" ]; then
@@ -455,20 +475,18 @@ WRAPPER
     GUARD_LAST_PID=$(cat "$pidfile" 2>/dev/null || echo "")
     if [ -z "$GUARD_LAST_PID" ]; then
       guard__log "$label never reported a pid; treating the spawn as failed"
-      # Item 3 of the second review: the failure path used to stop the unit by name, and with the
-      # colliding names of the time that killed another spawn's running process. A unit is stopped
-      # here only when it can be seen to exist, which is the only evidence available that this
-      # spawn created it.
-      if [ -n "$unit" ] && [ "$(guard__scope_state "$unit")" = "active" ]; then
-        guard__run_bounded 10 systemctl --user stop "$unit" >/dev/null 2>&1
+      # Nothing is stopped here on a bounded whim: the scope is already in guard.scopes, and
+      # guard__stop_scopes judges it at cleanup with the full patience of GUARD_SCOPE_STOP_WAIT.
+      # The earlier 10-second stop was both shorter than systemd's 90-second TimeoutStopSec and had
+      # its result discarded.
+      if [ -n "$unit" ]; then
+        printf 'spawn %s reported no pid; its scope %s is unaccounted for\n' "$label" "$unit" \
+          >> "$GUARD_UNRESOLVED"
       fi
-      rm -rf "$work"
+      # The work directory stays, so clause 8 refuses the next session over it. Removing it was the
+      # other half of the same hole.
       return 1
     fi
-    # The wrapper reported a pid, so it ran -- and in the scope branch it ran inside the scope. That
-    # is the positive evidence of creation the review asked for: without it, a unit name that never
-    # resolved would read as `stopped` and so as cleaned.
-    [ -n "$unit" ] && guard__record_scope "$label" "$unit"
   fi
   local pgid identity
   identity=$(guard__identity "$GUARD_LAST_PID" 2>/dev/null) || identity="unknown"
@@ -488,8 +506,10 @@ WRAPPER
   case "$GUARD_LAST_PID" in
     '' | *[!0-9]*)
       guard__log "$label reported '$GUARD_LAST_PID' instead of a pid; treating the spawn as failed"
-      [ -n "$unit" ] && guard__run_bounded 10 systemctl --user stop "$unit" >/dev/null 2>&1
-      rm -rf "$work"
+      if [ -n "$unit" ]; then
+        printf 'spawn %s reported a bad pid; its scope %s is unaccounted for\n' "$label" "$unit" \
+          >> "$GUARD_UNRESOLVED"
+      fi
       return 1
       ;;
   esac
@@ -556,6 +576,13 @@ guard__signal_group() {
 guard_members() {
   local pgid="${1:-}"
   case "$pgid" in '' | unknown) return 0 ;; esac
+  if ! command -v pgrep >/dev/null 2>&1; then
+    # In the no-scope mode this is the only group detection there is, so its absence must be loud:
+    # silence here would make the verdict's group check pass for want of an answer.
+    guard__log "pgrep is missing: group membership cannot be established"
+    printf 'unknown\n'
+    return 0
+  fi
   pgrep -g "$pgid" 2>/dev/null
 }
 
@@ -571,8 +598,18 @@ guard__descendants() {
 # R1 reaches here too. A descendant is discovered by pgrep and signalled a moment later, and in that
 # moment its pid can be recycled, so its identity is read at discovery and re-checked at the signal.
 # Deepest first, so a child is signalled before the parent that could reap or respawn it.
+# guard__signal_descendants <pid> <signal> <root_identity>
+#
+# The root identity is required. Without it this walked whatever happened to be a child of that pid
+# **now**, and the third review demonstrated it killing the child of a tree the guard held no entry
+# for: the recorded process is reparented to init, so its pid leaves /proc within a couple of
+# hundred milliseconds of the kill, and every post-mortem sweep then ran on a pid the guard no
+# longer owned. Each child's own identity was checked, so this was never H8 -- it was signalling
+# subtrees that were never proved to be ours, in the very recycling window used to justify removing
+# the last direct kill.
 guard__signal_descendants() {
-  local pid="${1:?}" sig="${2:?}" child identity
+  local pid="${1:?}" sig="${2:?}" root="${3:-}" child identity
+  guard_is_the_same_process "$pid" "$root" || return 0
   for child in $(guard__descendants "$pid"); do
     identity=$(guard__identity "$child" 2>/dev/null) || continue
     [ -n "$identity" ] || continue
@@ -643,17 +680,17 @@ guard_kill() {
       return 3
     fi
     guard__signal_group "$pgid" "$pid" "$want" TERM || true
-    guard__signal_descendants "$pid" TERM
+    guard__signal_descendants "$pid" TERM "$want"
     guard__signal "$pid" "$want" TERM || true
     local deadline=$(( $(guard__now) + grace ))
     while guard_alive "$pid" && [ "$(guard__now)" -lt "$deadline" ]; do sleep 1; done
     # Every one of these re-verifies: the pid may have been recycled since the TERM.
     guard__signal_group "$pgid" "$pid" "$want" KILL || true
-    guard__signal_descendants "$pid" KILL
+    guard__signal_descendants "$pid" KILL "$want"
     guard__signal "$pid" "$want" KILL || true
     sleep 1
     # A second sweep: a child started between the walk and the kill would survive otherwise.
-    guard__signal_descendants "$pid" KILL
+    guard__signal_descendants "$pid" KILL "$want"
   fi
 
   guard__kill_verdict "$pid" "$pgid" "$unit" "$scope_unresolved"
@@ -685,13 +722,12 @@ guard__run_bounded() {
       # at `wait` time. The review disproved it directly.
       local probe_identity
       probe_identity=$(guard__identity "$probe" 2>/dev/null) || probe_identity=""
-      guard__signal_descendants "$probe" KILL
+      guard__signal_descendants "$probe" KILL "$probe_identity"
       if [ -n "$probe_identity" ]; then
         guard__signal "$probe" "$probe_identity" KILL || true
       fi
       wait "$probe" 2>/dev/null
-      wait "$probe" 2>/dev/null
-      guard__signal_descendants "$probe" KILL
+      guard__signal_descendants "$probe" KILL "$probe_identity"
       guard__log "a predicate outlived its ${limit}s deadline and was killed: $*"
       return 124
     fi
