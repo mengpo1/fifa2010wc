@@ -624,24 +624,60 @@ in
   # repository alone: the generated code comes from a B2 run over the game's own files. This
   # tool keeps that state and puts it back (D-031, J4-01), and its tests check that it never
   # copies a file of the game.
-  # The real cgroup confinement test needs a systemd user session, which this sandbox has none of,
-  # so it is not a flake check: it is run on the owner's machine and its result recorded in
-  # docs/INCIDENTS.md. What runs here is the mocked branch, case 21 below.
+  # The reduced harness of D-039. It creates, records, stops and observes, and the lifecycle of
+  # whatever it starts belongs to systemd -- after three independent reviews of the previous harness
+  # each found a path by which it reported a clean machine over a process it had left running, the
+  # last of them created by the fix for the one before.
   #
-  # Incident INC-001 (docs/INCIDENTS.md): four shells and an input daemon outlived their session,
-  # two of them waiting on a process-name pattern their own command line contained. The guard of
-  # tools/harness/drive_guard.sh answers that, and this runs its 59 scenario cases. They are
-  # failure-path cases on purpose: a wait with no deadline is invisible on the run that works, so
-  # each case drives the guard into a state it must refuse and checks that it refuses. Three real
-  # defects were found by these cases and not by reading -- setsid splitting the recorded pid, a
-  # background child holding a command substitution's pipe open, and an EXIT trap inherited by a
-  # subshell that then killed what the subshell had just started.
-  # The decision register's two halves must agree. They did not: two new decisions were filed as
-  # D-027 and D-028 while those numbers already belonged to G-5 and to the J3-01..J3-11
-  # arbitrations, and nothing caught it because the summary table stopped at D-026 while the
-  # sections ran to D-036 -- so the table one reads to find the next free number was itself the
-  # thing that was wrong. This compares the halves, and scans every document for a citation of an
-  # identifier the register does not define.
+  # systemd is mocked here so this runs in the sandbox. The three things that cannot be mocked --
+  # real cgroup confinement, RuntimeMaxSec outliving the driving script, and a SIGTERM-ignoring
+  # process being reported rather than cleaned -- are in drive_guard_cgroup_test.sh, run on the
+  # owner's machine and recorded in docs/INCIDENTS.md.
+  drive-guard-selftest =
+    pkgs.runCommand "drive-guard-selftest"
+      { nativeBuildInputs = [ pkgs.coreutils pkgs.gnugrep pkgs.gnused ]; } ''
+        set -euo pipefail
+        mkdir -p "$out"
+        ${pkgs.bash}/bin/bash ${self}/tools/harness/drive_guard_test.sh > "$out/selftest.txt" 2>&1 \
+          || { cat "$out/selftest.txt"; exit 1; }
+        tail -n 2 "$out/selftest.txt"
+        grep -q "^27 passed, 0 failed$" "$out/selftest.txt" \
+          || { echo "the case count changed; update this check"; cat "$out/selftest.txt"; exit 1; }
+        for c in "sends no signal and walks no process tree" \
+                 "deletes nothing but its own registry" \
+                 "no weaker mode to fall back to" \
+                 "systemd refuses to create leaves the intention recorded" \
+                 "never becomes active is recorded as an unresolved intention" \
+                 "intention is written before systemd-run is called" \
+                 "deadline is handed to systemd" \
+                 "interruption during a session leaves its scope recorded" \
+                 "unrecognised state is unknown" \
+                 "never answers makes the state unknown" \
+                 "deactivating scope is active, not stopped" \
+                 "still holds tasks is active, not stopped" \
+                 "refused while anything is unresolved" \
+                 "recorded intention alone blocks" \
+                 "half-written file from an interrupted close" \
+                 "leaves nothing and says so" \
+                 "kept, reported, and blocks the next session" \
+                 "reported and never removed, whatever it holds" \
+                 "owner removed is not a finding" \
+                 "dangling symlink at a watched path" \
+                 "gives up when the scope it watches has stopped" \
+                 "expires with 124 when nothing arrives" \
+                 "launched or watched before a session is opened" \
+                 "injection is refused" \
+                 "name no function that exists nowhere"; do
+          grep -q "^ok   .*$c" "$out/selftest.txt" || { echo "case not run: $c"; exit 1; }
+        done
+        # The removed mechanisms may not return. Comments are stripped so the file may still
+        # explain what was withdrawn and why.
+        if ${pkgs.gnused}/bin/sed 's/#.*//' ${self}/tools/harness/drive_guard.sh \
+             | grep -qE 'kill |pgrep|setsid|ydotool'; then
+          echo "a withdrawn mechanism is back in the reduced harness"; exit 1
+        fi
+      '';
+
   decisions-audit = pkgs.runCommand "decisions-audit" { } ''
     set -euo pipefail
     mkdir -p "$out"
@@ -655,86 +691,6 @@ in
       > "$out/register.txt" 2>&1 || { cat "$out/register.txt"; exit 1; }
     tail -n 1 "$out/register.txt"
   '';
-
-  drive-guard-selftest =
-    pkgs.runCommand "drive-guard-selftest"
-      { nativeBuildInputs = [ pkgs.procps pkgs.coreutils pkgs.gnugrep pkgs.util-linux pkgs.python3 ]; } ''
-        set -euo pipefail
-        mkdir -p "$out"
-        ${pkgs.bash}/bin/bash ${self}/tools/harness/drive_guard_test.sh > "$out/selftest.txt" 2>&1 \
-          || { cat "$out/selftest.txt"; exit 1; }
-        tail -n 2 "$out/selftest.txt"
-        grep -q "^59 passed, 0 failed$" "$out/selftest.txt" \
-          || { echo "the case count changed; update this check"; cat "$out/selftest.txt"; exit 1; }
-        for c in "gives up with 124" \
-                 "does not kill it" \
-                 "takes its children with it" \
-                 "not orphaned" \
-                 "H6 no focus-gated injection" \
-                 "when the game it watches stops" \
-                 "matches the caller" \
-                 "no wait loop built on pgrep" \
-                 "no path re-enables global injection" \
-                 "setting the old variable changes nothing" \
-                 "reported as findings" \
-                 "before the registry is open" \
-                 "leaves nothing" \
-                 "H1 a reused pid is refused" \
-                 "H2 a reparented grandchild" \
-                 "H3 a predicate that blocks" \
-                 "H7 the guard claims no reserve" \
-                 "H7 each registry file writes as many fields" \
-                 "H8 a process with no recorded identity" \
-                 "H9 a group is signalled only while its leader" \
-                 "H10 a predicate that forks" \
-                 "H11 a cgroup unit is recorded on disk" \
-                 "H12 a survivor stays in the registry" \
-                 "H13 a new session is refused" \
-                 "H14 a required cgroup that cannot be created" \
-                 "does not disarm the traps" \
-                 "fails the spawn instead of reporting success" \
-                 "registered socket is removed at cleanup" \
-                 "label with a space or a slash is refused" \
-                 "leaves none of the processes it spawned" \
-                 "name no function the guard lacks" \
-                 "R1 a single signal is refused" \
-                 "R1 a group is refused when its leader" \
-                 "R1 no signal is sent outside the two signalling helpers" \
-                 "R1 in cgroup mode the owned scope is stopped" \
-                 "R2 a stopped scope is proven stopped" \
-                 "R2 an active scope keeps its entry" \
-                 "R2 an unverifiable scope keeps its entry" \
-                 "R2 a scope whose state cannot be read" \
-                 "R3 a path that is not a socket is refused" \
-                 "R3 a socket replaced since registration" \
-                 "R3 the registered socket itself is removed" \
-                 "R2 a unit that no longer exists counts as stopped" \
-                 "R1 each signalling helper verifies the identity before it signals" \
-                 "F1 a scope being deactivated is not reported as stopped" \
-                 "F1 an inactive scope whose cgroup still has tasks" \
-                 "F1 an unreadable or unrecognised state is unknown" \
-                 "F2 a gone process whose group still has members" \
-                 "F3 two spawns with the same label get different units" \
-                 "F9 a symbolic link to a socket is refused" \
-                 "F14 the half-written files of an interrupted cleanup" \
-                 "H1 a unit name that does not resolve" \
-                 "H2 a dead pid with an unresolved scope" \
-                 "M3 the unit name is unique even across" \
-                 "M4 in cgroup mode no process group is claimed" \
-                 "L6 a dangling symlink over a registered socket" \
-                 "D1 a spawn whose pid report is lost" \
-                 "D2 a post-mortem sweep does nothing once the root"; do
-          grep -q "^ok   .*$c" "$out/selftest.txt" || { echo "case not run: $c"; exit 1; }
-        done
-        # Restriction E stands in the code, not only in a document: nothing may start an input
-        # H5: the refusal is the absence of the mechanism, not a flag defaulted off. Comments are
-        # stripped so the guard may still explain what was withdrawn and why. The old variable name
-        # is checked for as well, since it was the backdoor.
-        if ${pkgs.gnused}/bin/sed 's/#.*//' ${self}/tools/harness/drive_guard.sh \
-             | grep -qE 'GUARD_ALLOW_YDOTOOL|ydotoold|ydotool'; then
-          echo "a path to global input injection is back in the guard"; exit 1
-        fi
-      '';
 
   milestone-selftest = pkgs.runCommand "milestone-selftest" { } ''
     set -euo pipefail

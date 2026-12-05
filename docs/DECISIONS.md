@@ -47,6 +47,7 @@
 | D-036 | Validation humaine G-8 : le premier chargement de match est franchi | **Acceptée (2026-12-03)** |
 | D-037 | Discipline de cycle de vie des processus du harnais, et retrait de l'injection globale de commandes | **Acceptée (2026-12-04) après INC-001** |
 | D-038 | Dispositif de pilotage : O-3 retenue (interface privée interne au processus), O-4 reportée, O-1 écartée, O-2 en repli | **Acceptée (2026-12-04) ; reprise des lancements soumise à validation** |
+| D-039 | Harnais de pilotage réduit : cycle de vie confié à systemd, aucun signal direct, aucune suppression, aucun repli | **Acceptée** (2026-12-05) après trois revues défavorables du harnais complet |
 
 ---
 
@@ -1440,3 +1441,48 @@ cours sur les valeurs non numériques.
 Écartée définitivement, elle cesse d'être une branche à maintenir : la bibliothèque de pilotage ne
 doit contenir aucun chemin vers un périphérique d'entrée global, et le harnais doit le vérifier
 plutôt que le documenter.
+
+## D-039 — Harnais de pilotage réduit : le cycle de vie confié à systemd
+
+**Acceptée** le 2026-12-05, sans attendre un quatrième refus de revue.
+
+### Pourquoi
+
+Trois revues indépendantes du harnais complet ont chacune trouvé au moins un chemin par lequel il
+rapportait une machine propre au-dessus d'un processus qu'il avait laissé tourner. Le dernier défaut
+trouvé avait été **créé** par la correction du précédent. La difficulté n'était pas une suite de
+maladresses : prouver dans un shell qu'un PID, un groupe de processus, une unité et un inode sont
+encore ceux qu'on a enregistrés demande des garanties qu'un script ne peut pas tenir.
+
+### Ce que le harnais fait désormais
+
+Quatre verbes : **créer**, **enregistrer**, **arrêter**, **constater**. Le cycle de vie appartient à
+systemd.
+
+Ce qu'il ne peut plus faire — par absence de code, non par consigne : envoyer un signal à un PID ou
+à un groupe de processus, parcourir des descendants pour les terminer, supprimer un fichier ou une
+socket, et se replier vers un confinement plus faible. Un contrôle du harnais le vérifie.
+
+### Les points qui rendent cela sûr
+
+| | |
+|---|---|
+| cgroup dédié **obligatoire** | sans gestionnaire de session utilisable, le lancement est **refusé** : il n'existe pas de mode plus faible |
+| identifiant unique de session | dans le nom de chaque unité |
+| **intention enregistrée avant** la création du scope | la fenêtre entre demander et savoir est la seule où ce shell peut mourir en laissant quelque chose ; une intention sans unité est un constat qu'une personne tranche |
+| délai porté par **systemd** | `RuntimeMaxSec` sur le scope. **Mesuré** : un scope lancé avec `RuntimeMaxSec=5` a été terminé par systemd alors que son script de pilotage avait été tué par `SIGKILL`, donc sans aucun gestionnaire de signal pour agir |
+| état inconnu | le registre est conservé, le défaut signalé, et la session suivante **refusée** |
+| sockets | jamais supprimées : celui qui les crée les retire, et le harnais ne fait que constater |
+
+### Ce que cela n'autorise pas
+
+Le premier essai réel reste conditionné à une revue indépendante favorable de cette architecture
+réduite et à la réussite des contrôles. Aucune navigation autonome prolongée. Le pilote O-3 n'est pas
+rouvert : il est conservé tel quel, et seul un défaut concret le ferait reprendre.
+
+### Ce qui est archivé, et non supprimé
+
+`tools/harness/archive/` conserve le harnais complet et sa suite. Les fiches d'incident renvoient à ce
+code ; l'effacer rendrait illisibles les réserves H8 à H14, HID-01 à HID-04, R1 à R3, F1 à F14 et
+D1 à D3. Les cas de régression portant sur des propriétés conservées ont été repris dans la nouvelle
+suite ; ceux portant uniquement sur les mécanismes retirés restent là-bas.
