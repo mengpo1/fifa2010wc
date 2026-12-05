@@ -246,6 +246,15 @@ llvmPackages_20.stdenv.mkDerivation {
     # 0048: the command processor records which buffer it is executing and the guest address of
     # each packet header, and asks the journal who reserved that room (D-025, J4-17; diagnostic).
     ../patches/rexglue-sdk/0048-join-the-packets-to-their-reservations.patch
+    # 0049: reading guest physical memory within its bounds -- the clip computed in 64 bits so no
+    # address can wrap it, the big endian word, the census that tells one repeated value from a
+    # spread, and a claim table keyed by **content** rather than by recency, because recency is what
+    # defeated the reservation journal (D-025, J4-18; 23 synthetic cases).
+    ../patches/rexglue-sdk/0049-the-physical-read.patch
+    # 0050: the command processor fingerprints what it actually emits and compares it with what the
+    # probe read from the source buffer, so the correspondence established is one of data and not
+    # of shape or of address (D-025, J4-18; diagnostic).
+    ../patches/rexglue-sdk/0050-compare-the-data-not-the-shape.patch
   ];
 
   nativeBuildInputs = [

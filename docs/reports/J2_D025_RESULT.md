@@ -5138,16 +5138,32 @@ Sur **109 formes de paquets** relevées, le premier mot non numérique de chacun
 
 **Et rien d'autre.** Deux valeurs sur 109 formes.
 
-C'est le NaN silencieux canonique, dans ses deux signes. Ce n'est pas de la mémoire non initialisée,
-qui donnerait des motifs variés ; ce n'est pas de la donnée entière empaquetée, qui donnerait des
-mantisses variées ; ce n'est pas un échange d'octets, qui donnerait des exposants variés. C'est ce
-qu'une opération flottante indéfinie produit — 0/0, ∞−∞, racine d'un négatif — et ce qu'une
-multiplication ou une négation propage ensuite en conservant le signe.
+C'est le motif du NaN silencieux canonique, dans ses deux signes.
 
-**Cela répond à votre consigne.** Vous interdisiez d'assimiler un motif binaire à un flottant sans
-preuve de son interprétation. L'exclusivité du NaN canonique **est** cette preuve : les valeurs sont
-des flottants, et elles sont le résultat d'un calcul flottant devenu indéfini. Les constats sur les
-NaN passent du niveau 1 — un motif compatible — au niveau 2.
+**Rectification, sur réserve du porteur (J4-18, mandat A).** J'avais écrit que cette exclusivité
+prouvait une origine arithmétique et faisait passer les constats au niveau 2. **Je retire cela.** La
+mesure porte sur le **premier** mot non fini de chaque forme, un échantillon de 109 valeurs, et un
+motif — même exclusif — ne dit rien de la manière dont il est né. Les trois niveaux restent
+distincts et le constat reste au **niveau 1** :
+
+| Niveau | Ce que c'est | Où en est la mesure |
+|---|---|---|
+| 1 | un motif binaire compatible avec un NaN | **établi** |
+| 2 | une valeur effectivement interprétée comme flottant | **non établi** : rien n'observe une lecture de ces constantes par un calcul flottant |
+| 3 | une valeur produite par une opération flottante indéfinie | **non établi** |
+
+Et quatre origines qu'il ne faut pas écarter, aucune n'exigeant qu'un calcul ait divergé :
+
+- une **initialisation volontaire** au NaN canonique, par exemple pour marquer un emplacement non
+  renseigné — c'est une pratique courante et elle produirait exactement cette exclusivité ;
+- une **propagation** depuis une seule valeur invalide, le NaN canonique étant ce que la plupart des
+  opérations rendent dès qu'une entrée est un NaN ;
+- une **réutilisation de données déjà contaminées**, recopiées sans calcul ;
+- une **erreur de recompilation** du code invité, dans la traduction d'une opération PPC.
+
+L'exclusivité du motif est un **indice fort** que les valeurs partagent une seule origine, et rien
+de plus. Ce qui la départagera est la mesure des tampons sources et la recherche de la première
+apparition du motif, pas le motif lui-même.
 
 Et la frontière, lue sur les compteurs par région de 32 constantes, en une seconde de match :
 
@@ -5185,24 +5201,35 @@ une propriété de la constante de destination, pas de la position dans le paque
 du §59 étaient l'artefact de paquets qui se terminent à c123.
 
 Et au-dessus de c64, le régime change : la bande part de la base du paquet et court jusqu'à sa fin,
-avec 98 % des paquets et 98 % des mots touchés. Treize longueurs différentes depuis c64 — 32, 48,
-64, 80, 96, 112, 144, 160, 176, 224, 240, 304, 432, 608 registres — toutes intégralement non
-numériques dès le premier mot.
+avec 98 % des paquets et 98 % des mots touchés.
+
+**Rectification (J4-18, mandat A).** J'avais annoncé « treize longueurs » et en avais listé quatorze,
+et la liste elle-même était incomplète. Le compte mesuré depuis la base `0x4100` = c64 est de
+**trente-et-une** longueurs distinctes :
+
+```
+16  32  48  64  80  96 112 128 144 160 176 192 208 224 240 256
+272 288 304 336 368 384 400 416 432 448 496 560 592 608 624
+```
+
+toutes intégralement non numériques dès le premier mot.
 
 ### 65.4 Ce que cela fait à l'hypothèse du dépassement de tampon
 
-Elle s'affaiblit nettement, sans être réfutée. Une lecture au-delà de la fin des données
-initialisées rapporte ce qui se trouve là : des motifs variés. Ici il n'y a **que** le NaN canonique,
-dans ses deux signes. Pour survivre, l'hypothèse doit désormais affirmer que la zone dépassée ne
-contient elle-même que du NaN canonique — une affirmation bien plus forte et plus spécifique que
-« au-delà des données ».
+Elle s'affaiblit, sans être réfutée, et pour une raison plus solide que le motif.
 
-La lecture que la mesure soutient est l'autre : **un calcul flottant en amont produit du NaN, et le
-téléversement des constantes le transporte fidèlement.** Les 160 constantes c64 à c223 ne sont pas
-« déclarées plus longues que disponibles » : tout ce qui y est écrit est déjà indéfini.
+Ce que la mesure établit contre elle est **structurel** : la contamination est indexée par la
+constante de destination et non par la position dans le paquet (§65.3). Un dépassement de longueur
+produit des mots invalides **à la fin de ce qui est lu**, donc à une position liée au paquet. Neuf
+géométries différentes qui donnent toutes `c121..c123` ne sont pas cela.
 
-Je ne nomme pas ce calcul. Rien dans cet essai ne l'observe, et le §64.2 l'avait annoncé : le
-producteur des données n'est pas instrumenté.
+Sur le motif, en revanche, je ne conclus rien : une zone dépassée pourrait parfaitement contenir du
+NaN canonique, précisément si cette zone est initialisée ainsi. L'argument « des motifs variés »
+que j'avais avancé supposait ce qu'il fallait démontrer.
+
+Quant à l'amont, je ne nomme aucun calcul. Rien dans cet essai n'observe la production des valeurs,
+et le §64.2 l'avait annoncé : le producteur des données n'est pas instrumenté. Dire « un calcul
+produit du NaN » serait choisir l'une des quatre origines du §65.2 sans mesure.
 
 ### 65.5 Une correction au §63
 
@@ -5216,3 +5243,104 @@ l'exécution mesurée ce jour-là ; elle ne permet pas de conclure que `sub_8273
 la route propre. Le §63 disait « dans les conditions mesurées » : cette réserve était nécessaire et
 elle vient de servir. `sub_827399C0` redevient un candidat pour la route A, et il fait partie des
 quatorze sites de réservation sans avoir réservé une seule fois ici — ce qui est en soi à expliquer.
+
+## 66. La lecture physique : six vérifications préalables, lues dans le code et non supposées
+
+Mandat J4-18, point B. Les tampons sources de `sub_827399C0` sont dans la fenêtre physique, que la
+traduction virtuelle refuse (§62). Voici la convention de `GetPhysicalForRead` et de ce qu'elle
+appelle, **lue** et non devinée.
+
+### 66.1 La convention d'adressage
+
+```cpp
+// src/gpu/xenos/physical_memory.h
+inline constexpr u32 kPhysicalAddressMask = 0x1FFFFFFF;
+
+template <typename T = u8>
+const T* GetPhysicalForRead(IPhysicalMemory& memory, u32 address, u32 length) {
+  auto span = memory.GetReadOnlyPhysicalSpan({address & kPhysicalAddressMask, length});
+  return span ? reinterpret_cast<const T*>(span->data()) : nullptr;
+}
+
+// include/rex/kernel/heap.h — ce que la traduction fait réellement
+template <typename T = u8*>
+T TranslatePhysical(u32 guest_address) const {
+  return reinterpret_cast<T>(physical_membase_ + (guest_address & 0x1FFFFFFF));
+}
+```
+
+L'adresse est **masquée par la traduction elle-même**. La sonde n'a donc pas à masquer avant
+d'appeler, et le masque de `CanonicalPhysical` du §64 est exactement celui du SDK.
+
+### 66.2 La traduction des alias physiques
+
+Les cinq régions `0x00000000`, `0x80000000`, `0xA0000000`, `0xC0000000` et `0xE0000000` résolvent au
+même octet par le masque de 29 bits. C'est la propriété que l'essai a mesurée sans que je l'aie
+voulu : les réservations sortaient en fenêtre `0xA0000000` (`windows noted 0x20`) et les paquets en
+fenêtre 0 (`windows looked up 0x01`). Un cas de test vérifie que les cinq fenêtres se tronquent
+identiquement.
+
+### 66.3 Les limites des plages accessibles
+
+```cpp
+// src/kernel/title_context.cpp
+constexpr u64 kPhysicalSize = 0x20000000;
+bool InPhysical(u64 address, u64 length) { return address + length <= kPhysicalSize; }
+```
+
+**Une plage qui dépasse est refusée en entier, pas tronquée.** Un tampon près du haut de la mémoire
+se lirait donc comme « indisponible » plutôt que « partiellement disponible » — une mesure nulle
+causée par l'instrument, encore. `ClipPhysicalWords` tronque d'abord, et un cas de test compare les
+deux comportements.
+
+### 66.4 Les risques de débordement arithmétique
+
+Les paramètres d'`InPhysical` sont des **u64**. La somme `adresse + longueur` est donc élargie avant
+d'être calculée et ne peut pas boucler, quelles que soient les valeurs. C'est une propriété de la
+signature et non des valeurs rencontrées. `ClipPhysicalWords` calcule en 64 bits pour la même
+raison, et trois cas de test emploient les valeurs qui boucleraient en 32 bits —
+`ClipPhysicalWords(0xFFFFFFFC, 0xFFFFFFFF)` rend 1 et non une plage immense.
+
+### 66.5 L'ordre des octets
+
+La documentation de `TranslatePhysical` le dit : *« The contents are big endian. »* `ReadWord` est
+le seul endroit où l'échange a lieu, donc il est testé une fois au lieu d'être réécrit à chaque
+usage. Le cas négatif vérifie que `3F 80 00 00` donne bien `0x3F800000` et **pas** `0x0000803F`, qui
+serait un dénormal et non la valeur un.
+
+### 66.6 Les lectures traversant plusieurs pages
+
+La mémoire physique est **plate et contiguë** : un seul `physical_membase_` plus un décalage sur
+512 Mio. Une lecture qui franchit une frontière de page est donc une plage contiguë d'octets hôtes,
+contrairement au chemin virtuel qui répond page par page — c'est précisément ce qui avait forcé la
+sonde du §62 à vérifier chaque page.
+
+**Et c'est là qu'il faut s'arrêter.** Une plage contiguë dans la projection hôte ne dit rien sur
+l'allocation : elle peut parfaitement traverser la fin d'une allocation et le début d'une autre.
+
+### 66.7 La limite que rien ne lève
+
+> *« Guest physical memory. Each call fails only for a range outside the 512 MiB of physical memory.
+> **It does not check mapping or protection.** »* — `IPhysicalMemory`, `include/rex/guest.h`
+
+L'interface le dit elle-même. Une adresse lisible physiquement peut être non mappée du point de vue
+du titre. Donc **chaque source est rapportée deux fois** : ce que la lecture physique a trouvé, et
+si la même adresse est lisible par le chemin virtuel. Les deux ne sont jamais fusionnées en une
+seule affirmation, et aucune borne calculée ici n'est présentée comme la borne d'une allocation.
+
+### 66.8 Ce que la mesure établira, et ce qu'elle n'établira pas
+
+La correspondance sera établie **par le contenu** : la sonde empreinte les mots lus dans le tampon,
+le processeur de commandes empreinte les mots qu'il émet réellement, et les deux sont comparées. Une
+concordance signifie que cette suite exacte de mots, dans cet ordre, vient de ce tampon. Une
+concordance de forme ou d'adresse ne peut pas dire cela — le §62 l'a appris à mes dépens.
+
+La table est indexée **par contenu et non par récence**. Mon premier jet gardait les huit dernières
+réclamations par forme : cela aurait échoué exactement comme le journal des réservations du §65.1,
+la sonde publiant environ dix-sept mille fois par seconde. Garder le récent en espérant que le
+consommateur ne soit pas loin derrière est l'erreur, pas la profondeur.
+
+Ce que la mesure n'établira pas : l'origine des valeurs. Même des tampons sources intégralement
+remplis de NaN canonique laisseraient ouvertes les quatre lectures du §65.2 — initialisation
+volontaire, propagation, réutilisation de données contaminées, erreur de recompilation. L'étape
+suivante, conditionnelle et bornée, est d'identifier les écritures **vers** ces tampons.

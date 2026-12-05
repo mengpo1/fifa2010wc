@@ -49,6 +49,7 @@
 | D-038 | Dispositif de pilotage : O-3 retenue (interface privée interne au processus), O-4 reportée, O-1 écartée, O-2 en repli | **Acceptée (2026-12-04) ; reprise des lancements soumise à validation** |
 | D-039 | Harnais de pilotage réduit : cycle de vie confié à systemd, aucun signal direct, aucune suppression, aucun repli | **Acceptée** (2026-12-05) après trois revues défavorables du harnais complet |
 | D-040 | Identification dynamique des émetteurs de la route A : jointure mesurée entre un paquet et le site qui a réservé sa place ; route B dépriorisée | **Acceptée** (2026-12-05) sur la piste 1 soumise au porteur |
+| D-041 | Remontée vers le producteur : recherche générale des émetteurs suspendue, priorité à l'inspection physique des tampons sources de `sub_827399C0` | **Acceptée** (2026-12-05) après l'échec mesuré de la jointure du §65 |
 
 ---
 
@@ -1525,3 +1526,34 @@ Aucun nouveau chantier de navigation automatisée. Aucune correction spéculativ
 tampon. Aucune présomption de dépassement de tampon, d'erreur de calcul vectoriel ni de corruption
 des transformations du squelette : le mandat l'interdit explicitement, et la mesure est là pour
 trancher.
+
+## D-041 — Remontée vers le producteur des constantes invalides
+
+**Décidée le 2026-12-05 par le porteur**, après l'essai du §65.
+
+### Ce qui la motive
+
+La jointure de D-040 n'a produit **aucune attribution**. Les trois causes sont mesurées (§65.1) :
+le journal gardait 0,24 seconde d'historique pour 8 500 réservations par seconde, la fonction
+instrumentée n'est pas l'allocateur du flux de constantes — 99 % de son trafic est un chargement de
+shader par dessin — et les correspondances d'adresse restantes sont fortuites.
+
+Savoir quelle fonction écrit le paquet n'explique plus rien : le paquet transporte ce qu'il reçoit.
+
+### Ce qui est décidé
+
+| | |
+|---|---|
+| Recherche générale des émetteurs | **suspendue** |
+| Priorité | inspection des tampons sources de `sub_827399C0` par le chemin physique |
+| Niveau de preuve | le passage au niveau 2 du §65.2 est **retiré** ; les trois niveaux restent distincts et quatre origines restent ouvertes — initialisation volontaire, propagation, réutilisation de données contaminées, erreur de recompilation |
+| Correspondance | établie **par le contenu** et non par la forme ni par l'adresse |
+| Identification des écrivains | **conditionnelle** : seulement si les sources sont contaminées *et* la correspondance démontrée, et bornée — pas de surveillance exhaustive de la mémoire |
+| Allocateur, `vector_math = exact` | restent reportés |
+
+### Ce que cela n'autorise pas
+
+Aucune correction spéculative. Aucun remplacement des NaN par zéro ni par une matrice identité.
+Un seul essai réel après confirmation de disponibilité : dix minutes, cgroup obligatoire, O-3
+désactivé, navigation manuelle du porteur, 120 secondes de collecte après son signalement explicite
+du coup d'envoi.
