@@ -692,5 +692,76 @@ run "F14 the half-written files of an interrupted cleanup also block a new sessi
   guard_begin "$dir" >/dev/null || exit 1
   guard_end'
 
+# --- the second review's reproductions, now cases ---------------------------------------------
+run "H1 a unit name that does not resolve cannot make a dead pid with a live group look clean" '
+  guard_begin "'"$WORK"'/h1" >/dev/null
+  guard_spawn orphanmaker - bash -c "sleep 240 & echo \$! > '"$WORK"'/h1/gc.pid; exit 0" >/dev/null || exit 1
+  pid="$GUARD_LAST_PID"; pgid=$(awk "{print \$4}" "$GUARD_PROCS" | tail -1)
+  for _ in $(seq 1 10); do [ -s "'"$WORK"'/h1/gc.pid" ] && break; sleep 1; done
+  grand=$(cat "'"$WORK"'/h1/gc.pid" 2>/dev/null || echo "")
+  [ -n "$grand" ] || exit 1
+  for _ in $(seq 1 5); do guard_alive "$pid" || break; sleep 1; done
+  guard_alive "$pid" && exit 1
+  # A unit that never resolved reads as stopped. That used to send guard_kill down a branch with no
+  # group check at all, so it returned 0 and the cleanup printed "no leftovers" over the survivor.
+  guard_kill "$pid" 2 "unknown" "$pgid" "a-unit-that-never-existed.scope"; rc=$?
+  [ "$rc" -eq 2 ] || { echo "rc=$rc"; exit 1; }
+  kill -KILL "$grand" 2>/dev/null
+  guard_resolve >/dev/null'
+
+run "H2 a dead pid with an unresolved scope is not declared clean" '
+  export MOCKDIR="'"$WORK"'/h2"; mkdir -p "$MOCKDIR"
+  echo active > "$MOCKDIR/state"; echo 1 > "$MOCKDIR/tasks"
+  PATH="'"$WORK"'/mock/bin:$PATH"
+  guard_begin "'"$WORK"'/h2" >/dev/null
+  GUARD_SCOPE_STOP_WAIT=2
+  # The process is long gone; the scope is not demonstrably stopped. The dead-pid path used to
+  # return 0 without ever re-reading the scope, which is the one path that claims clean.
+  guard_kill 999999999 2 unknown unknown "wc2010-drive-test.scope"; rc=$?
+  [ "$rc" -eq 1 ] || { echo "rc=$rc"; exit 1; }
+  guard_resolve >/dev/null'
+
+run "M3 the unit name is unique even across a command substitution" '
+  export MOCKDIR="'"$WORK"'/m3"; mkdir -p "$MOCKDIR"
+  echo stopped > "$MOCKDIR/state"
+  PATH="'"$WORK"'/mock/bin:$PATH"
+  GUARD_SCOPE=require
+  guard_begin "'"$WORK"'/m3" >/dev/null
+  first=$(guard_spawn worker - sleep 60) || exit 1
+  second=$(guard_spawn worker - sleep 60) || exit 1
+  # Two units, and the uniqueness must not come from a counter the subshell loses: it comes from the
+  # work directory name, which mktemp already made unique on disk.
+  [ "$(sort -u "$GUARD_SCOPES" | wc -l)" = "2" ] || exit 1
+  guard_alive "$first" && guard_alive "$second" || exit 1
+  guard__signal "$first" "$(guard__identity "$first")" KILL
+  guard__signal "$second" "$(guard__identity "$second")" KILL
+  guard_resolve >/dev/null'
+
+run "M4 in cgroup mode no process group is claimed, since none was created" '
+  export MOCKDIR="'"$WORK"'/m4"; mkdir -p "$MOCKDIR"
+  echo stopped > "$MOCKDIR/state"
+  PATH="'"$WORK"'/mock/bin:$PATH"
+  GUARD_SCOPE=require
+  guard_begin "'"$WORK"'/m4" >/dev/null
+  pid=$(guard_spawn worker - sleep 60) || exit 1
+  pgid=$(awk "{print \$4}" "$GUARD_PROCS" | tail -1)
+  # Writing the pid here made guard__signal_group pass its ownership test on an invented value.
+  [ "$pgid" = "unknown" ] || { echo "pgid=$pgid"; exit 1; }
+  guard__signal "$pid" "$(guard__identity "$pid")" KILL
+  guard_resolve >/dev/null'
+
+run "L6 a dangling symlink over a registered socket is reported, not forgotten" '
+  guard_begin "'"$WORK"'/l6" >/dev/null
+  sock="'"$WORK"'/l6/drive.sock"
+  python3 -c "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])" "$sock"
+  guard_register_socket drive "$sock" || exit 1
+  rm -f "$sock"; ln -s "'"$WORK"'/l6/nowhere" "$sock"
+  # `-e` is false for a dangling link, so the entry used to be dropped with no finding at all.
+  guard_cleanup && exit 1
+  grep -q "no longer the registered inode" "$GUARD_UNRESOLVED" || exit 1
+  ! guard_report_leftovers "'"$WORK"'/l6/none-*" >/dev/null || exit 1
+  rm -f "$sock"
+  guard_resolve >/dev/null'
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

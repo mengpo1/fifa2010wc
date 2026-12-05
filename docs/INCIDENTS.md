@@ -269,7 +269,7 @@ Distingué des réserves de la revue, pour que l'origine de chaque exigence rest
 
 ### 14. Levée documentée de R1 à R3
 
-Préalable à l'essai réel autorisé au point D du mandat du 2026-12-05. **44 cas** de harnais, **9** de
+Préalable à l'essai réel autorisé au point D du mandat du 2026-12-05. Les chiffres de cette section ont été dépassés deux fois ; ils sont au §17.
 confinement réel, CI verte.
 
 #### R1 — vérifier l'identité avant **chaque** signal, et préférer l'arrêt du scope possédé
@@ -307,19 +307,27 @@ que H8 et H9 montraient absente. Les signaux ne sont plus que le repli du mode s
 entrée. Les deux autres la **conservent**, avec la raison écrite dans `guard.unresolved`, et la
 clause 8 refuse alors d'ouvrir la session suivante.
 
-Un point a été établi **par la mesure et non par supposition** : `systemctl --user is-active` rend
-**4** pour une unité inexistante, et un scope transitoire lancé avec `--collect` est ramassé dès son
-arrêt. Le 4 est donc la réponse *normale* après un nettoyage réussi. L'avoir d'abord traité comme
-invérifiable faisait échouer **tous** les nettoyages réels — le test de confinement l'a montré
-immédiatement. Le 4 est une réponse définie (« pas d'unité »), pas une incapacité à répondre : une
-unité qui n'existe pas ne peut pas tourner.
+Un point a été établi **par la mesure et non par supposition**, puis corrigé une seconde fois.
+`is-active` n'est **plus consulté du tout** : il rend **3** pour un scope en état `deactivating`,
+c'est-à-dire un arrêt encore en cours avec des processus vivants dans le cgroup, et le lire comme un
+arrêt prouvé déclarait propre un scope qui ne l'était pas. Le garde lit désormais l'état **par son
+nom**, et compte ce qui reste dedans :
 
-| Code | Lecture |
+| Ce que le garde lit | Conclusion |
 |---|---|
-| 0 | `active` |
-| 3 | `stopped` |
-| 4 | `stopped` — pas d'unité, donc rien ne tourne |
-| 124 ou autre | `unknown` — l'état n'est pas établi |
+| `ActiveState` = `active`, `activating`, `deactivating`, `reloading` | `active` — rien n'est prouvé arrêté |
+| `ActiveState` = `inactive` ou `failed`, **et** `TasksCurrent` vide ou nul | `stopped` |
+| `ActiveState` = `inactive`, **mais** `TasksCurrent` > 0 | `active` — inactif ne suffit pas |
+| la commande échoue, expire, ou répond autre chose | `unknown` — l'état n'est pas établi |
+
+Et `guard__stop_scope` **attend la fin** de l'arrêt, borné par `GUARD_SCOPE_STOP_WAIT` : la borne
+précédente portait sur le client `systemctl`, non sur le travail de systemd, dont le
+`TimeoutStopSec` est de 90 s sur cette machine — la tuer n'arrêtait rien, elle aveuglait le garde.
+
+Une réserve d'exploitation en découle, mesurée : un titre qui ignore `SIGTERM` terminera **toujours**
+la session avec une entrée de scope conservée et un `guard_resolve` manuel à faire, puisque 45 s de
+patience sont inférieures aux 90 s de systemd. C'est le comportement voulu — mieux vaut une entrée à
+résoudre qu'un nettoyage faussement déclaré.
 
 #### R3 — ne jamais supprimer ce dont la propriété et l'identité ne sont pas établies
 
@@ -383,3 +391,51 @@ le garde ne déclare pas le nettoyage réussi, conserve l'entrée, la nomme dans
 d'ouvrir une session par-dessus, puis réussit une fois l'arrêt terminé.
 
 **L'essai attend une seconde revue ciblée**, comme le point D l'exige.
+
+### 18. La seconde revue ciblée : R3 levée, R1 et R2 non. Sept corrections de plus
+
+Verdict du 2026-12-05 : **R3 levée**, **R1 non levée de peu**, **R2 non levée**. La revue
+recommandait de ne pas lancer l'essai. **Il ne l'a pas été.**
+
+Deux de ses défauts finissaient encore par imprimer « aucun résidu » au-dessus d'un processus vivant,
+par un chemin différent du premier tour.
+
+| | Défaut | Correction |
+|---|---|---|
+| **H1** | la branche `stopped` de `guard_kill` **réintroduisait F2 à l'identique** : le contrôle du groupe d'un PID mort était dans l'*autre* branche. Et un nom d'unité qui ne résout pas lit `stopped`, donc un sixième champ tronqué, un nom sans suffixe `.scope` ou une unité jamais créée y menaient | `guard_kill` n'a plus qu'**un seul verdict**, `guard__kill_verdict`, par lequel tous les chemins passent. Aucune branche ne peut sauter le contrôle du groupe ni la relecture du scope |
+| **H2** | les sorties anticipées du PID mort contournaient la relecture du scope — la seule sortie qui **déclare propre** était la seule qui ne revérifiait rien | idem : un verdict unique |
+| **M3** | `GUARD_SPAWN_SEQ` s'incrémente **dans** le sous-shell de `pid=$(guard_spawn …)` et y meurt : deux allumages de même étiquette portaient tous deux `-1-`, et l'unicité ne tenait qu'à 15 bits de `$RANDOM`. Mon commentaire « unique par allumage » était **faux** | le nom vient du suffixe `mktemp` du dossier de travail, déjà unique et **sur disque** |
+| **M4** | la branche cgroup n'emploie **pas** `setsid`, et j'y enregistrais quand même le PID comme identifiant de groupe. Le test d'appartenance de `guard__signal_group` — celui censé prouver que le groupe est à nous — passait donc sur une valeur **inventée par le garde**, et tout signal de groupe visait un identifiant inexistant | en mode cgroup le groupe est honnêtement `unknown` : le scope **est** le mécanisme |
+| **M5** | un **nom** d'unité était traité comme une **identité** : rien n'enregistrait qu'elle eût jamais existé | le scope n'est enregistré qu'une fois l'enveloppe ayant rapporté son PID, ce qui prouve qu'elle a tourné dedans ; et le chemin d'échec n'arrête une unité que s'il la **voit** exister |
+| **L6** | un lien symbolique mort sur une socket enregistrée : `-e` est faux pour lui, donc l'entrée était abandonnée **sans aucun signalement** | `-e` ou `-h`, dans les deux lecteurs ; et le rapport la classe en **constat**, non en remarque, pour s'accorder avec le nettoyage qui conserve l'entrée |
+| **L7** | `guard__capture_bounded` rendait 1 et non 124 à expiration, contre la clause 3 du fichier | 124, et les fichiers `capture.*` bloquent une session comme les autres résidus |
+
+Le dernier `kill` direct a disparu lui aussi. Il ne servait qu'au cas d'une identité illisible — or
+une identité illisible signifie qu'il n'y a plus d'entrée dans `/proc`, donc que le processus est
+**déjà parti** et que `wait` rend aussitôt. Tuer sur une identité illisible, c'était tuer un PID
+peut-être recyclé, qui est tout le danger.
+
+### 19. Cassures de contrôle, faites par moi cette fois
+
+Trois tests de mes propres cas ont été vérifiés en **cassant le code** et en observant l'échec, parce
+que la revue a dû me le démontrer deux fois :
+
+| Cassure | Cas qui échouent |
+|---|---|
+| rendre au verdict sa forme à branches | **F2**, **H1**, **H2** |
+| renommer l'unité depuis la seule étiquette | **F3**, **M3** |
+| réclamer le PID comme groupe en mode cgroup | **M4** |
+
+Et le garde restauré repasse les 57 cas. Un cas qui ne peut pas échouer ne prouve rien, et je ne le
+sais plus seulement par principe.
+
+### 20. État, et la réserve d'exploitation qui subsiste
+
+**57 cas** de harnais, **18** de confinement réel, CI verte.
+
+Une limite mesurée, assumée, et qui n'est pas un défaut : le `TimeoutStopSec` d'un scope transitoire
+vaut 90 s, contre 45 s de patience du garde. Un titre qui ignore `SIGTERM` terminera donc **toujours**
+la session avec une entrée de scope conservée et un `guard_resolve` à faire à la main. C'est le choix
+voulu : mieux vaut une entrée à résoudre qu'un nettoyage faussement déclaré.
+
+**L'essai attend une troisième revue ciblée.**
