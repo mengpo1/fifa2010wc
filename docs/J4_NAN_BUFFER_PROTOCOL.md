@@ -104,3 +104,34 @@ l'hypothèse, sans quoi il ne la teste pas.
 Aucune correction spéculative du nombre de constantes, même si la mesure montrait un dépassement :
 l'écrire à la main masquerait le producteur au lieu de l'identifier, et c'est la consigne du porteur.
 Aucune régénération du code invité. Aucune modification des données originales.
+
+## 7. L'instrument, préparé
+
+`src/gpu/xenos/descriptor_watch.h`, correctif 0044, **15 cas synthétiques**. Aucune entrée-sortie :
+il ne lit pas de mémoire, ne détient aucun pointeur vers l'invité, et ne peut donc pas être ce qui
+faute. La sonde qui parcourra la vraie table lui passe des valeurs déjà décodées.
+
+Les quatre consignes du porteur sont **imposées par la forme du code**, non confiées à la mémoire :
+
+| Consigne | Comment elle est tenue |
+|---|---|
+| vérifier les bornes **avant** toute lecture | l'appelant doit présenter une étendue lisible explicite ; `ClipToReadable` dit combien de mots il peut prendre, et sans borne la réponse est **zéro**. Aucun chemin ne lit d'abord |
+| ne pas assimiler le premier NaN à la fin des données initialisées | le champ s'appelle `first_non_finite_word`, et il n'existe **aucun** champ nommé pour une longueur de données initialisées : cette longueur n'est pas observable, et un nom ne doit pas la suggérer |
+| ne pas assimiler une page à une allocation | `BoundOrigin` voyage avec la mesure — `kAllocation`, `kNextRecord`, `kPage`, `kUnknown` — et `IsExactBound` n'est vrai que pour la première. Une borne déduite d'une page ne peut pas être relue plus tard comme l'étendue d'une allocation |
+| corréler avec les paquets réellement émis | `packet_header()` reconstruit l'en-tête que l'émetteur écrirait, qui est exactement la clé des formes de `PacketShapeTally`. Les deux mesures se **joignent** au lieu d'être supposées concordantes |
+
+Les distinctions demandées sont des champs séparés : indice, nombre déclaré, décalage de source,
+étendue lisible **et son origine**, mots effectivement classés, motifs par forme, premier motif non
+fini et son décalage, et si la série non finie court jusqu'à la fin de ce qui a été lu.
+
+Un cas vérifie aussi qu'un nombre de `65535` registres est traité sans broncher : le §61 a établi que
+le champ est un `u16` et que rien ne le contraint à cet endroit. Cela fait 16 383,75 constantes — pas
+même un nombre entier — ce qui mérite d'être remarqué si la mesure le rencontre, plutôt qu'écarté
+comme impossible.
+
+La table retient 64 enregistrements et **compte ce qu'elle laisse** : deux tables précédentes ont
+saturé, à 24 puis à 128 formes, et une borne qui cache ce qu'elle écarte transforme une fraction en
+apparence de totalité.
+
+**Il reste la sonde invitée**, qui parcourra la table et appellera ceci. Elle demande une exécution,
+donc votre validation.
