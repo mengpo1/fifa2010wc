@@ -286,9 +286,16 @@ Tout signal passe désormais par l'une de deux fonctions, et les deux revérifie
 | `guard__signal_group` | le `pgid` **est** le PID du chef, et ce chef est vivant et vérifié |
 | `guard__signal_descendants` | l'identité de chaque descendant est lue à sa découverte et revérifiée au signal |
 
-Un cas statique vérifie qu'aucun `kill` ne subsiste hors de ce chemin. Il en reste **un**, et il est
-justifié : le prédicat borné est l'enfant direct de ce shell et nous le retenons par `wait`, donc son
-PID ne peut pas être recyclé sous nous ; ses descendants, eux, passent par le chemin vérifié.
+Deux cas le vérifient, et le second a été ajouté parce que le premier n'avait pas de dents : il
+contrôlait l'**orthographe** de `kill`, si bien qu'en supprimant la vérification des deux fonctions
+il passait encore. Le second extrait le corps de chaque fonction et vérifie que le contrôle
+**précède** le signal.
+
+Il ne reste **aucun** `kill` direct. La justification que j'avais écrite pour le dernier — « l'enfant
+direct retenu par `wait` ne peut pas voir son PID recyclé » — était **fausse** : bash moissonne ses
+enfants d'arrière-plan dans son gestionnaire de `SIGCHLD`, donc le noyau libère le PID à la
+moisson et non au `wait`. La revue l'a démontré. Ce dernier signal passe désormais aussi par le
+chemin vérifié.
 
 Et en mode cgroup, `guard_kill` **arrête le scope possédé d'abord**. Arrêter une unité ne demande
 aucune preuve qu'un PID ou un `pgid` soit encore celui qui a été enregistré — précisément la preuve
@@ -325,5 +332,54 @@ est **laissé intact** et signalé, et l'entrée est conservée. Un cas le véri
 socket par un fichier au contenu connu, qui doit encore s'y trouver, par son contenu, après le
 nettoyage.
 
-C'est la règle que le pilote HID applique déjà de son côté depuis HID-03 et HID-04 ; elle vaut
-maintenant aussi pour le harnais Bash, qui en était dispensé sans raison.
+C'est la règle que le pilote HID applique de son côté depuis HID-03 et HID-04. Le harnais Bash en
+était dispensé sans raison ; il l'applique maintenant **en partie**, et la différence est dite :
+`[ -h ]` refuse un lien symbolique, mais il n'y a **pas** de sonde de vivacité comme le `connect()`
+du pilote, et `rm -f` reste séparé du `stat` qui l'autorise, donc une réutilisation d'inode entre les
+deux resterait indétectable. Je n'ai pas su la reproduire ici — tmpfs et btrfs allouent les numéros
+d'inode de façon monotone — mais sur ext4 le cas est réel, et un shell ne peut pas supprimer par
+descripteur.
+
+### 15. La revue ciblée de R1 à R3 : défavorable, et ce qu'elle a trouvé
+
+Verdict de la revue indépendante du 2026-12-05 : **R1, R2 et R3 ne sont pas levées**. Elle
+recommandait de ne pas tenir le §14 pour une autorisation d'essai avant correction de trois défauts
+graves. **L'essai n'a pas été lancé.**
+
+Deux de ces trois défauts finissaient par faire imprimer « aucun résidu » au-dessus d'un processus
+laissé vivant, c'est-à-dire INC-001 reproduit par l'outil écrit pour l'empêcher.
+
+| | Défaut | Correction |
+|---|---|---|
+| **F1** | `is-active` rend **3 pour un scope en état `deactivating`** — un arrêt encore en cours, processus vivants dans le cgroup. Lu comme un arrêt prouvé. Et la borne de 15 s sur le client `systemctl` ne borne pas le travail de systemd, dont le `TimeoutStopSec` est de 90 s : la tuer n'arrête rien, elle **aveugle** le garde | `is-active` n'est plus consulté. `show -p ActiveState` donne l'état **par son nom**, et `TasksCurrent` compte ce qui reste dans le cgroup. « Arrêté » signifie désormais *inactif **et** rien dedans*. `guard__stop_scope` **attend la fin** de l'arrêt, borné |
+| **F2** | `guard_kill` rendait 0 au premier contrôle de vivacité, avant tout travail de groupe. Dans la forme même de H2 — le chef sort, un descendant reste dans son groupe — rien n'était signalé et le registre était vidé | un PID disparu dont le groupe a encore des membres rend **2** : rien n'est signalé, car H9 l'interdit une fois le chef mort, mais ce n'est pas déclaré propre. La tension entre H2 et H9 est désormais **écrite** : elle est insoluble en mode sans cgroup, ce qui est la raison du cgroup obligatoire |
+| **F3** | le nom d'unité était une fonction pure de l'étiquette, donc deux allumages de même étiquette demandaient la même unité ; le second échouait et son chemin d'échec **arrêtait l'unité du premier, encore en cours** | un compteur et un aléa par allumage |
+
+Et six défauts de moindre gravité, tous corrigés : un appelant pouvait n'arrêter aucun scope **ni**
+envoyer de signal (F4) ; le détecteur de fuite de la suite lisait **cinq** variables contre six
+champs, donc ne pouvait pas échouer (F5) ; le cas statique de R1 testait l'orthographe de `kill` et
+passait encore sans aucune vérification (F6) ; le sixième champ n'avait pas été déclaré `local`, donc
+le registre écrasait la variable globale de l'appelant (F7) ; une assertion de R3 était morte, deux
+tests nus empilés (F8) ; et la parité revendiquée avec HID-03/HID-04 était fausse (F9).
+
+### 16. Trois cas qui ne pouvaient pas échouer
+
+Consignés à part parce qu'un test faux donne une assurance fausse, et que c'est la troisième fois.
+
+1. **Le cas H2** faisait **lui-même** le `kill -KILL -- -$pgid` et n'appelait jamais `guard_kill`. Il
+   prouvait que tuer un groupe fonctionne, pas que le garde le fasse.
+2. **Le cas statique de R1** : en supprimant `guard_is_the_same_process` des deux fonctions, il
+   passait toujours.
+3. **Le cas « l'échappé a quitté le groupe du chef »** du test cgroup comparait au groupe d'un chef
+   **déjà mort**, donc à une chaîne vide : il tenait pour n'importe quelle valeur. Le groupe du chef
+   est maintenant enregistré **avant** sa sortie, et le PID de l'échappé pris par `$!` au lieu d'un
+   motif `pgrep` qui pouvait attraper le `sleep 600` de l'autre suite.
+
+### 17. L'état après correction
+
+**52 cas** de harnais, **18** de confinement réel sur systemd, CI verte. Le scénario exact que la
+revue avait reproduit est désormais un cas : un descendant qui **ignore SIGTERM**, dans un scope, et
+le garde ne déclare pas le nettoyage réussi, conserve l'entrée, la nomme dans son rapport, refuse
+d'ouvrir une session par-dessus, puis réussit une fois l'arrêt terminé.
+
+**L'essai attend une seconde revue ciblée**, comme le point D l'exige.

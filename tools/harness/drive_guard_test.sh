@@ -40,16 +40,24 @@ MOCK
   } > "$dir/bin/systemd-run"
   { printf '#!%s\n' "$bash_path"; cat <<'MOCK'
 echo "$*" >> "$MOCKDIR/systemctl"
-case "${2:-}" in
-  is-system-running) exit 0 ;;
-  is-active)
-    case "$(cat "$MOCKDIR/state" 2>/dev/null)" in
-      active)  exit 0 ;;
-      stopped) exit 3 ;;
-      absent)  exit 4 ;;   # no such unit, which a collected transient scope gives
-      *)       exit 7 ;;   # anything else means the state was not established
-    esac ;;
-esac
+state=$(cat "$MOCKDIR/state" 2>/dev/null || echo stopped)
+tasks=$(cat "$MOCKDIR/tasks" 2>/dev/null || echo '[not set]')
+case "${2:-}" in is-system-running) exit 0 ;; esac
+# The guard reads states by name now, not through is-active, so the mock answers `show`.
+if [ "${2:-}" = "show" ]; then
+  case "$*" in
+    *ActiveState*)
+      case "$state" in
+        active)       echo active ;;
+        deactivating) echo deactivating ;;
+        garbled)      echo something-else ;;
+        silent)       exit 1 ;;
+        *)            echo inactive ;;
+      esac ;;
+    *TasksCurrent*) echo "$tasks" ;;
+  esac
+  exit 0
+fi
 exit 0
 MOCK
   } > "$dir/bin/systemctl"
@@ -391,7 +399,9 @@ run "a cleanup over a registry a previous cleanup wrote parses it unchanged" '
 survivors=""
 for procs in "$WORK"/*/guard.procs; do
   [ -f "$procs" ] || continue
-  while read -r kind label pid pgid identity; do
+  # Six variables, not five: with five, `identity` absorbed the unit column as "<starttime> -" and
+  # the comparison below could never match, so this detector could not fail.
+  while read -r kind label pid pgid identity unit; do
     [ "$kind" = "proc" ] || continue
     case "$pid" in '' | *[!0-9]*) continue ;; esac
     now=""
@@ -452,10 +462,29 @@ run "R1 a group is refused when its leader is dead or is not the leader" '
   guard__signal_group "$pid" "$pid" "$identity" KILL; [ "$?" -eq 3 ]'
 
 if sed "s/#.*//" "$HERE/drive_guard.sh" | grep -nE '\bkill -' \
-     | grep -vE 'kill -0|kill -"\$sig"|kill -KILL "\$probe"' >/dev/null 2>&1; then
-  bad "R1 no signal is sent outside the verified path"
+     | grep -vE 'kill -0|kill -"\$sig"' >/dev/null 2>&1; then
+  bad "R1 no signal is sent outside the two signalling helpers"
 else
-  ok "R1 no signal is sent outside the verified path"
+  ok "R1 no signal is sent outside the two signalling helpers"
+fi
+
+# And that those two helpers verify *before* they signal. The spelling check above cannot see that:
+# with the verification deleted from both, it still passed. So each body is extracted and the order
+# of its two statements is checked.
+unverified=""
+for fn in guard__signal guard__signal_group; do
+  body=$(awk -v f="$fn" 'index($0, f"() {") == 1 {on=1} on {print} on && /^\}/ {exit}' \
+         "$HERE/drive_guard.sh")
+  check_line=$(printf '%s\n' "$body" | grep -n 'guard_is_the_same_process' | head -1 | cut -d: -f1)
+  kill_line=$(printf '%s\n' "$body" | grep -n 'kill -' | head -1 | cut -d: -f1)
+  if [ -z "$check_line" ] || [ -z "$kill_line" ] || [ "$check_line" -ge "$kill_line" ]; then
+    unverified="$unverified $fn"
+  fi
+done
+if [ -n "$unverified" ]; then
+  bad "R1 each signalling helper verifies the identity before it signals:$unverified"
+else
+  ok "R1 each signalling helper verifies the identity before it signals"
 fi
 
 
@@ -502,7 +531,7 @@ run "R2 an active scope keeps its entry and is reported as active" '
 
 run "R2 an unverifiable scope keeps its entry and is reported as unknown, not as stopped" '
   export MOCKDIR="'"$WORK"'/r2c"; mkdir -p "$MOCKDIR"
-  echo cannot-tell > "$MOCKDIR/state"
+  echo garbled > "$MOCKDIR/state"
   PATH="'"$WORK"'/mock/bin:$PATH"
   guard_begin "'"$WORK"'/r2c" >/dev/null
   printf "drive wc2010-drive-test.scope
@@ -524,8 +553,9 @@ run "R3 a path that is not a socket is refused registration" '
   touch "'"$WORK"'/r3a/plain.txt"
   guard_register_socket plain "'"$WORK"'/r3a/plain.txt" >/dev/null 2>&1 && exit 1
   guard_register_socket absent "'"$WORK"'/r3a/no-such" >/dev/null 2>&1 && exit 1
-  [ ! -s "$GUARD_SOCKETS" ]
-  [ -e "'"$WORK"'/r3a/plain.txt" ]'
+  # Joined, not stacked: the run helper takes the last command status, so the first of two bare
+  # tests was dead.
+  [ ! -s "$GUARD_SOCKETS" ] && [ -e "'"$WORK"'/r3a/plain.txt" ]'
 
 run "R3 a socket replaced since registration is left untouched and reported" '
   guard_begin "'"$WORK"'/r3b" >/dev/null
@@ -561,6 +591,106 @@ run "R2 a unit that no longer exists counts as stopped, not as unverifiable" '
   [ "$(guard__scope_state wc2010-drive-test.scope)" = "stopped" ] || exit 1
   guard__stop_scopes || exit 1
   [ ! -s "$GUARD_SCOPES" ]'
+
+# --- F1: deactivating is not stopped, and an inhabited cgroup is not stopped either -----------
+run "F1 a scope being deactivated is not reported as stopped" '
+  export MOCKDIR="'"$WORK"'/f1a"; mkdir -p "$MOCKDIR"
+  echo deactivating > "$MOCKDIR/state"
+  PATH="'"$WORK"'/mock/bin:$PATH"
+  guard_begin "'"$WORK"'/f1a" >/dev/null
+  # is-active returns 3 for a deactivating unit, which the earlier version read as a proven stop --
+  # so a scope still holding a process that had not answered SIGTERM was declared clean.
+  [ "$(guard__scope_state wc2010-drive-test.scope)" = "active" ] || exit 1
+  printf "drive wc2010-drive-test.scope\n" > "$GUARD_SCOPES"
+  GUARD_SCOPE_STOP_WAIT=2
+  guard__stop_scopes && exit 1
+  grep -q "wc2010-drive-test.scope" "$GUARD_SCOPES" || exit 1
+  guard_resolve >/dev/null'
+
+run "F1 an inactive scope whose cgroup still has tasks is not reported as stopped" '
+  export MOCKDIR="'"$WORK"'/f1b"; mkdir -p "$MOCKDIR"
+  echo stopped > "$MOCKDIR/state"; echo 3 > "$MOCKDIR/tasks"
+  PATH="'"$WORK"'/mock/bin:$PATH"
+  guard_begin "'"$WORK"'/f1b" >/dev/null
+  # Inactive is necessary and not sufficient: what matters is whether anything is still inside.
+  [ "$(guard__scope_state wc2010-drive-test.scope)" = "active" ] || exit 1
+  echo 0 > "$MOCKDIR/tasks"
+  [ "$(guard__scope_state wc2010-drive-test.scope)" = "stopped" ] || exit 1
+  echo "[not set]" > "$MOCKDIR/tasks"
+  [ "$(guard__scope_state wc2010-drive-test.scope)" = "stopped" ]'
+
+run "F1 an unreadable or unrecognised state is unknown, never stopped" '
+  export MOCKDIR="'"$WORK"'/f1c"; mkdir -p "$MOCKDIR"
+  PATH="'"$WORK"'/mock/bin:$PATH"
+  guard_begin "'"$WORK"'/f1c" >/dev/null
+  echo garbled > "$MOCKDIR/state"
+  [ "$(guard__scope_state wc2010-drive-test.scope)" = "unknown" ] || exit 1
+  echo silent > "$MOCKDIR/state"
+  [ "$(guard__scope_state wc2010-drive-test.scope)" = "unknown" ] || exit 1
+  echo stopped > "$MOCKDIR/state"; echo "lots" > "$MOCKDIR/tasks"
+  [ "$(guard__scope_state wc2010-drive-test.scope)" = "unknown" ]'
+
+# --- F2: a dead leader with a live group is reported, not swallowed ---------------------------
+run "F2 a gone process whose group still has members is reported, not declared clean" '
+  guard_begin "'"$WORK"'/f2" >/dev/null
+  guard_spawn orphanmaker - bash -c "sleep 240 & echo \$! > '"$WORK"'/f2/gc.pid; exit 0" >/dev/null || exit 1
+  pid="$GUARD_LAST_PID"
+  for _ in $(seq 1 10); do [ -s "'"$WORK"'/f2/gc.pid" ] && break; sleep 1; done
+  grand=$(cat "'"$WORK"'/f2/gc.pid" 2>/dev/null || echo "")
+  [ -n "$grand" ] || exit 1
+  for _ in $(seq 1 5); do guard_alive "$pid" || break; sleep 1; done
+  guard_alive "$pid" && exit 1
+  # The leader is gone and its group still has a member. H9 forbids signalling such a group, so the
+  # answer must be a report -- the earlier version returned 0 and printed "no leftovers" over it.
+  guard_kill "$pid" 2 "unknown" "$pid" -; [ "$?" -eq 2 ] || exit 1
+  guard_cleanup && exit 1
+  grep -q "$pid" "$GUARD_PROCS" || exit 1
+  ! guard_report_leftovers "'"$WORK"'/f2/none-*" >/dev/null || exit 1
+  kill -KILL "$grand" 2>/dev/null
+  guard_resolve >/dev/null'
+
+# --- F3: two spawns with one label must not collide on a unit name ----------------------------
+run "F3 two spawns with the same label get different units and do not kill each other" '
+  export MOCKDIR="'"$WORK"'/f3"; mkdir -p "$MOCKDIR"
+  echo stopped > "$MOCKDIR/state"
+  PATH="'"$WORK"'/mock/bin:$PATH"
+  GUARD_SCOPE=require
+  guard_begin "'"$WORK"'/f3" >/dev/null
+  first=$(guard_spawn worker - sleep 60) || exit 1
+  second=$(guard_spawn worker - sleep 60) || exit 1
+  [ "$first" != "$second" ] || exit 1
+  # The unit name used to be a pure function of the label, so the second systemd-run failed and its
+  # failure path stopped the first, still-running process by name.
+  guard_alive "$first" || exit 1
+  guard_alive "$second" || exit 1
+  [ "$(sort -u "$GUARD_SCOPES" | wc -l)" = "2" ] || exit 1
+  guard__signal "$first" "$(guard__identity "$first")" KILL
+  guard__signal "$second" "$(guard__identity "$second")" KILL
+  guard_resolve >/dev/null'
+
+# --- F9: a symbolic link is refused, so the real socket is never left behind -------------------
+run "F9 a symbolic link to a socket is refused registration" '
+  guard_begin "'"$WORK"'/f9" >/dev/null
+  real="'"$WORK"'/f9/real.sock"; link="'"$WORK"'/f9/link.sock"
+  python3 -c "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])" "$real"
+  ln -s "$real" "$link"
+  # -S and stat both follow links, so an earlier version registered the target inode while cleanup
+  # removed only the link: it reported success and the real socket survived.
+  guard_register_socket linked "$link" >/dev/null 2>&1 && exit 1
+  [ ! -s "$GUARD_SOCKETS" ] && [ -S "$real" ]'
+
+run "F14 the half-written files of an interrupted cleanup also block a new session" '
+  dir="'"$WORK"'/f14"
+  mkdir -p "$dir"
+  : > "$dir/guard.procs.kept"
+  guard_begin "$dir" >/dev/null 2>&1; [ "$?" -eq 2 ] || exit 1
+  guard_resolve "$dir" >/dev/null
+  [ ! -e "$dir/guard.procs.kept" ] || exit 1
+  mkdir -p "$dir/spawn.abc123"
+  guard_begin "$dir" >/dev/null 2>&1; [ "$?" -eq 2 ] || exit 1
+  guard_resolve "$dir" >/dev/null
+  guard_begin "$dir" >/dev/null || exit 1
+  guard_end'
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

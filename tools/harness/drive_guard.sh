@@ -102,8 +102,18 @@ guard_begin() {
   GUARD_SOCKETS="$GUARD_STATE_DIR/guard.sockets"
   GUARD_SCOPES="$GUARD_STATE_DIR/guard.scopes"
   GUARD_UNRESOLVED="$GUARD_STATE_DIR/guard.unresolved"
+  # The half-written files of an interrupted cleanup count too: a cleanup killed between truncating
+  # its `.kept` file and moving it into place leaves them behind, and a session opening cleanly over
+  # them would forget whatever they hold.
+  local stale_kept=0 leftover
+  for leftover in "$GUARD_STATE_DIR"/guard.*.kept; do
+    [ -e "$leftover" ] && stale_kept=1
+  done
+  for leftover in "$GUARD_STATE_DIR"/spawn.*; do
+    [ -e "$leftover" ] && stale_kept=1
+  done
   if [ -s "$GUARD_PROCS" ] || [ -s "$GUARD_SOCKETS" ] || [ -s "$GUARD_SCOPES" ] ||
-     [ -s "$GUARD_UNRESOLVED" ]; then
+     [ -s "$GUARD_UNRESOLVED" ] || [ "$stale_kept" = "1" ]; then
     guard__log "an unresolved registry is in $GUARD_STATE_DIR; inspect it, then guard_resolve"
     guard__log "  processes: $(wc -l < "$GUARD_PROCS" 2>/dev/null || echo 0), sockets: $(wc -l < "$GUARD_SOCKETS" 2>/dev/null || echo 0), scopes: $(wc -l < "$GUARD_SCOPES" 2>/dev/null || echo 0)"
     return 2
@@ -143,6 +153,8 @@ guard_resolve() {
   local dir="${1:-${GUARD_STATE_DIR:-}}"
   [ -n "$dir" ] || { guard__log "guard_resolve needs a state directory"; return 1; }
   rm -f "$dir/guard.procs" "$dir/guard.sockets" "$dir/guard.scopes" "$dir/guard.unresolved"
+  rm -f "$dir"/guard.*.kept
+  rm -rf "$dir"/spawn.*
   guard__log "the registry in $dir is declared resolved"
   return 0
 }
@@ -170,6 +182,41 @@ guard_end() {
 # threw the result away, so the scope branch was taken even with no user session, systemd-run
 # failed, and the registry recorded the dead launcher.
 
+# How long to wait for a stop to actually finish. A scope's own TimeoutStopSec is typically 90s;
+# this is the guard's patience, after which the state is reported as it stands rather than guessed.
+GUARD_SCOPE_STOP_WAIT="${GUARD_SCOPE_STOP_WAIT:-45}"
+
+# guard__capture_bounded <limit> <command> [args...]
+# Like guard__run_bounded but keeps the command's first line of output. Needed because a state has
+# to be read, not merely tested, and a test that cannot read a state cannot tell `deactivating` from
+# `inactive`.
+guard__capture_bounded() {
+  local limit="${1:?}"; shift
+  local out
+  out=$(mktemp "${GUARD_STATE_DIR:-${TMPDIR:-/tmp}}/capture.XXXXXX") || return 1
+  ( "$@" >"$out" 2>/dev/null ) &
+  local probe=$! waited=0
+  while kill -0 "$probe" 2>/dev/null; do
+    if [ "$waited" -ge $(( limit * 10 )) ]; then
+      local probe_identity
+      probe_identity=$(guard__identity "$probe" 2>/dev/null) || probe_identity=""
+      guard__signal_descendants "$probe" KILL
+      [ -n "$probe_identity" ] && { guard__signal "$probe" "$probe_identity" KILL || true; }
+      wait "$probe" 2>/dev/null
+      rm -f "$out"
+      return 1
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  wait "$probe"
+  local rc=$?
+  head -1 "$out" | tr -d '\r\n'
+  printf '\n'
+  rm -f "$out"
+  return $rc
+}
+
 guard__scope_wanted() { [ "$GUARD_SCOPE" = "require" ]; }
 
 guard__scope_available() {
@@ -187,32 +234,58 @@ guard__record_scope() {
 #
 # Reserve H12 asked that the cgroup registry not be erased after a failed stop. Not erasing it is
 # half the answer; the other half is that `not active` and `cannot tell` are different facts.
-# systemctl returns 0 for active and 3 for inactive; anything else, including a timeout from
-# guard__run_bounded, means the state was not established, and an unestablished state is never
-# treated as success.
+#
+# And a third fact had to be separated out, found by the targeted review of R2: `is-active` returns
+# **3 for a unit in state `deactivating`** -- a scope whose stop is still running, with live
+# processes in its cgroup. Reading 3 as stopped therefore declared a scope clean while it still held
+# a process that had not answered SIGTERM. That is the exact failure R2 exists to prevent, and it
+# was reproduced end to end: cleanup returned 0, the registry was emptied, "no leftovers" was
+# printed, and the escapee was still running.
+#
+# So `is-active` is not consulted at all any more. `show -p ActiveState` gives the state by name,
+# which distinguishes `deactivating`, and `TasksCurrent` counts what is still inside the cgroup.
+# `stopped` now means two things together: the unit is not running **and** nothing remains in it.
 guard__scope_state() {
-  local unit="${1:?}"
+  local unit="${1:?}" state tasks
   command -v systemctl >/dev/null 2>&1 || { printf 'unknown\n'; return 0; }
-  guard__run_bounded 5 systemctl --user is-active --quiet "$unit"
-  case "$?" in
-    0) printf 'active\n' ;;
-    3) printf 'stopped\n' ;;
-    # 4 is "no such unit", which is a definite answer and not a failure to answer: a unit that does
-    # not exist cannot be running. Measured, not assumed -- a transient scope started with --collect
-    # is garbage-collected once stopped, so 4 is the normal reply for a scope this guard has just
-    # cleaned up, and treating it as unverifiable made every real cgroup cleanup report a failure.
-    4) printf 'stopped\n' ;;
-    # Anything else, including the 124 of our own deadline, means the state was not established.
-    *) printf 'unknown\n' ;;
+  state=$(guard__capture_bounded 5 systemctl --user show -p ActiveState --value "$unit") || {
+    printf 'unknown\n'; return 0; }
+  case "$state" in
+    active | activating | deactivating | reloading | refreshing)
+      printf 'active\n'; return 0 ;;
+    inactive | failed)
+      ;;
+    *)
+      # An empty or unrecognised answer is not an answer.
+      printf 'unknown\n'; return 0 ;;
+  esac
+  # Inactive is necessary and not sufficient: ask what is still in the cgroup.
+  tasks=$(guard__capture_bounded 5 systemctl --user show -p TasksCurrent --value "$unit") || {
+    printf 'unknown\n'; return 0; }
+  case "$tasks" in
+    '' | '[not set]' | 0) printf 'stopped\n' ;;
+    *[!0-9]*)             printf 'unknown\n' ;;
+    *)                    printf 'active\n' ;;
   esac
   return 0
 }
 
-# guard__stop_scope <unit> — asks for a stop and returns the state afterwards.
+# guard__stop_scope <unit>
+# Asks for a stop and then **waits for it to finish**, bounded. The earlier version sampled the
+# state once after a 15-second bound on the systemctl client, while a scope's TimeoutStopSec on this
+# machine is a minute and a half: killing the client does not cancel systemd's job, it only blinds
+# the guard.
 guard__stop_scope() {
-  local unit="${1:?}"
+  local unit="${1:?}" state
   guard__run_bounded 15 systemctl --user stop "$unit" >/dev/null 2>&1 || true
-  guard__scope_state "$unit"
+  local deadline=$(( $(guard__now) + GUARD_SCOPE_STOP_WAIT ))
+  while :; do
+    state=$(guard__scope_state "$unit")
+    [ "$state" = "active" ] || break
+    [ "$(guard__now)" -lt "$deadline" ] || break
+    sleep 1
+  done
+  printf '%s\n' "$state"
 }
 
 # guard__stop_scopes
@@ -260,6 +333,14 @@ guard_register_socket() {
   local label="${1:?}" path="${2:?}" ident
   guard__label_ok "$label" || { guard__log "not a usable label: $label"; return 1; }
   case "$path" in *[[:space:]]*) guard__log "a socket path may not contain a space"; return 1 ;; esac
+  # A symlink is refused rather than followed. `-S` and `stat -c` both follow links, so an earlier
+  # version registered the **target's** inode while cleanup removed only the link: it reported
+  # success and the real socket survived. The private drive refuses a symlink on its side (HID-03);
+  # the Bash harness was claimed to do the same and did not.
+  if [ -h "$path" ]; then
+    guard__log "not registering $path: it is a symbolic link"
+    return 1
+  fi
   if [ ! -S "$path" ]; then
     guard__log "not registering $path: it is not a socket this guard can identify"
     return 1
@@ -276,6 +357,8 @@ guard_register_socket() {
 # True only when the path still holds the very socket that was registered.
 guard__owns_socket() {
   local path="${1:?}" dev="${2:-}" ino="${3:-}" now
+  # A link that has appeared since registration is not what was registered.
+  [ -h "$path" ] && return 1
   [ -S "$path" ] || return 1
   now=$(stat -c '%d %i' "$path" 2>/dev/null) || return 1
   [ "$now" = "$dev $ino" ]
@@ -329,7 +412,12 @@ WRAPPER
       rm -rf "$work"
       return 3
     fi
-    unit="wc2010-drive-${GUARD_SESSION_ID}-${label}-$$.scope"
+    # Unique per spawn, not per label. All three components of the earlier name were constant
+    # within a session, so two spawns with the same label asked for the same unit: the second
+    # systemd-run failed because the unit existed, its failure path then stopped that unit -- and
+    # killed the first, still-running process. Proven by the targeted review.
+    GUARD_SPAWN_SEQ=$(( ${GUARD_SPAWN_SEQ:-0} + 1 ))
+    unit="wc2010-drive-${GUARD_SESSION_ID}-${label}-${GUARD_SPAWN_SEQ}-$RANDOM.scope"
     if [ "$log" = "-" ]; then
       systemd-run --user --scope --quiet --collect --unit="$unit" -- \
         bash "$wrapper" "$pidfile" "$failfile" "$@" </dev/null >/dev/null 2>&1 &
@@ -480,7 +568,7 @@ guard__signal_descendants() {
 # every one of them is re-verified.
 guard_kill() {
   local pid="${1:?guard_kill needs a pid}" grace="${2:-$GUARD_TERM_GRACE}"
-  local want="${3:-}" pgid="${4:-}" unit="${5:--}"
+  local want="${3:-}" pgid="${4:-}" unit="${5:--}" scope_unresolved=0
   case "$pid" in '' | *[!0-9]*) guard__log "not a pid: $pid"; return 4 ;; esac
 
   # The scope first, when there is one.
@@ -492,18 +580,41 @@ guard_kill() {
         guard_alive "$pid" || return 0
         guard__log "scope $unit is stopped yet pid $pid is alive; falling back to signals"
         ;;
-      active)
-        guard__log "scope $unit is still active after a stop"
-        return 1
-        ;;
-      *)
-        guard__log "scope $unit state could not be established; cleanup not demonstrated"
-        return 1
+      active | *)
+        # Not a dead end any more. The scope is the preferred mechanism, not the only one: a pid
+        # whose identity is independently verifiable can be signalled safely whatever the scope's
+        # state, and refusing to try left the game running with the entry merely noted. The signals
+        # below are attempted, and the scope's state is then re-read so success is still judged on
+        # the cgroup rather than on the signal.
+        if [ "$state" = "active" ]; then
+          guard__log "scope $unit is still active after a stop; signalling the recorded process too"
+        else
+          guard__log "scope $unit state not established; signalling the recorded process too"
+        fi
+        scope_unresolved=1
         ;;
     esac
   fi
 
-  guard_alive "$pid" || return 0
+  if ! guard_alive "$pid"; then
+    # The process is gone, which is not the same as clean. A descendant it created may still sit in
+    # the group this guard made for it, and H9 forbids signalling a group whose leader is dead,
+    # since a pgid is recycled like a pid. The two cannot both be had in the no-scope mode, so the
+    # choice is made and **reported**: nothing is signalled, and the entry is not declared clean.
+    # An earlier version returned 0 here, so the H2 shape -- leader exits, descendant stays in the
+    # group -- ended with the guard printing "no leftovers" over a live process. That is INC-001,
+    # and the targeted review reproduced it.
+    #
+    # In the required cgroup mode this branch is unreachable for a leaked descendant, the scope
+    # having been stopped above; it is the no-scope mode's residual limit, which A3 of the mandate
+    # confines to synthetic tests.
+    if [ -n "$pgid" ] && [ "$pgid" = "$pid" ] && [ -n "$(guard_members "$pgid")" ]; then
+      guard__log "pid $pid is gone but group $pgid still has members; a dead leader's group cannot"
+      guard__log "  be signalled safely, so this is reported rather than cleaned"
+      return 2
+    fi
+    return 0
+  fi
   if ! guard_is_the_same_process "$pid" "$want"; then
     if [ "$want" = "unknown" ] || [ -z "$want" ]; then
       guard__log "pid $pid has no recorded identity; refusing to signal it"
@@ -529,6 +640,13 @@ guard_kill() {
     guard__log "process group $pgid still has members"
     return 1
   fi
+  if [ "$scope_unresolved" = "1" ] && [ -n "$unit" ] && [ "$unit" != "-" ]; then
+    # The process is gone, but the scope is what proves the cgroup is empty.
+    if [ "$(guard__scope_state "$unit")" != "stopped" ]; then
+      guard__log "scope $unit is not demonstrably stopped, whatever became of pid $pid"
+      return 1
+    fi
+  fi
   return 0
 }
 
@@ -552,10 +670,17 @@ guard__run_bounded() {
   local probe=$! waited=0 victim
   while kill -0 "$probe" 2>/dev/null; do
     if [ "$waited" -ge $(( limit * 10 )) ]; then
+      # The root is identity-checked like everything else. The earlier justification for not doing
+      # so -- that a waited-for child's pid cannot be recycled -- is false in bash: background
+      # children are reaped in the SIGCHLD handler, so the kernel frees the pid at reap time and not
+      # at `wait` time. The review disproved it directly.
+      local probe_identity
+      probe_identity=$(guard__identity "$probe" 2>/dev/null) || probe_identity=""
       guard__signal_descendants "$probe" KILL
-      # The probe itself is this shell's own child and is waited for, so its pid cannot be recycled
-      # under us; its descendants can be, which is why they go through the verified path.
-      kill -KILL "$probe" 2>/dev/null
+      if [ -n "$probe_identity" ]; then
+        guard__signal "$probe" "$probe_identity" KILL || true
+      fi
+      wait "$probe" 2>/dev/null
       wait "$probe" 2>/dev/null
       guard__signal_descendants "$probe" KILL
       guard__log "a predicate outlived its ${limit}s deadline and was killed: $*"
@@ -657,7 +782,10 @@ guard_cleanup() {
   [ "${BASHPID:-$$}" = "${GUARD_OWNER_PID:-}" ] || return 0
   [ -z "${GUARD_CLEANING:-}" ] || return 0
   GUARD_CLEANING=1
-  local failures=0 kind label pid pgid identity rc
+  # `unit` belongs in this list: without it the read loop below assigned the caller's global, and
+  # the loop's final failing read then cleared it. Found by the targeted review, same omission class
+  # as the five-variable read in the suite's own leak detector.
+  local failures=0 kind label pid pgid identity unit rc
   local kept="$GUARD_STATE_DIR/guard.procs.kept"
   : > "$kept"
   if [ -s "$GUARD_PROCS" ]; then
@@ -749,7 +877,7 @@ guard_report_leftovers() {
         printf 'LEFTOVER: socket %s (%s)\n' "$path" "$label"
         findings=$((findings + 1))
       elif [ -e "$path" ]; then
-        printf 'NOTE: %s is no longer the registered socket at %s; not ours to remove\n' "$path" "$label"
+        printf 'NOTE: %s, %s is no longer the registered socket; not ours to remove\n' "$label" "$path"
       fi
     done < "$GUARD_SOCKETS"
   fi
