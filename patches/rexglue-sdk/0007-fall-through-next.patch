@@ -1,0 +1,294 @@
+fifa2010wc patch 0007 for ReXGlue v0.11.0 (a3e1d82), on top of 0002, 0003 and 0004: a body
+that runs off its end enters the function that begins there
+
+Need (D-025, J3): the second module loads, its DllMain runs and returns true, and the game
+then stops for good on a critical section of its own at 0x839b0838, which nothing ever
+initialises. The module's _initterm walks the list of its constructors from 0x838e0010 to
+0x838e5b28, bound in r30 and cursor in r31, and calls every entry that is neither zero nor
+-1: 5595 of its 5830 entries are code. Hooking twelve of them shows entries 1 to 100 run and
+entries 150 and beyond never do; hooking each of the forty-nine in between names the one that
+ends the walk. Constructor 142, sub_8388f450, returns with r30 at 0x8231ecec instead of
+0x838e5b28 and r31 at 0x838eeaa8 instead of 0x838e0248, so the loop's own cursor passes its
+bound and _initterm stops. The 5453 constructors left include entry 151, which is the only
+code of the module that initialises that critical section: it never runs, the section stays
+zero, and a zero lock_count reads as taken by nobody. The thread that takes it waits for an
+owner that will never release it.
+
+Cause: a pointer of the game's data names a function at 0x8388f600 (our configuration carries
+it, from project A), and that address is the epilogue of sub_8388f450 -- the body falls into
+it, and it restores r30 and r31 before its blr. Writing sub_8388f450, the builder reaches the
+end of its bounds with a block that falls through and asks EmitFunctionCall for block_end.
+That emitter does not resolve the address it is given: it resolves the call edge the scan
+recorded *at* that address, and the scan records one as soon as a block of the body begins
+there. The first instruction of the epilogue is a call, so the body written ends by calling
+the callee of the epilogue and returning -- the epilogue itself, its two restores and its blr
+included, is never written. 475 bodies of this module end that way, 318 of them on an
+epilogue that restores a non-volatile register.
+
+Change: when a function begins at the address a body runs off into, the body enters that
+function, whichever way the scan classified the edge.
+
+It enters it by a tail call where one is allowed. A body split from its own loop reaches this
+edge once per turn of that loop, and a call would spend a frame of the host stack on each of
+them, since the branch back to the first half is itself a tail call (0008): the two together
+grew the host stack without bound. An independent review named this (D-028, J3-07).
+
+Two cases are left to the old path, from the same review: a function without blocks, which is
+a stub -- entering it runs nothing and returns, and the epilogue this patch exists to reach
+would be swallowed -- and the two addresses the configuration names for longjmp and setjmp,
+which EmitFunctionCall writes specially.
+
+What the first reading of this patch said about the cause was wrong: the scan does record an
+edge for a branch out of a body, conditional ones included (function_scanner.cpp,
+phase_discover.cpp). The edge that matters here is the one recorded at the *address the body
+runs into*, which names what the first instruction of the next body calls -- not that body.
+That is what made the epilogue disappear.
+
+Tests (tests/unit/codegen/fall_through_next_test.cpp, run in checkPhase): on a synthetic
+image of four functions, no game data, one runs off its end into the next, whose own first
+instruction calls a third; the body written for it enters the next and does not call the
+third. They fix the rule; the proof of the defect is the measurement above, which
+no synthetic image reproduces, because it needs the scan to have recorded a call edge at the
+neighbour's entry.
+
+Provenance: written for this project against v0.11.0 (a3e1d82). Not a patch of project A: its
+series holds nothing about this path. Touches no XEX or cryptography file (O3, D-015).
+
+diff -ruN a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
+diff -ruN a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
+diff -ruN a/src/codegen/builder/builder_context.h b/src/codegen/builder/builder_context.h
+diff -ruN a/src/codegen/builder/builder_context.h b/src/codegen/builder/builder_context.h
+diff -ruN a/src/codegen/builder/builder_context.h b/src/codegen/builder/builder_context.h
+--- a/src/codegen/builder/builder_context.h
++++ b/src/codegen/builder/builder_context.h
+@@ -201,6 +201,9 @@
+    */
+   void EmitFunctionCall(u32 address);
+ 
++  /** Writes a tail call to a function already named, or returns false. */
++  bool EmitTailCallToFunction(const FunctionNode& target_fn);
++
+   void EmitCallToFunction(const FunctionNode& target_fn);
+ 
+   /**
+diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
+--- a/src/codegen/builder/context.cpp
++++ b/src/codegen/builder/context.cpp
+@@ -285,6 +285,17 @@
+   return true;
+ }
+ 
++bool BuilderContext::EmitTailCallToFunction(const FunctionNode& target_fn) {
++  // As EmitTailCall, but for a function already named: the fall-through edge of a body has
++  // no call edge of its own to resolve.
++  if (!CanTailCall() || target_fn.GetMillicode() || target_fn.IsRegisterSharing()) {
++    return false;
++  }
++  emit_ctx.Reference(target_fn.GetName());
++  Println("\tREX_MUSTTAIL return {}(ctx, base);", target_fn.GetName());
++  return true;
++}
++
+ void BuilderContext::EmitFunctionCall(u32 address) {
+   const auto& cfg = GetConfig();
+ 
+diff -ruN a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
+--- a/src/codegen/function_graph.cpp
++++ b/src/codegen/function_graph.cpp
+@@ -742,12 +742,27 @@
+         BuilderContext builder_ctx{
+             body, ctx, *this, insn, block_end, data, local_variables, csr_state, nullptr, &mmio};
+         const FunctionNode* next = ctx.graph.GetFunction(block_end);
+-        if (has_fall_through) {
++        // A body that runs off its end into a function enters that function, whether the
++        // scan called that a fall through or not: the address it runs into is the entry
++        // of the next body, and the call edge the scan may have recorded there names
++        // what the first instruction of that body calls, not that body.
++        // Not a function without blocks: entering a stub runs nothing and returns,
++        // which would swallow the epilogue this is here to reach. Not longjmp or
++        // setjmp either: EmitFunctionCall writes what those two need.
++        const auto& cfg = ctx.config;
++        const bool special = block_end == cfg.longjmp_address ||
++                             block_end == cfg.setjmp_address;
++        if (next && !next->IsImport() && !next->GetBlocks().empty() && !special) {
++          // A jump, not a call and a return: a body split from its own loop reaches
++          // this edge once per turn, and a call would spend a frame of the host stack
++          // on each of them.
++          if (!builder_ctx.EmitTailCallToFunction(*next)) {
++            builder_ctx.EmitCallToFunction(*next);
++            EmitPrintln(body, "\treturn;");
++          }
++        } else if (has_fall_through) {
+           builder_ctx.EmitFunctionCall(block_end);
+           EmitPrintln(body, "\treturn;");
+-        } else if (next && !next->IsImport()) {
+-          builder_ctx.EmitCallToFunction(*next);
+-          EmitPrintln(body, "\treturn;");
+         } else if (last.opcode != rex::codegen::detail::Opcode::bl &&
+                    last.opcode != rex::codegen::detail::Opcode::bla) {
+           REXCG_WARN("0x{:08X} runs off its end into 0x{:08X}, which is not a function", GetBase(),
+diff -ruN a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -237,6 +237,7 @@
+   codegen/call_usage_test.cpp
+   codegen/ctr_branch_test.cpp
+   codegen/entry_above_loop_test.cpp
++  codegen/fall_through_next_test.cpp
+   codegen/function_scanner_test.cpp
+   codegen/hook_scan_test.cpp
+   codegen/manifest_test.cpp
+diff -ruN a/tests/unit/codegen/fall_through_next_test.cpp b/tests/unit/codegen/fall_through_next_test.cpp
+--- /dev/null
++++ b/tests/unit/codegen/fall_through_next_test.cpp
+@@ -0,0 +1,150 @@
++/**
++ * @file        tests/unit/codegen/fall_through_next_test.cpp
++ * @brief       A body that runs off its end enters the function there (fifa2010wc patch)
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include "code_image.h"
++#include "rex_test.h"
++#include "temp_folder.h"
++
++#include <format>
++#include <string>
++#include <vector>
++
++namespace {
++
++using rex::u32;
++
++constexpr u32 kBlr = 0x4E800020;
++constexpr u32 kNop = 0x60000000;
++constexpr u32 kMflrR12 = 0x7D8802A6;
++constexpr u32 kStwR12Lr = 0x9181FFF8;   // stw r12,-8(r1)
++constexpr u32 kStdR31 = 0xFBE1FFF0;     // std r31,-16(r1)
++constexpr u32 kStwuR1 = 0x9421FFA0;     // stwu r1,-96(r1)
++constexpr u32 kAddiR1 = 0x38210060;     // addi r1,r1,96
++constexpr u32 kLwzR12Lr = 0x8181FFF8;   // lwz r12,-8(r1)
++constexpr u32 kMtlrR12 = 0x7D8803A6;
++constexpr u32 kLdR31 = 0xEBE1FFF0;      // ld r31,-16(r1)
++
++constexpr u32 Address(u32 index) {
++  return rex::test::kCodeImageBase + rex::test::kCodeImageCodeOffset + index * 4;
++}
++
++/** bl: a call, the first instruction of the neighbour the first body runs into. */
++constexpr u32 Bl(u32 from_index, u32 to_index) {
++  return 0x48000001 | ((to_index - from_index) * 4 & 0x03FFFFFC);
++}
++
++std::string BodyOf(const std::string& tree, const std::string& name) {
++  const auto begin = tree.find(std::format("DEFINE_REX_FUNC({})", name));
++  if (begin == std::string::npos) {
++    return {};
++  }
++  return tree.substr(begin, tree.find("\n}\n", begin) - begin);
++}
++
++std::string Tree(const rex::test::TempFolder& folder) {
++  return rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
++}
++
++constexpr u32 kEntryIndex = 0;  // the first function of an image is its entry point
++
++/**
++ * Four functions of a synthetic image, no game data: after the entry point, one runs off its
++ * end into the next, whose own first instruction calls a third. That is the shape of a body
++ * cut from its epilogue, which a pointer of the data can name a function of its own.
++ */
++std::string RunsIntoACaller() {
++  constexpr u32 kFirstIndex = 1;
++  constexpr u32 kNextIndex = 4;
++  constexpr u32 kCalleeIndex = 6;
++  const std::vector<u32> words = {kBlr,
++                                  kNop, kNop, kNop,
++                                  Bl(kNextIndex, kCalleeIndex), kBlr,
++                                  kBlr};
++  const rex::test::PDataEntry pdata[] = {{Address(kEntryIndex), 1},
++                                         {Address(kFirstIndex), 3},
++                                         {Address(kNextIndex), 2},
++                                         {Address(kCalleeIndex), 1}};
++  rex::test::TempFolder folder;
++  const auto result = rex::test::GenerateFromImage(
++      folder, rex::test::BuildCodeImage(words, pdata), {}, /*force=*/false);
++  INFO((result ? std::string() : result.error().message));
++  REQUIRE(result);
++  const auto body = BodyOf(Tree(folder), std::format("sub_{:08X}", Address(kFirstIndex)));
++  REQUIRE_FALSE(body.empty());
++  return body;
++}
++
++constexpr u32 kFramedIndex = 1;
++constexpr u32 kEpilogueIndex = 6;
++
++/**
++ * One framed body whose epilogue a seed of the configuration names a function of its own, as
++ * a pointer of the game's data does in the module: the body saves r31 on entry and the
++ * epilogue restores it. Nothing of the game is read; the seed is written in the manifest.
++ */
++std::string RunsIntoItsEpilogue(std::string* tree_out) {
++  const std::vector<u32> words = {kBlr,
++                                  kMflrR12, kStwR12Lr, kStdR31, kStwuR1, kNop,
++                                  kAddiR1, kLwzR12Lr, kMtlrR12, kLdR31, kBlr};
++  const rex::test::PDataEntry pdata[] = {{Address(kEntryIndex), 1}, {Address(kFramedIndex), 10}};
++  const auto seed =
++      std::format("[functions]\n0x{:08X} = {{ name = \"epi_fn\" }}\n", Address(kEpilogueIndex));
++  rex::test::TempFolder folder;
++  const auto result = rex::test::GenerateFromImage(
++      folder, rex::test::BuildCodeImage(words, pdata), seed, /*force=*/false);
++  INFO((result ? std::string() : result.error().message));
++  REQUIRE(result);
++  const auto tree = Tree(folder);
++  if (tree_out) {
++    *tree_out = tree;
++  }
++  const auto body = BodyOf(tree, std::format("sub_{:08X}", Address(kFramedIndex)));
++  REQUIRE_FALSE(body.empty());
++  return body;
++}
++
++}  // namespace
++
++REX_TEST_CASE("A body that runs off its end calls the function there",
++              "[codegen][fallthroughnext]") {
++  const auto body = RunsIntoACaller();
++  CHECK(body.find(std::format("sub_{:08X}(ctx, base);", Address(4))) != std::string::npos);
++}
++
++REX_TEST_CASE("It does not call what the neighbour calls instead",
++              "[codegen][fallthroughnext]") {
++  const auto body = RunsIntoACaller();
++  CHECK(body.find(std::format("sub_{:08X}(ctx, base);", Address(6))) == std::string::npos);
++}
++
++REX_TEST_CASE("A body cut from its epilogue by a seed enters that epilogue",
++              "[codegen][fallthroughnext]") {
++  const auto body = RunsIntoItsEpilogue(nullptr);
++  CHECK(body.find("epi_fn(ctx, base);") != std::string::npos);
++}
++
++REX_TEST_CASE("The epilogue it enters is the one that gives the register back",
++              "[codegen][fallthroughnext]") {
++  std::string tree;
++  const auto body = RunsIntoItsEpilogue(&tree);
++  const auto epilogue = BodyOf(tree, "epi_fn");
++  REQUIRE_FALSE(epilogue.empty());
++  INFO(epilogue);
++  CHECK(epilogue.find("r31") != std::string::npos);
++  CHECK(epilogue.find("ld r31,-16(r1)") != std::string::npos);
++}
++
++REX_TEST_CASE("The body cut from its epilogue does not end on a bare return",
++              "[codegen][fallthroughnext]") {
++  const auto body = RunsIntoItsEpilogue(nullptr);
++  const auto call = body.find("epi_fn(ctx, base);");
++  REQUIRE(call != std::string::npos);
++  // What the defect wrote instead: the last instruction, then a return, with the epilogue and
++  // its restore never written. The call must come before the return that ends the body.
++  CHECK(body.rfind("return;") > call);
++}

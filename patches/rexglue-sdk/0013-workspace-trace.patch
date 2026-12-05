@@ -1,0 +1,259 @@
+fifa2010wc patch 0013 for ReXGlue v0.11.0 (a3e1d82): which guest site holds the title workspace
+
+Need (D-025, J4-02). The owner saw an error about storage access for the save at the main menu.
+The run that produced it ends on a SIGSEGV reading guest address 0 with r3 zero, and in the
+minute before it the title's front-end thread is told six times:
+
+    XamAlloc: the title workspace has no room for 0x30 bytes, flags 0x10000000
+
+A later measured run reaches the same point after about a minute, so it reproduces. Flags
+0x10000000 is the title workspace; XamFree is implemented and does free that workspace, and
+XAMState::FreeHeap is keyed on the exact address so it cannot swallow a workspace block by
+mistake. Nothing internal to the SDK allocates from the workspace -- the only two callers are
+XamAlloc and XamAllocEx -- so every live block was taken by the title itself. The question is
+therefore not a missing free but which of the title's own call sites keeps its blocks, and
+whether the workspace is simply too small: WorkspaceHeap::ResolveSize gives this title at least
+256 KiB, and the default is 384 KiB.
+
+Change, diagnostic only. Nothing in the behaviour of any export moves.
+
+  - WorkspaceHeap::Allocate says, when it cannot serve a request, which object refused it, how
+    many bytes are held of how many, how many live blocks and free ranges its allocator holds,
+    what size that allocator was built with, and how many blocks have been taken and given back.
+    That separates a workspace sized too small, one held by blocks nobody frees, and one that is
+    not a live object at all.
+  - Each workspace says when it is born and when it dies, with its address, and
+    TitleState::CreateWorkspace says when it replaces one -- old object and size, new object and
+    size. A reference held to a replaced workspace then shows up as a refusal by an object whose
+    death is already in the log.
+  - XamAlloc, XamAllocEx and XamFree keep the guest return address of the call they serve, so
+    the allocation path can record which guest site took each live block. When a request fails,
+    the eight sites holding the most blocks are named with what they took and gave back, and the
+    four most asked-for sizes. The failure report itself is throttled after the eighth failure
+    to one in sixty-four, which loses no fact: every failure is still counted and the count is
+    printed.
+
+No test. Like 0005, 0006 and 0009 this patch only prints what the runtime already knows, and
+the thing it has to be right about -- the arithmetic of the report -- is visible in the run it
+is written for. It reads nothing of the game.
+
+Provenance: written for this project.
+diff -ruN a/src/kernel/process.cpp b/src/kernel/process.cpp
+--- a/src/kernel/process.cpp	2026-12-02 22:37:52.806979579 +0100
++++ b/src/kernel/process.cpp	2026-12-02 22:37:52.826146886 +0100
+@@ -169,6 +169,11 @@
+                  workspace_ ? workspace_->GetSize() : 0u);
+     return;
+   }
++  // Diagnostic (D-025, J4-02): a replacement destroys the old workspace, and XAM holds a
++  // reference handed to it by CreateXAM -- so this line is where a dangling one begins.
++  REXSYS_INFO("Workspace replaced: {} of {:#x} bytes by {} of {:#x} bytes",
++              static_cast<const void*>(workspace_.get()), workspace_ ? workspace_->GetSize() : 0u,
++              static_cast<const void*>(workspace->get()), (*workspace)->GetSize());
+   workspace_ = std::move(*workspace);
+   if (object_table_) {
+     object_table_->SetWorkspace(workspace_.get());
+diff -ruN a/src/kernel/workspace_heap.cpp b/src/kernel/workspace_heap.cpp
+--- a/src/kernel/workspace_heap.cpp	2026-12-02 22:10:43.402453440 +0100
++++ b/src/kernel/workspace_heap.cpp	2026-12-02 22:37:52.826085761 +0100
+@@ -31,16 +31,28 @@
+ 
+ }  // namespace
+ 
++namespace {
++// Diagnostic counters of the workspace, file static so no header changes (D-025, J4-02).
++u64 g_workspace_takes = 0;
++u64 g_workspace_gives = 0;
++}  // namespace
++
+ WorkspaceHeap::WorkspaceHeap(Key, GuestAddressSpace& memory, u32 base, u32 size)
+     : memory_(memory),
+       base_(base),
+       size_(size),
+       ranges_(std::make_unique<BestFitRangeAllocator>(size)) {
++  // Diagnostic (D-025, J4-02): the identity of each workspace, so a reference held to one that
++  // has been replaced shows up as a failure on an object that is already dead.
++  REXSYS_INFO("Workspace {} born at {:#010x}, {:#x} bytes", static_cast<const void*>(this), base,
++              size);
+   std::lock_guard lock(memory_.allocators_mutex_);
+   memory_.workspaces_.push_back(this);
+ }
+ 
+ WorkspaceHeap::~WorkspaceHeap() {
++  REXSYS_INFO("Workspace {} dies, {:#x} of {:#x} was held", static_cast<const void*>(this),
++              ranges_->GetAllocated(), size_);
+   {
+     std::lock_guard lock(memory_.allocators_mutex_);
+     std::erase(memory_.workspaces_, this);
+@@ -81,8 +93,17 @@
+   std::lock_guard lock(mutex_);
+   const std::optional<u32> offset = ranges_->Allocate(size);
+   if (!offset) {
++    // Diagnostic (D-025, J4-02): how full the workspace is when a request cannot be served,
++    // which separates a workspace sized too small from one held by blocks nobody frees.
++    REXSYS_WARN(
++        "Workspace {} exhausted: {:#x} bytes asked, {:#x} of {:#x} held, {} blocks, "
++        "{} free ranges, allocator size {:#x}, {} taken, {} given back",
++        static_cast<const void*>(this), size, ranges_->GetAllocated(), size_,
++        ranges_->GetBlockCount(), ranges_->GetFreeRangeCount(), ranges_->GetSize(),
++        g_workspace_takes, g_workspace_gives);
+     return Err<u32>(StatusError(X_STATUS_NO_MEMORY));
+   }
++  ++g_workspace_takes;
+   const u32 address = base_ + *offset;
+   void* block = memory_.TranslateVirtual(address);
+   if (zero) {
+@@ -106,6 +127,7 @@
+     REXSYS_WARN("Workspace free of {:#010x} is not a live block, ignored", address);
+     return;
+   }
++  ++g_workspace_gives;
+   REX_PROFILE_FREE_NAMED(memory_.TranslateVirtual(address), kPoolName);
+ }
+ 
+diff -ruN a/src/xam/xam_info.cpp b/src/xam/xam_info.cpp
+--- a/src/xam/xam_info.cpp	2026-12-02 22:10:43.401335716 +0100
++++ b/src/xam/xam_info.cpp	2026-12-02 22:11:41.058271254 +0100
+@@ -36,8 +36,12 @@
+ #include <windows.h>
+ #endif
+ 
++#include <algorithm>
+ #include <cstring>
+ #include <ctime>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
+ #include <format>
+ #include <rex/kernel/thread_state.h>
+ #include <rex/kernel/types/xex.h>
+@@ -310,6 +314,83 @@
+ 
+ namespace {
+ 
++/**
++ * Diagnostic (D-025, J4-02). The title's front-end thread asks the workspace for 0x30 bytes
++ * over and over and is told there is no room, the owner sees a storage error on screen, and
++ * then the title reads through the null XamAlloc handed back. XamFree is implemented and does
++ * free the workspace, so the question is not a missing free but *whose* blocks stay: this
++ * records the guest return address that took each live block, and names the sites holding them
++ * when a request fails. It reads nothing of the game and changes no behaviour.
++ */
++struct WorkspaceTrace {
++  std::mutex mutex;
++  std::unordered_map<u32, u32> site_of_block; /**< Guest block address to the lr that took it. */
++  std::unordered_map<u32, u64> taken;         /**< Guest lr to blocks taken. */
++  std::unordered_map<u32, u64> given;         /**< Guest lr to blocks given back. */
++  std::unordered_map<u32, u64> sizes;         /**< Request size to blocks taken. */
++  u64 failures = 0;
++};
++
++WorkspaceTrace& Workspace() {
++  static WorkspaceTrace one;
++  return one;
++}
++
++/** The guest return address of the XamAlloc, XamAllocEx or XamFree call being served. */
++thread_local u32 t_xam_caller_lr = 0;
++
++void RecordWorkspaceTake(u32 address, u32 size) {
++  WorkspaceTrace& trace = Workspace();
++  std::lock_guard lock(trace.mutex);
++  trace.site_of_block[address] = t_xam_caller_lr;
++  ++trace.taken[t_xam_caller_lr];
++  ++trace.sizes[size];
++}
++
++void RecordWorkspaceGive(u32 address) {
++  WorkspaceTrace& trace = Workspace();
++  std::lock_guard lock(trace.mutex);
++  const auto found = trace.site_of_block.find(address);
++  if (found == trace.site_of_block.end()) {
++    return;
++  }
++  ++trace.given[found->second];
++  trace.site_of_block.erase(found);
++}
++
++/** Says which guest sites hold the workspace when a request cannot be served. */
++void ReportWorkspaceFailure(u32 size, u32 flags) {
++  WorkspaceTrace& trace = Workspace();
++  std::lock_guard lock(trace.mutex);
++  ++trace.failures;
++  if (trace.failures > 8 && trace.failures % 64 != 0) {
++    return;
++  }
++  std::unordered_map<u32, u64> live;
++  for (const auto& [address, site] : trace.site_of_block) {
++    ++live[site];
++  }
++  std::vector<std::pair<u32, u64>> ordered(live.begin(), live.end());
++  std::sort(ordered.begin(), ordered.end(),
++            [](const auto& one, const auto& other) { return one.second > other.second; });
++  REXXAM_WARN(
++      "XamAlloc trace: failure {} for {:#x} bytes, flags {:#010x}, from guest lr {:#010x}; "
++      "{} blocks live",
++      trace.failures, size, flags, t_xam_caller_lr, trace.site_of_block.size());
++  for (size_t i = 0; i < ordered.size() && i < 8; ++i) {
++    const u32 site = ordered[i].first;
++    REXXAM_WARN("XamAlloc trace:   guest lr {:#010x} holds {} blocks, took {}, gave back {}",
++                site, ordered[i].second, trace.taken[site], trace.given[site]);
++  }
++  std::vector<std::pair<u32, u64>> by_size(trace.sizes.begin(), trace.sizes.end());
++  std::sort(by_size.begin(), by_size.end(),
++            [](const auto& one, const auto& other) { return one.second > other.second; });
++  for (size_t i = 0; i < by_size.size() && i < 4; ++i) {
++    REXXAM_WARN("XamAlloc trace:   {:#x} bytes asked {} times", by_size[i].first,
++                by_size[i].second);
++  }
++}
++
+ u32 AllocHeapBlock(u32 flags, u32 size, MappedU32 out_ptr) {
+   if (!out_ptr) {
+     return kernel::X_E_INVALIDARG;
+@@ -335,8 +416,10 @@
+   if (!address) {
+     REXXAM_WARN("XamAlloc: the title workspace has no room for {:#x} bytes, flags {:#010x}", size,
+                 flags);
++    ReportWorkspaceFailure(size, flags);
+     return kernel::kXEOutOfMemory;
+   }
++  RecordWorkspaceTake(*address, size);
+   *out_ptr = *address;
+   return kernel::X_E_SUCCESS;
+ }
+@@ -394,6 +477,7 @@
+   if (CurrentXAM().FreeHeap(address)) {
+     return;
+   }
++  RecordWorkspaceGive(address);
+   CurrentTitle().workspace.Free(address);
+ }
+ 
+@@ -442,9 +526,23 @@
+ REX_XAM_BODY(__imp__XamLoaderGetLaunchData, rex::xam::XamLoaderGetLaunchData_entry)
+ REX_XAM_BODY(__imp__XamLoaderLaunchTitle, rex::xam::XamLoaderLaunchTitle_entry)
+ REX_XAM_BODY(__imp__XamLoaderTerminateTitle, rex::xam::XamLoaderTerminateTitle_entry)
+-REX_XAM_BODY(__imp__XamAlloc, rex::xam::XamAlloc_entry)
+-REX_XAM_BODY(__imp__XamAllocEx, rex::xam::XamAllocEx_entry)
+-REX_XAM_BODY(__imp__XamFree, rex::xam::XamFree_entry)
++/**
++ * The same as REX_XAM_BODY, keeping the guest return address of the call where the body can
++ * read it (D-025, J4-02, diagnostic).
++ */
++#define REX_XAM_BODY_TRACED(name, function)                                           \
++  namespace {                                                                         \
++  REX_FUNC(rex_xam_body_##name) {                                                     \
++    REX_XAM_BODY_ZONE(name);                                                          \
++    rex::xam::t_xam_caller_lr = static_cast<rex::u32>(ctx.lr);                         \
++    rex::ppc::GuestToHostThunk<function>(ctx, base);                                  \
++  }                                                                                   \
++  ::rex::xam::XAMBodyRegistrar rex_xam_registrar_##name{#name, &rex_xam_body_##name}; \
++  }
++
++REX_XAM_BODY_TRACED(__imp__XamAlloc, rex::xam::XamAlloc_entry)
++REX_XAM_BODY_TRACED(__imp__XamAllocEx, rex::xam::XamAllocEx_entry)
++REX_XAM_BODY_TRACED(__imp__XamFree, rex::xam::XamFree_entry)
+ REX_XAM_BODY(__imp__XamQueryLiveHiveW, rex::xam::XamQueryLiveHiveW_entry)
+ REX_XAM_BODY(__imp__XamLoaderGetDvdTrayState, rex::xam::XamLoaderGetDvdTrayState_entry)
+ REX_XAM_BODY(__imp__XamSwapDisc, rex::xam::XamSwapDisc_entry)

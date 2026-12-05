@@ -1,0 +1,189 @@
+fifa2010wc patch 0018 for ReXGlue v0.11.0 (a3e1d82): the guest timestamp bundle keeps all of its
+three fields
+
+Need (D-025, J4-06). A title does not always call the kernel to ask the time: the Xbox 360
+kernel exports `KeTimeStampBundle` at ordinal 0x00AD, three fields -- interrupt time, system
+time, tick count -- that the clock interrupt refreshes every millisecond, and titles read them
+straight out of guest memory. Upstream creates the structure, sets all three to a value, starts
+a 1 ms timer, and that timer updates **only the tick count**. Interrupt time and system time
+therefore read **zero for the life of the title**, and the comment above them says they are
+"updated at 1 ms intervals by a system timer".
+
+Anything in a title that measures a duration from those fields sees no time pass. The measured
+profile of this port's main thread is one long poll of the time -- 43% of all samples, after
+0012 removed the lock around it -- and its render thread sits in a guest timed wait that reads a
+time field out of memory, backs off with `db16cyc`, and compares the difference against 5000
+before giving up. Neither observation proves this field is the one they read [H], but a kernel
+structure that says a title has been running for zero seconds since it started is wrong on its
+own terms.
+
+Change. The 1 ms timer sets all three fields, from the same clock the kernel exports use:
+interrupt time in 100 ns units since the title started, exactly as KeQueryInterruptTime computes
+it, system time absolute, tick count in milliseconds. The initial values come from the same
+lambda, so the structure is never zero.
+
+Tests (tests/unit/kernel/timestamp_bundle_test.cpp, run in checkPhase): every field is set at
+startup, and the system time is both plausible as a file time and within a second of what
+QueryGuestSystemTime answers; and after 120 ms of sleeping the interrupt time and the system
+time have both moved forward, by at least 500 000 units of 100 ns and not absurdly more, with
+the tick count not going backwards.
+
+What this patch does not claim. That it changes what the owner sees. It is a correctness fix
+whose effect is measured separately, and the measurement is reported with the run that follows
+it.
+
+Provenance: written for this project. The structure, the ordinal and the 1 ms timer are upstream.
+diff -ruN a/src/kernel/xboxkrnl/xboxkrnl_module.cpp b/src/kernel/xboxkrnl/xboxkrnl_module.cpp
+--- a/src/kernel/xboxkrnl/xboxkrnl_module.cpp	2026-12-02 23:40:44.561317908 +0100
++++ b/src/kernel/xboxkrnl/xboxkrnl_module.cpp	2026-12-02 23:40:44.577713727 +0100
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <algorithm>
+ #include <cstring>
+ #include <memory>
+ #include <vector>
+@@ -122,17 +123,26 @@
+   kernel_version->build = 0xFFFF;
+   kernel_version->qfe = 0x8000;
+ 
+-  // Updated at 1 ms intervals by a system timer.
++  // Updated at 1 ms intervals by a system timer, as the console's clock interrupt does. All
++  // three fields: a title reads this structure directly instead of calling the kernel, and one
++  // left at zero reads as "no time has passed" for the life of the title (D-025, J4-06).
+   u32 p_ke_time_stamp_bundle = mem->SystemHeapAlloc(sizeof(X_KE_TIMESTAMP_BUNDLE));
+   auto* timestamp_bundle = mem->TranslateVirtual<X_KE_TIMESTAMP_BUNDLE*>(p_ke_time_stamp_bundle);
+   module.SetVariable(0x00AD, p_ke_time_stamp_bundle);
+-  timestamp_bundle->interrupt_time = 0;
+-  timestamp_bundle->system_time = 0;
+-  timestamp_bundle->tick_count = Clock::GetGuestUptimeMillis();
++  const auto update_timestamps = [timestamp_bundle]() {
++    // Interrupt time counts 100 ns units since the title started; system time is absolute.
++    const u64 ticks = Clock::QueryGuestTickCount();
++    const u64 frequency = std::max<u64>(1, Clock::GetGuestTickFrequency());
++    timestamp_bundle->interrupt_time =
++        ticks / frequency * 10000000 + ticks % frequency * 10000000 / frequency;
++    timestamp_bundle->system_time = Clock::QueryGuestSystemTime();
++    timestamp_bundle->tick_count = Clock::GetGuestUptimeMillis();
++  };
++  update_timestamps();
+   timestamp_bundle->reserved = 0;
+-  module.kernel.timestamp_timer = rex::platform::HighResolutionTimer::CreateRepeating(
+-      std::chrono::milliseconds(1),
+-      [timestamp_bundle]() { timestamp_bundle->tick_count = Clock::GetGuestUptimeMillis(); });
++  module.kernel.timestamp_timer =
++      rex::platform::HighResolutionTimer::CreateRepeating(std::chrono::milliseconds(1),
++                                                          update_timestamps);
+ 
+   auto kernel_globals = StateOf(runtime).GetKernelGlobals();
+   REX_ASSERT(kernel_globals != 0);
+diff -ruN a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+--- a/tests/unit/CMakeLists.txt	2026-12-02 23:41:06.803223163 +0100
++++ b/tests/unit/CMakeLists.txt	2026-12-02 23:41:13.473336134 +0100
+@@ -146,6 +146,7 @@
+   base/stream_test.cpp
+   base/chrono_test.cpp
+   base/clock_test.cpp
++  kernel/timestamp_bundle_test.cpp
+   base/color_test.cpp
+   base/result_macros_test.cpp
+   ppc/mmio_test.cpp
+diff -ruN a/tests/unit/kernel/timestamp_bundle_test.cpp b/tests/unit/kernel/timestamp_bundle_test.cpp
+--- a/tests/unit/kernel/timestamp_bundle_test.cpp	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/unit/kernel/timestamp_bundle_test.cpp	2026-12-02 23:44:38.352851482 +0100
+@@ -0,0 +1,94 @@
++/**
++ * @file        tests/unit/kernel/timestamp_bundle_test.cpp
++ *
++ * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
++ *              All rights reserved.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include "rex_test.h"
++
++#include <chrono>
++#include <thread>
++
++#include <rex/chrono.h>
++#include <rex/kernel/heap.h>
++#include <rex/kernel/module.h>
++#include <rex/kernel/object/module_object.h>
++#include <rex/kernel/object/object.h>
++#include <rex/kernel/object/object_table.h>
++#include <rex/kernel/title_runtime.h>
++
++#include "kernel/kernel_fixture.h"
++#include "kernel/title_state.h"
++
++using rex::be_u32;
++using rex::be_u64;
++using rex::u32;
++using rex::test::KernelFixture;
++
++namespace {
++
++/** The guest address of the KeTimeStampBundle the kernel module exports at ordinal 0x00AD. */
++u32 BundleAddress(rex::kernel::TitleRuntime& runtime) {
++  const auto kernel_module = runtime.GetModuleRegistry().FindKernelModule("xboxkrnl.exe");
++  REQUIRE(kernel_module.has_value());
++  if (!kernel_module) {
++    return 0;
++  }
++  auto module = runtime.GetObjectTable().Get<rex::kernel::ModuleObject>(*kernel_module);
++  REQUIRE(module);
++  return module->GetVariable(0x00AD);
++}
++
++struct Bundle {
++  rex::u64 interrupt_time;
++  rex::u64 system_time;
++  u32 tick_count;
++};
++
++Bundle Read(rex::kernel::GuestAddressSpace* memory, u32 address) {
++  const auto* interrupt = memory->TranslateVirtual<const be_u64*>(address);
++  const auto* system = memory->TranslateVirtual<const be_u64*>(address + 8);
++  const auto* ticks = memory->TranslateVirtual<const be_u32*>(address + 0x10);
++  return {*interrupt, *system, *ticks};
++}
++
++}  // namespace
++
++REX_TEST_CASE("Every field of KeTimeStampBundle is set, not only the tick count",
++              "[kernel][clock]") {
++  // A title reads this structure directly rather than calling the kernel, so a field left at
++  // zero reads as "no time has passed" for the life of the title (D-025, J4-06).
++  KernelFixture fixture;
++  auto* memory = StateOf(fixture.GetRuntime()).GetAddressSpace();
++  const u32 address = BundleAddress(fixture.GetRuntime());
++  REQUIRE(address != 0);
++  const Bundle bundle = Read(memory, address);
++  CHECK(bundle.system_time != 0);
++  CHECK(bundle.system_time > 0x01C00000'00000000ull);  // after 1 January 2000, in file time
++  const rex::u64 host_system_time = rex::Clock::QueryGuestSystemTime();
++  constexpr rex::u64 kOneSecond = 10000000;
++  CHECK(bundle.system_time + kOneSecond > host_system_time);
++  CHECK(bundle.system_time < host_system_time + kOneSecond);
++}
++
++REX_TEST_CASE("KeTimeStampBundle moves forward while the title runs", "[kernel][clock]") {
++  KernelFixture fixture;
++  auto* memory = StateOf(fixture.GetRuntime()).GetAddressSpace();
++  const u32 address = BundleAddress(fixture.GetRuntime());
++  REQUIRE(address != 0);
++  const Bundle before = Read(memory, address);
++  std::this_thread::sleep_for(std::chrono::milliseconds(120));
++  const Bundle after = Read(memory, address);
++  // The timer runs at 1 ms, so 120 ms must show on every field.
++  CHECK(after.interrupt_time > before.interrupt_time);
++  CHECK(after.system_time > before.system_time);
++  CHECK(after.tick_count >= before.tick_count);
++  // Interrupt time counts 100 ns units: 120 ms is at least 1 000 000 of them, and the test
++  // tolerates a slow machine on the upper side.
++  CHECK(after.interrupt_time - before.interrupt_time > 500000);
++  CHECK(after.interrupt_time - before.interrupt_time < 100000000);
++}

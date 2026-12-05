@@ -1,0 +1,98 @@
+fifa2010wc patch 0035 for ReXGlue v0.11.0 (a3e1d82): name the guest buffer that already holds the NaN
+
+Need (D-025, J4-09, mandate B). Patch 0034 gave the first write that is not a number in each of the
+eight regions, and two of them stand apart: **c4 and c32 receive the pristine canonical NaN**,
+`0x7FC00000`, while c92, c164, c229 and the later block writes at c96, c128 and c192 all receive
+`0xFFC00000` -- the same NaN after an operation that flips the sign, which vnmsubfp does, being
+emitted as xor(..., 0x80000000). So c4 and c32 are the closest the GPU side can get to the source.
+
+And c32 sits in c32 to c63, which patch 0029 measured as fed by **LOAD_ALU_CONSTANT**: 124 160
+dwords a second in the contaminated scene. That packet is the only one that loads constants **from
+guest memory** and therefore the only one that carries the **address** of the title's own buffer.
+Every other measurement so far has been taken at the register, where only what the command stream
+delivers can be seen.
+
+Change, diagnostic only. Two parts.
+
+The constant load watch of patch 0031 was set to c64 to c191, the band. It now watches the whole
+256 constant block. Watching the band alone looked past the one place where the source can be
+named, which is a defect of my own framing rather than of the instrument.
+
+And in ExecutePacketType3_LOAD_ALU_CONSTANT, the first load of type 0 whose source data already
+holds a value that is not a number is reported **once for the whole run**: the guest address, the
+size in dwords, the destination constant and the index within the load, the offending value, and
+the first four dwords of the source. That address is the title's own array, one hop closer to the
+producer than anything measured so far.
+
+Nothing beyond those four dwords is dumped. The mandate asks for bounded captures and metadata, and
+four dwords is what identifies a buffer without copying its contents.
+
+An open item is recorded with this patch rather than built upon. In the same second of the same
+scene, the per-region counters disagree: c32 to c63 shows 77 760 dwords at the register and 124 160
+by the memory path, and a path total cannot exceed the total at the register. One of the two
+counters attributes something wrongly -- most likely the memory counter, which counts what a packet
+asks for rather than what reaches a register. It does not affect the first-write records of patch
+0034, which are taken at the register, nor this patch, which reports an address and not a count,
+but it does mean the per-region path figures of patch 0029 are not to be trusted for arithmetic
+until that is resolved.
+
+A defect of mine caught by the first build, written down rather than quietly fixed: the source
+dwords come from memory::load<be_u32>, which returns an endian wrapper with no std::formatter, so
+the format call failed to compile. Every one of them is now cast to u32 explicitly. I had cast the
+three conditional arguments and missed the unconditional one, which is exactly the kind of
+asymmetry a compiler is better at noticing than I am.
+
+Provenance: written for this project. The packet and its address field are upstream.
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -514,7 +514,11 @@
+ rex::gpu::ConstantLoadWatch& ConstantWatch() {
+   static rex::gpu::ConstantLoadWatch watch = [] {
+     rex::gpu::ConstantLoadWatch fresh;
+-    fresh.Watch(64, 192);
++    // The whole block, not the band (D-025, J4-09). c32 is one of only two constants that receive
++    // the pristine canonical NaN, and c32 to c63 is fed by LOAD_ALU_CONSTANT -- the one packet that
++    // carries the guest address of the title's own buffer. Watching only c64 to c191 looked past
++    // the one place the source can be named.
++    fresh.Watch(0, 256);
+     return fresh;
+   }();
+   return watch;
+@@ -1810,6 +1814,37 @@
+   u32 type = (offset_type >> 16) & 0xFF;
+   ConstantWriteCounts& counts = ConstantWrites();
+   ++counts.loads_by_type[type < 8 ? type : 7];
++  // Diagnostic (D-025, J4-09, mandate B). This packet loads constants from guest memory and
++  // carries the address it reads. If the data it brings already holds a value that is not a
++  // number, that address is the title's own buffer -- one hop closer to the producer than any
++  // measurement taken at the register, which sees only what the command stream delivers. Kept
++  // once for the whole run, with the destination and the payload, and nothing is dumped beyond
++  // the four dwords that identify it.
++  if (type == 0) {
++    u32* source = GetPhysicalForWrite<u32>(physical_memory_, address, size_dwords * sizeof(u32));
++    static bool named = false;
++    if (source && !named) {
++      for (u32 i = 0; i < size_dwords; ++i) {
++        const u32 word = memory::load<be_u32>(source + i);
++        if (rex::gpu::ShapeOf(word) != rex::gpu::FloatShape::kNaN &&
++            rex::gpu::ShapeOf(word) != rex::gpu::FloatShape::kInfinity) {
++          continue;
++        }
++        named = true;
++        const u32 constant = (index + i) / 4;
++        REXGPU_INFO(
++            "constant load carrying a value that is not a number: guest address {:#010x}, {} "
++            "dwords, destination constant c{} (index {} of this load), value {:08x}; first four "
++            "dwords of the source {:08x} {:08x} {:08x} {:08x}",
++            address, size_dwords, constant, i, word,
++            static_cast<u32>(memory::load<be_u32>(source)),
++            size_dwords > 1 ? static_cast<u32>(memory::load<be_u32>(source + 1)) : 0u,
++            size_dwords > 2 ? static_cast<u32>(memory::load<be_u32>(source + 2)) : 0u,
++            size_dwords > 3 ? static_cast<u32>(memory::load<be_u32>(source + 3)) : 0u);
++        break;
++      }
++    }
++  }
+   u32* xlat_address =
+       GetPhysicalForWrite<u32>(physical_memory_, address, size_dwords * sizeof(u32));
+   if (!xlat_address) {

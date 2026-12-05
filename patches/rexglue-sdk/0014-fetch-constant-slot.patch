@@ -1,0 +1,131 @@
+fifa2010wc patch 0014 for ReXGlue v0.11.0 (a3e1d82): which slot an invalid fetch constant is in
+
+Need (D-025, J4-08). The owner's validated run printed 28 560 warnings in six minutes, and
+28 562 of 28 739 log lines were that one message. Two constants account for all of them, and
+decoding their six dwords shows everything but the two type bits is coherent:
+
+    0802D800 0F0D9086 001FE3FF 00A80C14 00000003 00000A01
+      linear 1024x256 k_8_8_8_8, pitch 1024, clamp to border, base 0x0F0D9000
+    0800D800 1331F052 003FE3FF 00A80D10 00000003 00000A01
+      linear 1024x512 k_DXT1, pitch 1024, base 0x13318000
+
+A pitch that matches the width twice over is not what a stale or half-written register looks
+like, so the words were written on purpose. Two readings remain, and the message as it stands
+cannot separate them: the title left a slot it does not sample with its type bits clear and the
+binding loop asks for it anyway because the *shader* declares it, or the slot is really sampled
+and the title wrote the type wrongly. What the message does not say is which slot it is -- and
+the slot is what connects the constant to the shader that declared it.
+
+Change, diagnostic only. The binding loop makes the slot it is asking about available to the
+check, so the warning names it, and one line is kept per distinct slot and constant rather than
+one per draw -- the first sight, then at 64, at 4096 and every 65 536 after, each line carrying
+the running count. No occurrence stops being counted and nothing is hidden: this is not the
+`allow_invalid_fetch_constants` setting, which would skip the check, and it is not done for
+speed -- the same run has no logging symbol anywhere in its profile, so the 28 560 lines cost
+nothing measurable.
+
+What stays open. Whether the shader samples that slot. The draw is not dropped either way: the
+key stays invalid, the binding is reset, and the texture is simply not bound, so those draws
+sample an unbound texture. Whether that shows on screen is for the owner to say at the next
+visual check.
+
+No test, like the other diagnostic patches of this series.
+
+Provenance: written for this project. The message and the setting are upstream (Xenia,
+src/gpu/texture_cache.cc, BSD-3).
+diff -ruN a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
+--- a/src/gpu/xenos/pipeline/texture/cache.cpp	2026-12-02 22:12:25.812451198 +0100
++++ b/src/gpu/xenos/pipeline/texture/cache.cpp	2026-12-02 22:13:33.288707899 +0100
+@@ -10,6 +10,9 @@
+  */
+ 
+ #include <algorithm>
++#include <array>
++#include <map>
++#include <mutex>
+ #include <cstdint>
+ #include <utility>
+ 
+@@ -27,6 +30,50 @@
+ 
+ namespace rex::gpu {
+ 
++namespace {
++
++/**
++ * Diagnostic (D-025, J4-08). A measured run of one title printed the same "invalid type"
++ * texture fetch constant 28 560 times in six minutes, from two constants that are coherent in
++ * every other field: a linear 1024x256 k_8_8_8_8 and a 1024x512 k_DXT1, each with a pitch that
++ * matches its width, plausible clamp modes, filters and swizzles. Only the two type bits read
++ * as invalid. The shader declares the slot, so the binding loop asks for it; what is not known
++ * is whether the title ever meant that slot to be sampled.
++ *
++ * This names the slot, which the message did not, and keeps one line per distinct slot and
++ * constant instead of one per draw. No fact is lost: every occurrence is counted, and the count
++ * is printed as it grows. It is not a way to make the warning quieter for speed -- the same run
++ * shows no logging symbol anywhere in its profile.
++ */
++struct InvalidFetchReport {
++  std::mutex mutex;
++  std::map<std::array<u32, 7>, u64> seen; /**< Slot and the six dwords, to occurrences. */
++};
++
++InvalidFetchReport& InvalidFetches() {
++  static InvalidFetchReport one;
++  return one;
++}
++
++constexpr u32 kUnknownFetchSlot = 0xFFFFFFFF;
++
++/** The fetch constant slot the binding loop is asking about, kUnknownFetchSlot outside it. */
++thread_local u32 t_fetch_slot = kUnknownFetchSlot;
++
++/** True when this slot and constant are worth a line. Counts either way. */
++bool ShouldReportInvalidFetch(const xenos::TextureFetch& fetch, u64& occurrences) {
++  const std::array<u32, 7> key{t_fetch_slot,  fetch.dword_0, fetch.dword_1, fetch.dword_2,
++                               fetch.dword_3, fetch.dword_4, fetch.dword_5};
++  InvalidFetchReport& report = InvalidFetches();
++  std::lock_guard lock(report.mutex);
++  const u64 count = ++report.seen[key];
++  occurrences = count;
++  // The first sight of a constant, then on a widening scale, so the count stays visible.
++  return count == 1 || count == 64 || count == 4096 || count % 65536 == 0;
++}
++
++}  // namespace
++
+ // Order matches LoadShaderIndex.
+ const TextureCache::LoadShaderInfo TextureCache::kLoadShaderInfo[kLoadShaderCount] = {
+     {3, 4, 1, 4}, {4, 4, 2, 4}, {4, 4, 4, 3}, {4, 4, 8, 2}, {4, 4, 16, 1}, {4, 4, 2, 4},
+@@ -297,7 +344,9 @@
+     xenos::TextureFetch fetch = regs.GetTextureFetch(index);
+     TextureKey old_key = binding.key;
+     u8 old_swizzled_signs = binding.swizzled_signs;
++    t_fetch_slot = index;
+     GetTextureKeyFromFetchConstant(fetch, binding.key, &binding.swizzled_signs);
++    t_fetch_slot = kUnknownFetchSlot;
+     texture_bindings_in_sync_ |= index_bit;
+     if (!binding.key.is_valid) {
+       if (old_key.is_valid) {
+@@ -692,12 +741,15 @@
+       if (settings_.allow_invalid_fetch_constants.Get()) {
+         break;
+       }
+-      REXGPU_WARN(
+-          "Texture fetch constant ({:08X} {:08X} {:08X} {:08X} {:08X} {:08X}) "
+-          "has \"invalid\" type! This is incorrect behavior, but you can try "
+-          "bypassing this by setting "
+-          "xenos.allow_invalid_fetch_constants=true.",
+-          fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
++      if (u64 occurrences = 0; ShouldReportInvalidFetch(fetch, occurrences)) {
++        REXGPU_WARN(
++            "Texture fetch constant of slot {} ({:08X} {:08X} {:08X} {:08X} {:08X} {:08X}) "
++            "has \"invalid\" type, seen {} times! This is incorrect behavior, but you can try "
++            "bypassing this by setting "
++            "xenos.allow_invalid_fetch_constants=true.",
++            static_cast<i32>(t_fetch_slot), fetch.dword_0, fetch.dword_1, fetch.dword_2,
++            fetch.dword_3, fetch.dword_4, fetch.dword_5, occurrences);
++      }
+       return;
+     default:
+       REXGPU_WARN(

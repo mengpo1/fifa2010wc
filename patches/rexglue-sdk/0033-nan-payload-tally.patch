@@ -1,0 +1,212 @@
+fifa2010wc patch 0033 for ReXGlue v0.11.0 (a3e1d82): is the NaN a poison fill or arithmetic residue
+
+Need (D-025, J4-08, mandate B). Patch 0032 answered the split, and the answer was one-sided enough
+to redirect the investigation.
+
+In a match, the float constant block receives **8 453 164 NaN a second and not one infinity** --
+zero in every one of the eight regions, over 251 reported windows. And the first offending write,
+kept once for the run, is **c32 holding 0x7FC00000** at a moment when the frame carried 396.8 draws,
+which is a menu and not the match.
+
+That kills the mechanism named in §32.4 of the report. The chain I had proposed -- a dot product
+cancelling to exactly zero, then vrsqrtefp turning that zero into an infinity, then zero times
+infinity giving a NaN -- would leave **infinities** in the data. There are none. Arithmetic
+producing eight million NaN a second would also overflow somewhere and leave an infinity somewhere,
+and it does not.
+
+0x7FC00000 is the canonical quiet NaN. It is what both PowerPC and x86 produce for an invalid
+operation, and it is equally what a program writes deliberately to mark a value as not set. So the
+payload decides: one pattern and nothing else is a poison fill, and a spread of payloads is the
+residue of arithmetic, because an operation on differing operands propagates differing mantissas.
+The two call for opposite investigations -- "find the step that should have overwritten the fill"
+against "find the operation that produced the NaN".
+
+Change, diagnostic only. A tally keeps, per reporting window, how many NaN carry the canonical
+payload and how many carry anything else, with eight distinct payloads and their counts, and the
+writes past that bound counted rather than dropped. The logic lives in
+gpu/xenos/constant_watch.h beside ShapeOf and the load watch, and carries three synthetic tests of
+its own: the canonical payload separated from another, the bound exceeded with both totals still
+accounting for every write, and a reset that clears the counts while keeping the payloads already
+learnt.
+
+Cost: one comparison and a scan of at most eight entries per NaN written. The scan is over a table
+that will hold one entry if the reading is a poison fill, which is the case this patch exists to
+confirm or refute.
+
+Nothing is dropped, added or reordered, no packet changes, and no value is modified. In particular
+the NaN are not replaced: the mandate forbids it, and the measurement would die with them.
+
+Provenance: written for this project.
+--- a/src/gpu/xenos/constant_watch.h
++++ b/src/gpu/xenos/constant_watch.h
+@@ -40,6 +40,72 @@
+ }
+ 
+ /**
++ * Tallies the payloads of the NaN values written to a watched region.
++ *
++ * Why the payload matters. 0x7FC00000 is the canonical quiet NaN: it is what both PowerPC and x86
++ * produce for an invalid operation, and it is also what a program writes deliberately to mark a
++ * value as not set. A region filled with that one pattern and nothing else looks like a poison
++ * fill; a spread of payloads looks like the residue of arithmetic, since an operation on differing
++ * operands propagates differing mantissas. The two call for opposite investigations, and the
++ * payload is what separates them.
++ *
++ * Bounded by construction: eight distinct payloads are kept with their counts, and the writes past
++ * that bound are counted rather than dropped in silence.
++ */
++class NaNPayloadTally final {
++ public:
++  static constexpr u32 kSlots = 8;
++  static constexpr u32 kCanonicalQuietNaN = 0x7FC00000U;
++
++  /** Records one NaN payload. The caller has already established that the value is a NaN. */
++  void Record(u32 bits) noexcept {
++    if (bits == kCanonicalQuietNaN) {
++      ++canonical_;
++    } else {
++      ++other_;
++    }
++    u32 slot = 0;
++    for (; slot < kinds_; ++slot) {
++      if (payload_[slot] == bits) {
++        ++count_[slot];
++        return;
++      }
++    }
++    if (kinds_ < kSlots) {
++      payload_[kinds_] = bits;
++      count_[kinds_] = 1;
++      ++kinds_;
++      return;
++    }
++    ++past_the_bound_;
++  }
++
++  void ResetCounts() noexcept {
++    canonical_ = 0;
++    other_ = 0;
++    past_the_bound_ = 0;
++    for (u32 i = 0; i < kinds_; ++i) {
++      count_[i] = 0;
++    }
++  }
++
++  [[nodiscard]] u64 canonical() const noexcept { return canonical_; }
++  [[nodiscard]] u64 other() const noexcept { return other_; }
++  [[nodiscard]] u32 kinds() const noexcept { return kinds_; }
++  [[nodiscard]] u32 payload(u32 index) const noexcept { return payload_[index]; }
++  [[nodiscard]] u64 count(u32 index) const noexcept { return count_[index]; }
++  [[nodiscard]] u64 past_the_bound() const noexcept { return past_the_bound_; }
++
++ private:
++  u64 canonical_ = 0;
++  u64 other_ = 0;
++  u32 payload_[kSlots] = {};
++  u64 count_[kSlots] = {};
++  u32 kinds_ = 0;
++  u64 past_the_bound_ = 0;
++};
++
++/**
+  * Watches the writes that feed one window of the shader float constants, and answers three
+  * questions with aggregates and bounded captures rather than a line per value.
+  *
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -491,6 +491,17 @@
+  * The window is c64 to c191, the band patch 0030 measured. The logic lives in
+  * gpu/xenos/constant_watch.h, which holds no pointer and does no I/O, and has synthetic tests.
+  */
++/**
++ * Diagnostic (D-025, J4-08). Patch 0032 measured 8.45 million NaN a second written into the float
++ * constant block and **not one infinity**, with the first offending write being c32 holding
++ * 0x7FC00000. The payload is what separates a poison fill from arithmetic residue, and this tallies
++ * it. The logic is in gpu/xenos/constant_watch.h with its own synthetic tests.
++ */
++rex::gpu::NaNPayloadTally& NaNPayloads() {
++  static rex::gpu::NaNPayloadTally tally;
++  return tally;
++}
++
+ rex::gpu::ConstantLoadWatch& ConstantWatch() {
+   static rex::gpu::ConstantLoadWatch watch = [] {
+     rex::gpu::ConstantLoadWatch fresh;
+@@ -589,6 +600,20 @@
+         "dwords kept: {}",
+         watch.capture_first_constant(), watch.capture_dwords(), words);
+   }
++  const rex::gpu::NaNPayloadTally& payloads = NaNPayloads();
++  if (payloads.canonical() || payloads.other()) {
++    REXGPU_INFO(
++        "NaN payloads written to the constant block: {} canonical 0x7FC00000, {} other, {} "
++        "distinct payloads kept, {} past the bound",
++        payloads.canonical(), payloads.other(), payloads.kinds(), payloads.past_the_bound());
++    for (u32 slot = 0; slot < payloads.kinds(); ++slot) {
++      if (payloads.count(slot)) {
++        REXGPU_INFO("NaN payload {:08x}: {} writes", payloads.payload(slot),
++                    payloads.count(slot));
++      }
++    }
++  }
++  NaNPayloads().ResetCounts();
+   ConstantWatch().ResetCounts();
+ 
+   const bool keep_first_seen = counts.first_seen;
+@@ -637,6 +662,7 @@
+       ++counts.not_finite[region];
+       if (shape == rex::gpu::FloatShape::kNaN) {
+         ++counts.nan[region];
++        NaNPayloads().Record(value);
+       } else {
+         ++counts.infinity[region];
+       }
+--- a/tests/unit/gpu/constant_watch_test.cpp
++++ b/tests/unit/gpu/constant_watch_test.cpp
+@@ -15,6 +15,7 @@
+ 
+ using rex::gpu::ConstantLoadWatch;
+ using rex::gpu::FloatShape;
++using rex::gpu::NaNPayloadTally;
+ using rex::gpu::ShapeOf;
+ 
+ namespace {
+@@ -190,3 +191,38 @@
+   CHECK(watch.Touches(255 * 4, 4));
+   CHECK_FALSE(watch.Touches(256 * 4, 4));
+ }
++
++REX_TEST_CASE("the NaN tally separates the canonical payload from the rest", "[gpu]") {
++  NaNPayloadTally tally;
++  tally.Record(NaNPayloadTally::kCanonicalQuietNaN);
++  tally.Record(NaNPayloadTally::kCanonicalQuietNaN);
++  tally.Record(0x7FC00001);
++  CHECK(tally.canonical() == 2);
++  CHECK(tally.other() == 1);
++  REQUIRE(tally.kinds() == 2);
++  CHECK(tally.payload(0) == NaNPayloadTally::kCanonicalQuietNaN);
++  CHECK(tally.count(0) == 2);
++  CHECK(tally.payload(1) == 0x7FC00001);
++  CHECK(tally.count(1) == 1);
++}
++
++REX_TEST_CASE("the NaN tally counts payloads past its bound", "[gpu]") {
++  NaNPayloadTally tally;
++  for (u32 i = 0; i < NaNPayloadTally::kSlots + 5; ++i) {
++    tally.Record(0x7FC00000 + i);
++  }
++  CHECK(tally.kinds() == NaNPayloadTally::kSlots);
++  CHECK(tally.past_the_bound() == 5);
++  // Every write is still accounted for in the two totals.
++  CHECK(tally.canonical() + tally.other() == NaNPayloadTally::kSlots + 5);
++}
++
++REX_TEST_CASE("resetting the NaN tally keeps the payloads it has learnt", "[gpu]") {
++  NaNPayloadTally tally;
++  tally.Record(NaNPayloadTally::kCanonicalQuietNaN);
++  tally.ResetCounts();
++  CHECK(tally.canonical() == 0);
++  REQUIRE(tally.kinds() == 1);
++  CHECK(tally.payload(0) == NaNPayloadTally::kCanonicalQuietNaN);
++  CHECK(tally.count(0) == 0);
++}

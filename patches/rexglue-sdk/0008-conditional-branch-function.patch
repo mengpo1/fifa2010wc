@@ -1,0 +1,282 @@
+fifa2010wc patch 0008 for ReXGlue v0.11.0 (a3e1d82), on top of 0002, 0003, 0004 and 0007: a
+conditional branch to a known function calls it
+
+Need (D-025, J3): with 0007 and G-5 the second module finishes its DllMain, the title reaches
+its asset threads, and it then dies on REXCPU_FATAL, "Unresolved branch from 0x831FCB80 to
+0x831FCB20", on its main thread inside the constructor list. 0x831FCB20 is a configured
+function of the module, written and registered under that very name; 0x831FCB80 is a `bne`
+sixteen bytes inside sub_831FCB70. The generated code of the module holds 215 of these fatal
+calls, which the builder counts as "unresolved conditional branch, no call target" (214 at
+the run of this patch), each one a path that ends the title the moment the game takes it.
+
+Cause: writing a conditional branch the classification calls a function, the builder asks
+FindCallTarget for the branch's own address and refuses when the scan recorded no call edge
+there -- although the target it holds is a function and the graph names it.
+
+An independent review (D-028) objected that the scan does record an edge for a conditional
+branch out of a body, so the only way to reach this refusal would be a target that was
+*internal* when the body was scanned and a function only afterwards -- in which case the body
+would already carry `loc_<target>:` and a goto would be the right emission. The measurement
+says otherwise for the site that ended the title: the body of sub_831FCB70 carries no label
+for 0x831FCB20, so no goto was available there and entering the function is what the
+instruction means. The objection is recorded because it holds for any site where the body does
+carry the label; none has been observed.
+
+Change: when no edge was recorded and a function of the graph begins at the target, the branch
+enters that function. It enters it by a tail call, where a tail call is allowed: such a branch
+backwards is how a loop whose head a seed named a function of its own reaches that head again,
+and a call would spend a frame of the host stack on every turn of it. The fatal stays for a
+target no function begins at, which is the case that is genuinely unresolved.
+
+Tests (tests/unit/codegen/conditional_branch_function_test.cpp, run in checkPhase): on a
+synthetic image of three functions, no game data, one branches on a condition to another; the
+body written enters it by a tail call and holds no fatal call.
+
+Provenance: written for this project against v0.11.0 (a3e1d82). Not a patch of project A: its
+series holds nothing about this path. Touches no XEX or cryptography file (O3, D-015).
+
+diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
+diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
+diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
+diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
+diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
+diff -ruN a/src/codegen/builder/context.cpp b/src/codegen/builder/context.cpp
+--- a/src/codegen/builder/context.cpp
++++ b/src/codegen/builder/context.cpp
+@@ -404,16 +404,43 @@
+       break;
+ 
+     case TargetType::kFunction:
+-    case TargetType::kImport:
+-      if (const auto* call_target = FindCallTarget(base)) {
+-        if (call_target->IsFunction()) {
+-          auto* target_fn = call_target->AsFunction();
+-          emit_ctx.Reference(target_fn->GetName());
+-          Println("\tif ({}{}.{}) {{", negate ? "!" : "", CR(insn.operands[0]), cond);
+-          Println("\t\t{}(ctx, base);", target_fn->GetName());
++    case TargetType::kImport: {
++      // The function the branch enters: the one the edge recorded at this address names, or,
++      // when the scan recorded no edge here -- which it does not for every conditional
++      // branch -- the one the graph has at the target. Refusing on the missing edge alone
++      // wrote a fatal call into a path the title does take.
++      const FunctionNode* entered = nullptr;
++      const auto* call_target = FindCallTarget(base);
++      if (call_target && call_target->IsFunction()) {
++        entered = call_target->AsFunction();
++      } else if (!call_target) {
++        const FunctionNode* known = GetGraph().GetFunction(target);
++        // Not a stub: entering a function without blocks runs nothing and returns, which
++        // turns a loud refusal into a silent wrong answer. Not longjmp or setjmp either:
++        // EmitFunctionCall writes what those two need, and this path does not.
++        const auto& cfg = GetConfig();
++        const bool special = target == cfg.longjmp_address || target == cfg.setjmp_address;
++        entered = known && !known->IsImport() && !known->GetBlocks().empty() && !special
++                      ? known
++                      : nullptr;
++      }
++      if (entered) {
++        emit_ctx.Reference(entered->GetName());
++        Println("\tif ({}{}.{}) {{", negate ? "!" : "", CR(insn.operands[0]), cond);
++        // A tail call where one is allowed, not a call and a return: a conditional branch
++        // backwards is how a loop whose head a seed named a function of its own reaches that
++        // head again, and a call would spend a frame of the host stack on every turn of it.
++        if (CanTailCall() && !entered->GetMillicode() && !entered->IsRegisterSharing()) {
++          Println("\t\tREX_MUSTTAIL return {}(ctx, base);", entered->GetName());
++        } else {
++          // Through EmitCallToFunction, so a register-sharing target gets its sync and a
++          // millicode target its r11 and r12 back.
++          EmitCallToFunction(*entered);
+           Println("\t\treturn;");
+-          Println("\t}}");
+-        } else if (call_target->IsImport()) {
++        }
++        Println("\t}}");
++      } else if (call_target) {
++        if (call_target->IsImport()) {
+           const auto& import_target = std::get<CallTarget::ToImport>(call_target->value);
+           std::string func_name = "__imp__" + import_target.name;
+           std::replace(func_name.begin(), func_name.end(), '@', '_');
+@@ -431,6 +458,7 @@
+                 negate ? "!" : "", CR(insn.operands[0]), cond, base, target);
+       }
+       break;
++    }
+ 
+     case TargetType::kUnknown:
+       REXCG_ERROR("Unresolved conditional branch to 0x{:08X} from 0x{:08X}", target, base);
+diff -ruN a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -236,6 +236,7 @@
+   codegen/skip_lr_test.cpp
+   codegen/call_usage_test.cpp
+   codegen/ctr_branch_test.cpp
++  codegen/conditional_branch_function_test.cpp
+   codegen/entry_above_loop_test.cpp
+   codegen/fall_through_next_test.cpp
+   codegen/function_scanner_test.cpp
+diff -ruN a/tests/unit/codegen/conditional_branch_function_test.cpp b/tests/unit/codegen/conditional_branch_function_test.cpp
+--- /dev/null
++++ b/tests/unit/codegen/conditional_branch_function_test.cpp
+@@ -0,0 +1,161 @@
++/**
++ * @file        tests/unit/codegen/conditional_branch_function_test.cpp
++ * @brief       A conditional branch to a known function enters it (fifa2010wc patch)
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include "code_image.h"
++#include "rex_test.h"
++#include "temp_folder.h"
++
++#include <format>
++#include <string>
++#include <vector>
++
++namespace {
++
++using rex::i32;
++using rex::u32;
++
++constexpr u32 kBlr = 0x4E800020;
++constexpr u32 kNop = 0x60000000;
++constexpr u32 kCmplwi = 0x280B0000;  // cmplwi cr0,r11,0
++constexpr u32 kEntryIndex = 0;       // the first function of an image is its entry point
++
++constexpr u32 Address(u32 index) {
++  return rex::test::kCodeImageBase + rex::test::kCodeImageCodeOffset + index * 4;
++}
++
++/** bne: bc 4,2,target, a conditional branch on the condition register. */
++constexpr u32 Bne(u32 from_index, u32 to_index) {
++  return 0x40820000 |
++         ((static_cast<i32>(to_index) - static_cast<i32>(from_index)) * 4 & 0x0000FFFC);
++}
++
++std::string BodyOf(const rex::test::TempFolder& folder, u32 index) {
++  const auto tree = rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
++  const auto begin = tree.find(std::format("DEFINE_REX_FUNC(sub_{:08X})", Address(index)));
++  if (begin == std::string::npos) {
++    return {};
++  }
++  return tree.substr(begin, tree.find("\n}\n", begin) - begin);
++}
++
++/** Generates one image and returns the body of the function at from_index. */
++std::string Generate(const std::vector<u32>& words,
++                     const std::vector<rex::test::PDataEntry>& pdata, u32 from_index,
++                     std::string_view extra_manifest = {}) {
++  rex::test::TempFolder folder;
++  const auto result = rex::test::GenerateFromImage(
++      folder, rex::test::BuildCodeImage(words, pdata), extra_manifest, /*force=*/false);
++  INFO((result ? std::string() : result.error().message));
++  REQUIRE(result);
++  const auto body = BodyOf(folder, from_index);
++  REQUIRE_FALSE(body.empty());
++  return body;
++}
++
++constexpr u32 kFromIndex = 1;
++constexpr u32 kBranchIndex = 2;
++constexpr u32 kTargetIndex = 4;
++
++/**
++ * Three functions of a synthetic image, no game data: one branches on a condition to another,
++ * which is where a jump into a neighbour's code lands once a seed names a function there.
++ */
++std::string Forwards() {
++  const std::vector<u32> words = {kBlr, kCmplwi, Bne(kBranchIndex, kTargetIndex), kBlr, kBlr};
++  const std::vector<rex::test::PDataEntry> pdata = {
++      {Address(kEntryIndex), 1}, {Address(kFromIndex), 3}, {Address(kTargetIndex), 1}};
++  return Generate(words, pdata, kFromIndex);
++}
++
++/**
++ * The same, backwards: the head of a loop the branch runs again. A call and a return would
++ * spend a frame of the host stack on every turn, so this one must be a tail call.
++ */
++std::string Backwards() {
++  constexpr u32 kHeadIndex = 1;
++  constexpr u32 kBodyIndex = 2;
++  const std::vector<u32> words = {kBlr, kNop, kCmplwi, Bne(3, kHeadIndex), kBlr};
++  const std::vector<rex::test::PDataEntry> pdata = {
++      {Address(kEntryIndex), 1}, {Address(kHeadIndex), 1}, {Address(kBodyIndex), 3}};
++  return Generate(words, pdata, kBodyIndex);
++}
++
++/**
++ * A conditional branch to an address no function begins at: still unresolved, and the fatal
++ * call stays. This holds the change to the case it is for.
++ */
++std::string ToNoFunction() {
++  const std::vector<u32> words = {kBlr, kCmplwi, Bne(2, 6), kBlr, kNop, kNop, kNop, kBlr};
++  const std::vector<rex::test::PDataEntry> pdata = {{Address(kEntryIndex), 1},
++                                                    {Address(kFromIndex), 3}};
++  return Generate(words, pdata, kFromIndex);
++}
++
++/**
++ * A seed of the configuration names a function inside the body of another, and a conditional
++ * branch of a third one goes there: the shape of the 215 fatal calls the module held.
++ */
++std::string ToASeedInsideABody() {
++  constexpr u32 kHostIndex = 1;    // a body of four instructions
++  constexpr u32 kSeedIndex = 3;    // named a function by the manifest, inside that body
++  constexpr u32 kBrancherIndex = 5;
++  const std::vector<u32> words = {kBlr,
++                                  kNop, kNop, kNop, kBlr,
++                                  kCmplwi, Bne(6, kSeedIndex), kBlr};
++  const std::vector<rex::test::PDataEntry> pdata = {{Address(kEntryIndex), 1},
++                                                    {Address(kHostIndex), 4},
++                                                    {Address(kBrancherIndex), 3}};
++  const auto seed = std::format("[functions]\n0x{:08X} = {{ name = \"seed_fn\" }}\n",
++                                Address(kSeedIndex));
++  return Generate(words, pdata, kBrancherIndex, seed);
++}
++
++}  // namespace
++
++REX_TEST_CASE("A conditional branch to a known function enters it",
++              "[codegen][conditionalbranchfunction]") {
++  const auto body = Forwards();
++  CHECK(body.find(std::format("sub_{:08X}(ctx, base);", Address(kTargetIndex))) !=
++        std::string::npos);
++}
++
++REX_TEST_CASE("It spends no frame of the host stack on it",
++              "[codegen][conditionalbranchfunction]") {
++  const auto body = Forwards();
++  CHECK(body.find(std::format("REX_MUSTTAIL return sub_{:08X}(ctx, base);",
++                              Address(kTargetIndex))) != std::string::npos);
++}
++
++REX_TEST_CASE("It writes no fatal call for that branch", "[codegen][conditionalbranchfunction]") {
++  const auto body = Forwards();
++  CHECK(body.find("REXCPU_FATAL") == std::string::npos);
++}
++
++REX_TEST_CASE("A branch backwards to the head of a loop is a tail call too",
++              "[codegen][conditionalbranchfunction]") {
++  const auto body = Backwards();
++  INFO(body);
++  CHECK(body.find(std::format("REX_MUSTTAIL return sub_{:08X}(ctx, base);", Address(1))) !=
++        std::string::npos);
++  CHECK(body.find("REXCPU_FATAL") == std::string::npos);
++}
++
++REX_TEST_CASE("A branch to an address no function begins at still refuses",
++              "[codegen][conditionalbranchfunction]") {
++  const auto body = ToNoFunction();
++  INFO(body);
++  CHECK(body.find("REXCPU_FATAL") != std::string::npos);
++}
++
++REX_TEST_CASE("A branch to a seed inside another body enters that seed",
++              "[codegen][conditionalbranchfunction]") {
++  const auto body = ToASeedInsideABody();
++  INFO(body);
++  CHECK(body.find("seed_fn(ctx, base);") != std::string::npos);
++  CHECK(body.find("REXCPU_FATAL") == std::string::npos);
++}

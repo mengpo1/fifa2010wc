@@ -440,6 +440,16 @@ décision explicite) :
   - les options pour le postflight et un protocole prospectif, sans exécution
     (`J2_B2_RUN2_ANALYSIS.md`). Rien n'est appliqué.
 
+- **Démarche accélérée** (2026-11-30, D-025) : C2.1 et les constats du garde restent
+  mesurés mais ne bloquent plus ; essais sur la machine du porteur par Remote Control ;
+  diagnostics en métadonnées seulement.
+  - Lot 1 : l'hôte du jeu (`app/wc2010_host.cmake`), qui compile la sortie de B2 sans jamais
+    relancer `codegen` ; essai synthétique `host-synthetic-chain`.
+  - Lot 3 : la surcouche autofix (`tools/b2_autofix.py`), la méthode du projet A : un début
+    de fonction par cible non résolue, dans `config/autofix/<module>.toml`, nommé en dernier
+    dans les inclusions du module ; acceptée par `prepare` et `stage-config --check` sous
+    cette seule forme (`autofix-invalid` sinon).
+
 ### 4.3 B3 — Validation des adresses
 
 - **Action** : la validation de `J2_PREREQUISITES.md` §3.2, avec la méthode décidée en

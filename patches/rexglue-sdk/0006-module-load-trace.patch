@@ -1,0 +1,42 @@
+From: fifa2010wc (D-025, milestone J3)
+Subject: [PATCH] kernel: say what a loaded module is, and whether its DllMain runs
+
+Diagnostic only, as 0005: three trace lines on a path that is already there, no change of
+behaviour and no new branch.
+
+Why. The title stops on a critical section of its module that nothing ever initialises, and
+the module's own global object around it is never constructed. Whether the module's entry
+point runs at all decides where to look: ReXGlue calls DllMain(DLL_PROCESS_ATTACH) only when
+the XEX header carries kXEXModuleDLLModule, the entry point is not zero and the caller asked
+for it, and it logs nothing on the path that works. From the outside the two cases -- entry
+point never called, entry point called and returning early -- are indistinguishable.
+
+No test: the lines report values of an existing load, and reaching that path in a unit test
+needs a real XEX image, which the SDK's own module tests do not carry either. The SDK's
+behaviour is unchanged, and `nix build .#rexglue-sdk` still runs the whole suite.
+---
+--- a/src/kernel/module_registry.cpp
++++ b/src/kernel/module_registry.cpp
+@@ -517,6 +517,9 @@
+   }
+   const X_HANDLE loaded = FindUserModule(module->path).value_or(0);
+ 
++  REXSYS_INFO("module '{}' loaded: dll_module={}, entry_point={:#010x}, call_entry={}",
++              module->name, module->user.is_dll_module, module->user.entry_point, call_entry);
++
+   if (module->user.is_dll_module && module->user.entry_point && call_entry) {
+     if (!KernelThread::IsInThread()) {
+       REXSYS_WARN("DllMain(DLL_PROCESS_ATTACH) skipped for '{}', not on a kernel thread",
+@@ -524,8 +527,12 @@
+     } else {
+       auto* thread = KernelThread::GetCallingThread();
+       u64 args[] = {module->hmodule_ptr, 1 /* DLL_PROCESS_ATTACH */, 0};
++      REXSYS_INFO("DllMain(DLL_PROCESS_ATTACH) of '{}' entering at {:#010x}", module->name,
++                  module->user.entry_point);
+       u64 dllmain_ret = StateOf(runtime_).GetFunctionDispatcher()->Execute(
+           thread->GetThreadState(), module->user.entry_point, args, 3);
++      REXSYS_INFO("DllMain(DLL_PROCESS_ATTACH) of '{}' returned {:#x}", module->name,
++                  static_cast<u32>(dllmain_ret));
+       if (static_cast<u32>(dllmain_ret) == 0) {
+         REXSYS_ERROR("DllMain(DLL_PROCESS_ATTACH) returned FALSE for '{}', rolling back load",
+                      module->name);

@@ -1,0 +1,237 @@
+fifa2010wc patch 0003 for ReXGlue v0.11.0 (a3e1d82), on top of 0002: a branch is a goto
+only when a block of the function being written holds the target
+
+Need (D-025, lot 2): after 0002 the builds of the game host still stopped on ten
+`use of undeclared label 'loc_XXXXXXXX'`, five of them from a plain branch and five from a
+conditional branch on a condition register. Seven of those ten targets are generated as
+functions of their own (DEFINE_REX_FUNC), so the generator wrote a goto to the entry of
+another function.
+
+Cause: FunctionGraph::ClassifyTarget resolves the function of the branch with
+GetFunctionContaining(caller_addr), which returns the node of greatest base that holds the
+address (function_graph.cpp:1058). Nodes overlap, and the blocks a function emits can run
+past the range of its node, so that nearest node below the branch is not always the
+function whose body is being written. When it is the next function and the branch reaches
+its base, rule 2 of ClassifyTarget answers kInternalLabel: a goto to a label that only the
+other function would define. A label is written for a block of the function being emitted
+(function_graph.cpp:598), the entry of another function is not one, and nothing checks that
+a goto the generator wrote has a label.
+
+Change: BuilderContext::ClassifyForEmission asks ClassifyTarget, then keeps kInternalLabel
+only when the target is the base of the function being written or lies inside one of its
+blocks, which is where the body writes a label as it walks them (function_graph.cpp:596).
+Otherwise an entry point becomes kFunction, which the branch paths already emit as a call,
+and anything else becomes kUnknown, which they emit as the error and the fatal call of the
+upstream path. Both cases log a warning naming the branch, the target and the function.
+Every branch path of the builder uses it: Build<PPC_INST_B>, Build<PPC_INST_BL>,
+Build<PPC_INST_BCTR> for each entry of a jump table, EmitBranchWithBoundsCheck (the counter
+branches of 0002) and BuilderContext::EmitConditionalBranch.
+
+Tests (tests/unit/codegen/ctr_branch_test.cpp, run in checkPhase): the two cases of 0002,
+a plain branch back to the entry of a covered function, and the invariant that every goto
+of an emitted body has its label, on both images. They pin the behaviour; they do not
+reproduce the overlap of a block list with a node range that the module of the game shows,
+which the synthetic images of the harness do not produce. The evidence for that is the
+build of the host itself.
+
+Provenance: written for this project against v0.11.0 (a3e1d82). Not a patch of project A.
+Touches no XEX or cryptography file (O3, D-015).
+--- a/src/codegen/builder/builder_context.h
++++ b/src/codegen/builder/builder_context.h
+@@ -220,6 +220,22 @@
+   bool EmitTailCall(u32 address);
+ 
+   /**
++   * Returns how a branch target must be emitted from the function being written.
++   *
++   * FunctionGraph::ClassifyTarget resolves the function of the branch by the ranges of the
++   * nodes, which overlap: the nearest one below the branch is not always the function whose
++   * body is being written. When it is not, an internal label of that other function names a
++   * label no block of this one holds, and the generated file does not compile. A label is
++   * written while the body walks the blocks of its function (function_graph.cpp), so an
++   * internal label holds only when a block of this function holds the target; otherwise a
++   * function entry becomes a call and anything else is unknown.
++   *
++   * @param target The branch target.
++   * @param is_call_instruction True for bl and its forms.
++   */
++  TargetType ClassifyForEmission(u32 target, bool is_call_instruction) const;
++
++  /**
+    * Emits a conditional branch as `goto loc_X` within the function or as a call out of it.
+    *
+    * @param cond Condition field name ("eq", "lt", "gt")
+--- a/src/codegen/builder/context.cpp
++++ b/src/codegen/builder/context.cpp
+@@ -349,10 +349,30 @@
+   Println("\tREXCPU_FATAL(\"Unresolved call from 0x{:08X} to 0x{:08X}\");", base, address);
+ }
+ 
++TargetType BuilderContext::ClassifyForEmission(u32 target, bool is_call_instruction) const {
++  const auto type = GetGraph().ClassifyTarget(target, base, is_call_instruction);
++  if (type != TargetType::kInternalLabel || target == fn.GetBase()) {
++    return type;
++  }
++  for (const auto& block : fn.GetBlocks()) {
++    if (block.Contains(target)) {
++      return type;
++    }
++  }
++  if (GetGraph().IsEntryPoint(target)) {
++    REXCG_WARN("branch at {:X} reaches the entry 0x{:08X}, which no block of 0x{:08X} begins at",
++               base, target, fn.GetBase());
++    return TargetType::kFunction;
++  }
++  REXCG_WARN("branch at {:X} reaches 0x{:08X}, which no block of 0x{:08X} begins at", base, target,
++             fn.GetBase());
++  return TargetType::kUnknown;
++}
++
+ void BuilderContext::EmitConditionalBranch(bool negate, std::string_view cond) {
+   u32 target = insn.operands[1];
+ 
+-  auto type = GetGraph().ClassifyTarget(target, base, false);
++  auto type = ClassifyForEmission(target, false);
+ 
+   switch (type) {
+     case TargetType::kInternalLabel:
+--- a/src/codegen/builder/control_flow.cpp
++++ b/src/codegen/builder/control_flow.cpp
+@@ -35,7 +35,7 @@
+  */
+ void EmitBranchWithBoundsCheck(BuilderContext& ctx, u32 target, std::string_view condition,
+                                std::string_view instr_name) {
+-  const auto type = ctx.GetGraph().ClassifyTarget(target, ctx.base, false);
++  const auto type = ctx.ClassifyForEmission(target, false);
+ 
+   if (type == TargetType::kFunction || type == TargetType::kImport) {
+     if (auto* target_fn = ctx.GetGraph().GetFunction(target)) {
+@@ -67,7 +67,7 @@
+ bool Build<PPC_INST_B>(BuilderContext& ctx) {
+   u32 target = ctx.insn.operands[0];
+ 
+-  auto type = ctx.GetGraph().ClassifyTarget(target, ctx.base, false);
++  auto type = ctx.ClassifyForEmission(target, false);
+ 
+   switch (type) {
+     case TargetType::kInternalLabel:
+@@ -100,7 +100,7 @@
+ bool Build<PPC_INST_BL>(BuilderContext& ctx) {
+   u32 target = ctx.insn.operands[0];
+ 
+-  auto type = ctx.GetGraph().ClassifyTarget(target, ctx.base, true);
++  auto type = ctx.ClassifyForEmission(target, true);
+ 
+   if (!ctx.GetConfig().skip_lr || type == TargetType::kImport)
+     ctx.Println("\tctx.lr = 0x{:X};", ctx.base + 4);
+@@ -167,7 +167,7 @@
+         continue;
+       }
+ 
+-      auto type = ctx.GetGraph().ClassifyTarget(label, ctx.base, false);
++      auto type = ctx.ClassifyForEmission(label, false);
+       switch (type) {
+         case TargetType::kInternalLabel:
+           ctx.Println("\t\tgoto loc_{:X};", label);
+--- a/tests/unit/codegen/ctr_branch_test.cpp
++++ b/tests/unit/codegen/ctr_branch_test.cpp
+@@ -11,6 +11,7 @@
+ #include "temp_folder.h"
+ 
+ #include <charconv>
++#include <span>
+ #include <format>
+ #include <string>
+ #include <string_view>
+@@ -30,28 +31,53 @@
+   return rex::test::kCodeImageBase + rex::test::kCodeImageCodeOffset + index * 4;
+ }
+ 
++constexpr u32 Branch(u32 from_index, u32 to_index) {
++  return 0x48000000 |
++         ((static_cast<i32>(to_index) - static_cast<i32>(from_index)) * 4 & 0x03FFFFFC);
++}
++
+ /** bdnz: bc 16,0,target, which decrements the counter and branches while it is not zero. */
+ constexpr u32 Bdnz(u32 from_index, u32 to_index) {
+   return 0x42000000 |
+          ((static_cast<i32>(to_index) - static_cast<i32>(from_index)) * 4 & 0x0000FFFC);
+ }
+ 
++/** The body of xstart of a generated tree, and the whole tree. */
++struct Generated {
++  std::string tree;
++  std::string body;
++};
++
+ /**
+  * Two functions in a synthetic image, no game data: the first covers the second, as the
+- * exception directory of a real module can, and its bdnz branches to the entry of the second.
++ * exception directory of a real module can.
+  */
+-std::string Generate() {
+-  const std::vector<u32> words = {kMtctrR3, Bdnz(1, kCalleeIndex), kNop, kBlr};
+-  const rex::test::PDataEntry pdata[] = {{Address(0), 4}, {Address(kCalleeIndex), 2}};
++Generated Generate(const std::vector<u32>& words, std::span<const rex::test::PDataEntry> pdata) {
+   rex::test::TempFolder folder;
+   const auto result = rex::test::GenerateFromImage(
+       folder, rex::test::BuildCodeImage(words, pdata), {}, /*force=*/false);
+   INFO((result ? std::string() : result.error().message));
+   REQUIRE(result);
+-  const auto tree = rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
+-  const auto begin = tree.find("DEFINE_REX_FUNC(xstart)");
++  Generated out;
++  out.tree = rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
++  const auto begin = out.tree.find("DEFINE_REX_FUNC(xstart)");
+   REQUIRE(begin != std::string::npos);
+-  return tree.substr(begin, tree.find("\n}\n", begin) - begin);
++  out.body = out.tree.substr(begin, out.tree.find("\n}\n", begin) - begin);
++  return out;
++}
++
++/** The counter branch of the first function reaches the entry of the second. */
++Generated GenerateCounterBranch() {
++  const std::vector<u32> words = {kMtctrR3, Bdnz(1, kCalleeIndex), kNop, kBlr};
++  const rex::test::PDataEntry pdata[] = {{Address(0), 4}, {Address(kCalleeIndex), 2}};
++  return Generate(words, pdata);
++}
++
++/** A plain branch, from past the entry of the second function, back to that entry. */
++Generated GenerateBackwardBranch() {
++  const std::vector<u32> words = {kNop, kNop, kNop, Branch(3, kCalleeIndex), kNop, kBlr};
++  const rex::test::PDataEntry pdata[] = {{Address(0), 6}, {Address(kCalleeIndex), 2}};
++  return Generate(words, pdata);
+ }
+ 
+ std::string CalleeName() {
+@@ -74,15 +100,23 @@
+ }  // namespace
+ 
+ REX_TEST_CASE("A counter branch to a function entry is a call", "[codegen][ctrbranch]") {
+-  const auto body = Generate();
+-  CHECK(body.find(std::format("{}(ctx, base);", CalleeName())) != std::string::npos);
+-  CHECK(body.find(std::format("goto loc_{:X};", Address(kCalleeIndex))) == std::string::npos);
++  const auto out = GenerateCounterBranch();
++  CHECK(out.body.find(std::format("{}(ctx, base);", CalleeName())) != std::string::npos);
++  CHECK(out.body.find(std::format("goto loc_{:X};", Address(kCalleeIndex))) ==
++        std::string::npos);
++}
++
++REX_TEST_CASE("A branch to an entry no block begins at is not a goto", "[codegen][ctrbranch]") {
++  const auto out = GenerateBackwardBranch();
++  CHECK(out.body.find(std::format("goto loc_{:X};", Address(kCalleeIndex))) ==
++        std::string::npos);
+ }
+ 
+ REX_TEST_CASE("Every goto of a body has its label", "[codegen][ctrbranch]") {
+-  const auto body = Generate();
+-  for (u32 target : GotoTargets(body)) {
+-    INFO(std::format("goto loc_{:X}", target));
+-    CHECK(body.find(std::format("loc_{:X}:", target)) != std::string::npos);
++  for (const auto& out : {GenerateCounterBranch(), GenerateBackwardBranch()}) {
++    for (u32 target : GotoTargets(out.body)) {
++      INFO(std::format("goto loc_{:X}", target));
++      CHECK(out.body.find(std::format("loc_{:X}:", target)) != std::string::npos);
++    }
+   }
+ }

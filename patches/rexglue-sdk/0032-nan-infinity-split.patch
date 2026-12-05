@@ -1,0 +1,141 @@
+fifa2010wc patch 0032 for ReXGlue v0.11.0 (a3e1d82): the NaN and infinity split, where the traffic really is
+
+Need (D-025, J4-08, mandate A). Patch 0031 returned zero, and the zero is the result.
+
+It watched CommandProcessor::WriteRegistersFromMem, which I had established as "the one place the
+source dwords of a constant write are read". In the match it counts **no write at all** to c64 to
+c191, while patch 0030, counting at WriteRegister, counts 6.58 million dwords a second into the
+float constant block in the same second of the same run -- of which only about 405 000 come through
+the memory path. The remaining 6.2 million arrive by **PM4 type 0 packets**, which write registers
+one at a time straight from the ring and pass through neither helper.
+
+So the band's traffic is type 0 packets. That closes mandate A's first question by itself: at
+WriteRegister the value is exactly what the title placed in the command stream, with nothing
+between but the endian swap, so **the values are already not numbers in the memory they come
+from**. Patch 0030 had already measured that without my noticing what it meant.
+
+What is still missing is the split. An infinity and a NaN are made by different arithmetic -- an
+infinity by a division or a reciprocal of zero or an overflow, a NaN by zero times infinity, by
+infinity minus infinity, or by a square root of a negative -- and which dominates says what to look
+for upstream. Counting them together, as 0030 does, loses exactly that.
+
+Change, diagnostic only. The counter at WriteRegister gains the split by region of 32 constants,
+and keeps the first write of a value that is not a number -- its constant index and its raw value --
+reported once for the whole run. The classification is ShapeOf from gpu/xenos/constant_watch.h,
+which carries the twelve synthetic tests of patch 0031, rather than a second inline copy of the same
+bit test.
+
+What this patch deliberately does not do. It does not track destination ranges on this path. A type
+0 packet writes one dword, so a range table keyed on the destination would hold one entry per
+constant, overflow its sixteen slots immediately, and report nothing but its own bound. The ranges
+0031 tracks remain meaningful for the memory path, which is why that watch stays.
+
+Patch 0031 is kept rather than withdrawn, and its zero is kept with it. A measurement that finds
+nothing where something was expected is a result, and removing the instrument would remove the
+evidence that the memory path carries none of this traffic.
+
+Cost: one classification on the writes that land in the constant block, replacing the single bit
+test 0030 already did there.
+
+Nothing is dropped, added or reordered, no packet changes, and no value is modified.
+
+Provenance: written for this project.
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -456,6 +456,13 @@
+   u64 at_the_register[kConstantRegions];
+   /** Of those, the ones whose value is not a finite number. */
+   u64 not_finite[kConstantRegions];
++  /** And the split, because an infinity and a NaN are made by different arithmetic. */
++  u64 nan[kConstantRegions];
++  u64 infinity[kConstantRegions];
++  /** The first write of a value that is not a number, kept once for the whole run. */
++  bool first_seen;
++  u32 first_constant;
++  u32 first_value;
+   u64 loads_by_type[8];
+   u64 loads_dropped;
+   u32 first_dropped_address;
+@@ -516,7 +523,8 @@
+   }
+   REXGPU_INFO(
+       "constant writes in {:.2f}s, dwords by region of 32 constants: at the register "
+-      "{} {} {} {} {} {} {} {}, of those not finite {} {} {} {} {} {} {} {}, from the ring "
++      "{} {} {} {} {} {} {} {}, of those not finite {} {} {} {} {} {} {} {}, of those NaN "
++      "{} {} {} {} {} {} {} {} and infinities {} {} {} {} {} {} {} {}, from the ring "
+       "{} {} {} {} {} {} {} {}, from memory {} {} {} {} {} {} {} {}",
+       static_cast<f64>(now - counts.window_started) / static_cast<f64>(frequency),
+       counts.at_the_register[0], counts.at_the_register[1], counts.at_the_register[2],
+@@ -524,6 +532,10 @@
+       counts.at_the_register[6], counts.at_the_register[7], counts.not_finite[0],
+       counts.not_finite[1], counts.not_finite[2], counts.not_finite[3], counts.not_finite[4],
+       counts.not_finite[5], counts.not_finite[6], counts.not_finite[7],
++      counts.nan[0], counts.nan[1], counts.nan[2], counts.nan[3], counts.nan[4], counts.nan[5],
++      counts.nan[6], counts.nan[7], counts.infinity[0], counts.infinity[1], counts.infinity[2],
++      counts.infinity[3], counts.infinity[4], counts.infinity[5], counts.infinity[6],
++      counts.infinity[7],
+       counts.from_ring[0], counts.from_ring[1], counts.from_ring[2], counts.from_ring[3],
+       counts.from_ring[4], counts.from_ring[5], counts.from_ring[6], counts.from_ring[7],
+       counts.from_memory[0], counts.from_memory[1], counts.from_memory[2],
+@@ -556,6 +568,15 @@
+   }
+   // Kept out of ConstantWriteCounts on purpose: that struct is reset every window, and a first
+   // sighting reported once a second would stop being a first sighting.
++  static bool first_reported = false;
++  if (counts.first_seen && !first_reported) {
++    first_reported = true;
++    REXGPU_INFO(
++        "first constant write that is not a number: c{}, value {:08x}, which is {}",
++        counts.first_constant, counts.first_value,
++        rex::gpu::ShapeOf(counts.first_value) == rex::gpu::FloatShape::kNaN ? "a NaN"
++                                                                             : "an infinity");
++  }
+   static bool capture_reported = false;
+   if (watch.captured() && !capture_reported) {
+     capture_reported = true;
+@@ -570,7 +591,13 @@
+   }
+   ConstantWatch().ResetCounts();
+ 
++  const bool keep_first_seen = counts.first_seen;
++  const u32 keep_first_constant = counts.first_constant;
++  const u32 keep_first_value = counts.first_value;
+   counts = ConstantWriteCounts{};
++  counts.first_seen = keep_first_seen;
++  counts.first_constant = keep_first_constant;
++  counts.first_value = keep_first_value;
+   counts.window_started = now;
+ }
+ 
+@@ -596,9 +623,28 @@
+   // with them.
+   if (index >= 0x4000 && index < 0x4400) {
+     const u32 constant = (index - 0x4000) / 4;
+-    ++ConstantWrites().at_the_register[constant / kConstantsPerRegion];
+-    if (((value >> 23) & 0xFF) == 0xFF && (value & 0x7FFFFFFFU)) {
+-      ++ConstantWrites().not_finite[constant / kConstantsPerRegion];
++    const u32 region = constant / kConstantsPerRegion;
++    ConstantWriteCounts& counts = ConstantWrites();
++    ++counts.at_the_register[region];
++    // The split (D-025, J4-08, mandate A). An infinity comes from a division or a reciprocal of
++    // zero, or from an overflow; a NaN from zero times infinity, infinity minus infinity, or a
++    // square root of a negative. Which of the two dominates says what to look for upstream, and
++    // counting them together loses exactly that. The classification is ShapeOf from
++    // gpu/xenos/constant_watch.h, which carries its own synthetic tests, rather than a second
++    // inline copy of the same bit test.
++    const rex::gpu::FloatShape shape = rex::gpu::ShapeOf(value);
++    if (shape == rex::gpu::FloatShape::kNaN || shape == rex::gpu::FloatShape::kInfinity) {
++      ++counts.not_finite[region];
++      if (shape == rex::gpu::FloatShape::kNaN) {
++        ++counts.nan[region];
++      } else {
++        ++counts.infinity[region];
++      }
++      if (!counts.first_seen) {
++        counts.first_seen = true;
++        counts.first_constant = constant;
++        counts.first_value = value;
++      }
+     }
+   }
+ 

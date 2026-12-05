@@ -1,0 +1,265 @@
+fifa2010wc patch 0030 for ReXGlue v0.11.0 (a3e1d82): count the constant writes where every path reaches
+
+Need (D-025, J4-07). Patch 0029 returned a result and the result exposed a defect in my own
+instrument, which is the reason this patch exists.
+
+Over 744 reported windows -- launcher, loading and match -- the two paths it counted wrote float
+constants into exactly two regions, c32 to c63 and c224 to c255, and into no other. Not one dword
+reached c0 to c31 either. And c0 to c31 provably holds about 28 finite constants a draw, measured
+by patch 0027 in the same match. A register file declared zero initialised cannot hold values
+nobody wrote, so the instrument was missing a path, and the reading "the title never writes that
+band" was not established by it.
+
+The missing paths are plain once looked for. WriteALURangeFromRing and WriteALURangeFromMem are
+two helpers among several: PM4_SET_SHADER_CONSTANTS calls WriteRegisterRangeFromRing with an
+absolute register index and never passes through the ALU helper at all, and a type 0 packet writes
+registers directly. Counting in the helpers measured two paths of several and read as a fact about
+the title.
+
+Change, diagnostic only. The counter moves to CommandProcessor::WriteRegister, which is the one
+point every path reaches -- both constant packets, the absolute-index packet and the direct
+register write. A write landing in the 1024 dwords of the float constant block is counted by its
+region of 32 constants, and the shape of the value is counted with it: a write whose exponent is
+all ones is counted separately, so a region that merely *holds* values which are not finite can be
+told from a region the title actively *fills* with them. That distinction is the whole question
+about the band c64 to c191.
+
+The two path counters stay, relabelled as what they are -- the ring path and the memory path --
+because the comparison between them and the authoritative total is what shows whether a third path
+is carrying traffic.
+
+What 0029 did establish stands, and it is worth keeping separate from what it did not. Of 744
+windows, LOAD_ALU_CONSTANT was issued about 40 000 times a second in the match, and **not one load
+was dropped** for an address that did not translate. The silent exit in that packet never fires in
+this title, so a lost bone upload through it is ruled out. That count was taken at the right place
+and needs no revision.
+
+Cost: one comparison on every register write, and two increments on the writes that land in the
+constant block. The per-second report is still emitted from the ALU paths, which the match
+exercises 40 000 times a second.
+
+Nothing is dropped, added or reordered, and no packet changes.
+
+No test, like the other diagnostic patches of this series.
+
+Provenance: written for this project. The write paths are upstream.
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -419,6 +419,102 @@
+   return it != extended_register_values_.end() ? it->second : 0;
+ }
+ 
++/**
++ * Diagnostic (D-025, J4-07). Of 256 vertex float constants, about 168 hold values that are not
++ * finite in a match whose players are absent -- the band c64 to c191 entirely, identically for
++ * the visible pitch, the user interface and the player-shaped families. The register file is zero
++ * initialised, so the title wrote them. What decides whether that matters is who reads the band:
++ * the family of 54 draws that renders the pitch declares 216 constants and not one of them is in
++ * the band, while the seven families shaped like a player index their constants at run time, and
++ * nothing static can say where they land.
++ *
++ * So the question becomes whether the title ever writes that band, and there are exactly two ways
++ * it can. Inline in the ring buffer, by SET_CONSTANT, which is how static geometry sets a
++ * transform. Or from guest memory, by LOAD_ALU_CONSTANT, which is how a skinning engine uploads a
++ * bone array. The second has a silent exit: when GetPhysicalForWrite cannot translate the guest
++ * address, the whole load is dropped and the packet returns success without a word, leaving
++ * whatever was in those registers before -- which is what a band of values that are not finite
++ * looks like.
++ *
++ * This counts both paths by region of 32 constants, counts LOAD_ALU_CONSTANT by its type, and
++ * counts the loads dropped for an address that did not translate, keeping the first such address
++ * and size. Diagnostic only: no packet is changed, nothing is dropped or added, and the silent
++ * exit stays exactly as silent in its behaviour.
++ */
++namespace {
++
++constexpr u32 kConstantRegions = 8;
++constexpr u32 kConstantsPerRegion = 256 / kConstantRegions;
++
++struct ConstantWriteCounts {
++  u64 from_ring[kConstantRegions];
++  u64 from_memory[kConstantRegions];
++  /** Every write that reaches a float constant register, whatever path brought it. */
++  u64 at_the_register[kConstantRegions];
++  /** Of those, the ones whose value is not a finite number. */
++  u64 not_finite[kConstantRegions];
++  u64 loads_by_type[8];
++  u64 loads_dropped;
++  u32 first_dropped_address;
++  u32 first_dropped_size;
++  u64 window_started;
++};
++
++ConstantWriteCounts& ConstantWrites() {
++  static ConstantWriteCounts counts = {};
++  return counts;
++}
++
++/** start_index and count are in dwords from the first float constant; four dwords a constant. */
++void CountConstantWrites(u64* by_region, u32 start_index, u32 count) {
++  for (u32 i = 0; i < count; ++i) {
++    const u32 constant = (start_index + i) / 4;
++    if (constant < 256) {
++      ++by_region[constant / kConstantsPerRegion];
++    }
++  }
++}
++
++void ReportConstantWrites() {
++  ConstantWriteCounts& counts = ConstantWrites();
++  const u64 now = Clock::GetHostTickCount();
++  const u64 frequency = std::max<u64>(1, Clock::GetHostTickFrequency());
++  if (!counts.window_started) {
++    counts.window_started = now;
++    return;
++  }
++  if (now - counts.window_started < frequency) {
++    return;
++  }
++  REXGPU_INFO(
++      "constant writes in {:.2f}s, dwords by region of 32 constants: at the register "
++      "{} {} {} {} {} {} {} {}, of those not finite {} {} {} {} {} {} {} {}, from the ring "
++      "{} {} {} {} {} {} {} {}, from memory {} {} {} {} {} {} {} {}",
++      static_cast<f64>(now - counts.window_started) / static_cast<f64>(frequency),
++      counts.at_the_register[0], counts.at_the_register[1], counts.at_the_register[2],
++      counts.at_the_register[3], counts.at_the_register[4], counts.at_the_register[5],
++      counts.at_the_register[6], counts.at_the_register[7], counts.not_finite[0],
++      counts.not_finite[1], counts.not_finite[2], counts.not_finite[3], counts.not_finite[4],
++      counts.not_finite[5], counts.not_finite[6], counts.not_finite[7],
++      counts.from_ring[0], counts.from_ring[1], counts.from_ring[2], counts.from_ring[3],
++      counts.from_ring[4], counts.from_ring[5], counts.from_ring[6], counts.from_ring[7],
++      counts.from_memory[0], counts.from_memory[1], counts.from_memory[2],
++      counts.from_memory[3], counts.from_memory[4], counts.from_memory[5],
++      counts.from_memory[6], counts.from_memory[7]);
++  REXGPU_INFO(
++      "constant loads from memory by type: alu {}, fetch {}, bool {}, loop {}, register block "
++      "{}, other {}; dropped for an address that did not translate {}, first was {:#010x} "
++      "size {} dwords",
++      counts.loads_by_type[0], counts.loads_by_type[1], counts.loads_by_type[2],
++      counts.loads_by_type[3], counts.loads_by_type[4],
++      counts.loads_by_type[5] + counts.loads_by_type[6] + counts.loads_by_type[7],
++      counts.loads_dropped, counts.first_dropped_address, counts.first_dropped_size);
++  counts = ConstantWriteCounts{};
++  counts.window_started = now;
++}
++
++}  // namespace
++
+ void CommandProcessor::WriteRegister(u32 index, u32 value) {
+   xenos::RegisterFile& regs = *register_file_;
+   if (index >= xenos::RegisterFile::kRegisterCount) {
+@@ -430,6 +526,21 @@
+     return;
+   }
+ 
++  // Diagnostic (D-025, J4-07). Counted here and not in the ALU range helpers, because this is
++  // the one point every path reaches: the two constant packets, SET_SHADER_CONSTANTS with an
++  // absolute index, and a type 0 packet writing the registers directly. Counting higher up
++  // measured two paths of several and read as "the title never writes this region", which the
++  // finite values sitting in c0 to c31 contradicted. The shape of the value is counted with it,
++  // so a region holding values that are not finite can be told from a region the title fills
++  // with them.
++  if (index >= 0x4000 && index < 0x4400) {
++    const u32 constant = (index - 0x4000) / 4;
++    ++ConstantWrites().at_the_register[constant / kConstantsPerRegion];
++    if (((value >> 23) & 0xFF) == 0xFF && (value & 0x7FFFFFFFU)) {
++      ++ConstantWrites().not_finite[constant / kConstantsPerRegion];
++    }
++  }
++
+   // Volatile for the WAIT_REG_MEM loop.
+   const_cast<volatile u32&>(regs.values[index]) = value;
+   if (!regs.GetRegisterInfo(index)) {
+@@ -586,92 +697,6 @@
+ }
+ 
+ 
+-/**
+- * Diagnostic (D-025, J4-07). Of 256 vertex float constants, about 168 hold values that are not
+- * finite in a match whose players are absent -- the band c64 to c191 entirely, identically for
+- * the visible pitch, the user interface and the player-shaped families. The register file is zero
+- * initialised, so the title wrote them. What decides whether that matters is who reads the band:
+- * the family of 54 draws that renders the pitch declares 216 constants and not one of them is in
+- * the band, while the seven families shaped like a player index their constants at run time, and
+- * nothing static can say where they land.
+- *
+- * So the question becomes whether the title ever writes that band, and there are exactly two ways
+- * it can. Inline in the ring buffer, by SET_CONSTANT, which is how static geometry sets a
+- * transform. Or from guest memory, by LOAD_ALU_CONSTANT, which is how a skinning engine uploads a
+- * bone array. The second has a silent exit: when GetPhysicalForWrite cannot translate the guest
+- * address, the whole load is dropped and the packet returns success without a word, leaving
+- * whatever was in those registers before -- which is what a band of values that are not finite
+- * looks like.
+- *
+- * This counts both paths by region of 32 constants, counts LOAD_ALU_CONSTANT by its type, and
+- * counts the loads dropped for an address that did not translate, keeping the first such address
+- * and size. Diagnostic only: no packet is changed, nothing is dropped or added, and the silent
+- * exit stays exactly as silent in its behaviour.
+- */
+-namespace {
+-
+-constexpr u32 kConstantRegions = 8;
+-constexpr u32 kConstantsPerRegion = 256 / kConstantRegions;
+-
+-struct ConstantWriteCounts {
+-  u64 from_ring[kConstantRegions];
+-  u64 from_memory[kConstantRegions];
+-  u64 loads_by_type[8];
+-  u64 loads_dropped;
+-  u32 first_dropped_address;
+-  u32 first_dropped_size;
+-  u64 window_started;
+-};
+-
+-ConstantWriteCounts& ConstantWrites() {
+-  static ConstantWriteCounts counts = {};
+-  return counts;
+-}
+-
+-/** start_index and count are in dwords from the first float constant; four dwords a constant. */
+-void CountConstantWrites(u64* by_region, u32 start_index, u32 count) {
+-  for (u32 i = 0; i < count; ++i) {
+-    const u32 constant = (start_index + i) / 4;
+-    if (constant < 256) {
+-      ++by_region[constant / kConstantsPerRegion];
+-    }
+-  }
+-}
+-
+-void ReportConstantWrites() {
+-  ConstantWriteCounts& counts = ConstantWrites();
+-  const u64 now = Clock::GetHostTickCount();
+-  const u64 frequency = std::max<u64>(1, Clock::GetHostTickFrequency());
+-  if (!counts.window_started) {
+-    counts.window_started = now;
+-    return;
+-  }
+-  if (now - counts.window_started < frequency) {
+-    return;
+-  }
+-  REXGPU_INFO(
+-      "constant writes in {:.2f}s, dwords by region of 32 constants: from the ring "
+-      "{} {} {} {} {} {} {} {}, from memory {} {} {} {} {} {} {} {}",
+-      static_cast<f64>(now - counts.window_started) / static_cast<f64>(frequency),
+-      counts.from_ring[0], counts.from_ring[1], counts.from_ring[2], counts.from_ring[3],
+-      counts.from_ring[4], counts.from_ring[5], counts.from_ring[6], counts.from_ring[7],
+-      counts.from_memory[0], counts.from_memory[1], counts.from_memory[2],
+-      counts.from_memory[3], counts.from_memory[4], counts.from_memory[5],
+-      counts.from_memory[6], counts.from_memory[7]);
+-  REXGPU_INFO(
+-      "constant loads from memory by type: alu {}, fetch {}, bool {}, loop {}, register block "
+-      "{}, other {}; dropped for an address that did not translate {}, first was {:#010x} "
+-      "size {} dwords",
+-      counts.loads_by_type[0], counts.loads_by_type[1], counts.loads_by_type[2],
+-      counts.loads_by_type[3], counts.loads_by_type[4],
+-      counts.loads_by_type[5] + counts.loads_by_type[6] + counts.loads_by_type[7],
+-      counts.loads_dropped, counts.first_dropped_address, counts.first_dropped_size);
+-  counts = ConstantWriteCounts{};
+-  counts.window_started = now;
+-}
+-
+-}  // namespace
+-
+ void CommandProcessor::WriteALURangeFromRing(memory::RingBuffer* ring, u32 base,
+                                              u32 num_registers) {
+   CountConstantWrites(ConstantWrites().from_ring, base, num_registers);

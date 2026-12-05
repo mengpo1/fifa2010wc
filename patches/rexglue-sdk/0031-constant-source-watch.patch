@@ -1,0 +1,616 @@
+fifa2010wc patch 0031 for ReXGlue v0.11.0 (a3e1d82): are the non-numbers already non-numbers in the memory they come from
+
+Need (D-025, J4-08, mandate A). Patch 0030 established that the title writes values which are not
+numbers into the band c64 to c191 -- 100 percent of the writes to c96 to c191, 95.9 percent to c64
+to c95, millions of dwords a second -- while at the launcher the same counter sees writes in every
+region and not one value that is not a number. Every family of draws that declares its constants
+statically declares none in the band, and those are the families the owner sees; the seven families
+shaped like a player declare nothing and index at run time, so the band is inside what they reach.
+
+Three questions remain and this answers them.
+
+Whether the values are already not numbers in the memory they are read from. That is the line
+between a title computing them and anything the GPU path doing it afterwards, and the mandate asks
+for it explicitly.
+
+How many are NaN and how many are infinities. They come from different arithmetic: an infinity from
+a division or a reciprocal of zero, a NaN from zero times infinity, from infinity minus infinity,
+or from the square root of a negative. The split narrows what to look for in the producer.
+
+Which destination ranges carry them, so a region rewritten every frame is told from one written
+once, and so the size of each write is known rather than guessed.
+
+Where the measurement sits, and why not where the mandate named. The mandate authorises
+instrumenting LOAD_ALU_CONSTANT, and patch 0029 already measured that packet: in the match it is
+issued about 40 000 times a second, not one load is dropped, and **it writes only c32 to c63 and
+c224 to c255**. The band's traffic does not come through it. Instrumenting that packet alone would
+have measured the wrong thing, so the watch goes where every path funnels --
+CommandProcessor::WriteRegistersFromMem, the one place the source dwords of a constant write are
+read, whichever packet brought them. The overlap with the constant block is computed rather than
+assumed, so a write starting below the block and running into it is not missed.
+
+Change, diagnostic only, in two parts.
+
+A new header, src/gpu/xenos/constant_watch.h, holds the logic: a classification of a float by its
+bits alone -- zero, finite, NaN, infinity, with a denormal counted as finite because calling it
+anything else would take a side on the NJ bit of VSCR -- and a watch that keeps counts, a bounded
+set of 16 destination ranges with the overflow counted, and the first write that carried a value
+which is not a number, bounded to 8 dwords. It holds no pointer and does no I/O: a caller hands it
+dwords already in host order, which is what makes it testable with no GPU, no title and no ring
+buffer.
+
+A test file, tests/unit/gpu/constant_watch_test.cpp, twelve cases: the classification of zero of
+both signs, of a denormal, of both infinities, of a quiet and a signalling NaN; the window
+boundaries including a write that straddles them; that a write outside changes no count; that NaN
+and infinity are counted apart; that only the dwords inside the window are classified; that ranges
+are kept apart and their repeats counted; that writes past the bound are counted and the totals
+still account for them; that the first sighting is captured once, is not replaced by a later one,
+and survives a reset of the counts; that a null pointer records nothing; and that the default
+window is the whole block. This is the mandate's requirement that a new instrument carries
+synthetic tests, and it is the first of this diagnostic series to have them.
+
+Cost. One comparison on every call that writes registers from memory, and for the writes that
+reach the band, one swap and one integer classification per dword -- the same dwords the writer
+reads immediately afterwards. No logging per value: aggregates once a second, the bounded range
+table, and one first sighting reported once for the whole run.
+
+Nothing is dropped, added or reordered, no packet changes, and no value is modified. In particular
+no NaN is replaced by a zero or by an identity matrix: the mandate forbids it, and masking the
+defect would destroy the measurement.
+
+A second defect of my own, found by my own test, which is the better outcome. The straddling case
+asserted that eight dwords from constant 62 reach constants 64 and 65. They do not: eight dwords
+from constant 62 are constants 62 and 63, both outside the window. The test failed, the code was
+right, and the case now uses sixteen dwords and really does straddle the boundary it claims to.
+
+A defect of my own, found by the first build and written down rather than quietly fixed: the
+header first declared namespace rex::gpu::xenos. That shadows rex::xenos for every translation
+unit under src/gpu, which resolves xenos::RegisterFile from rex::gpu, and the whole GPU library
+stopped compiling. It is now rex::gpu, following vblank_pacing.h and sampler_info.h, with the
+reason written at the namespace so the next person does not repeat it.
+
+Provenance: written for this project.
+--- /dev/null
++++ b/src/gpu/xenos/constant_watch.h
+@@ -0,0 +1,214 @@
++/**
++ * @file        src/gpu/xenos/constant_watch.h
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#pragma once
++
++#include <rex/types.h>
++
++// Not rex::gpu::xenos: declaring that namespace would shadow rex::xenos for every
++// translation unit under src/gpu, which resolves xenos::RegisterFile from rex::gpu.
++namespace rex::gpu {
++
++/** What one 32 bit IEEE 754 value is, by its bits alone. */
++enum class FloatShape : u32 {
++  kZero,
++  kFinite,
++  kNaN,
++  kInfinity,
++};
++
++/**
++ * Classifies a float by its bits, with no floating point arithmetic and no rounding mode.
++ *
++ * A zero of either sign is kZero, an exponent of all ones with a mantissa is kNaN, an exponent of
++ * all ones without one is kInfinity, and everything else -- including a denormal -- is kFinite.
++ */
++[[nodiscard]] constexpr FloatShape ShapeOf(u32 bits) noexcept {
++  if (!(bits & 0x7FFFFFFFU)) {
++    return FloatShape::kZero;
++  }
++  if (((bits >> 23) & 0xFFU) != 0xFFU) {
++    return FloatShape::kFinite;
++  }
++  return (bits & 0x7FFFFFU) != 0 ? FloatShape::kNaN : FloatShape::kInfinity;
++}
++
++/**
++ * Watches the writes that feed one window of the shader float constants, and answers three
++ * questions with aggregates and bounded captures rather than a line per value.
++ *
++ * Whether the values are already not numbers in the memory they are read from, which separates a
++ * title computing them from anything the GPU path does with them afterwards. How many are NaN and
++ * how many are infinities, which are produced by different arithmetic. And which destination
++ * ranges carry them, kept as a bounded set with its overflow counted, so a region rewritten every
++ * frame is told from one written once.
++ *
++ * It holds no pointer and performs no I/O: a caller hands it the dwords it has already read, in
++ * host order. That is what makes it testable without a GPU, a title or a ring buffer.
++ */
++class ConstantLoadWatch final {
++ public:
++  /** Distinct destination ranges kept. Writes past this are counted, never dropped in silence. */
++  static constexpr u32 kRanges = 16;
++  /** Dwords kept of the first write that carried a value which is not a number. */
++  static constexpr u32 kCaptureDwords = 8;
++
++  struct Range {
++    u32 first_constant;
++    u32 constants;
++    u64 writes;
++    u64 dwords;
++    u64 nan;
++    u64 infinity;
++  };
++
++  /** Watches constants in [low, high). The default watches the whole 256 constant block. */
++  constexpr void Watch(u32 low, u32 high) noexcept {
++    low_ = low;
++    high_ = high;
++  }
++
++  /** True when a write of count dwords starting at start_dword reaches the watched window. */
++  [[nodiscard]] constexpr bool Touches(u32 start_dword, u32 count) const noexcept {
++    const u32 first = start_dword / 4;
++    const u32 last = (start_dword + (count ? count - 1 : 0)) / 4;
++    return count != 0 && last >= low_ && first < high_;
++  }
++
++  /**
++   * Records one write. values are the dwords as the guest memory holds them, already swapped to
++   * host order by the caller, which is the point: a value found to be NaN here was NaN in the
++   * memory it came from.
++   */
++  void Record(u32 start_dword, const u32* values, u32 count) noexcept;
++
++  /** Clears the counts of the window. The first capture is kept, being a first sighting. */
++  void ResetCounts() noexcept;
++
++  [[nodiscard]] u64 writes() const noexcept { return writes_; }
++  [[nodiscard]] u64 dwords() const noexcept { return dwords_; }
++  [[nodiscard]] u64 nan() const noexcept { return nan_; }
++  [[nodiscard]] u64 infinity() const noexcept { return infinity_; }
++  [[nodiscard]] u64 zero() const noexcept { return zero_; }
++  [[nodiscard]] u64 finite() const noexcept { return finite_; }
++  [[nodiscard]] u32 ranges() const noexcept { return range_count_; }
++  [[nodiscard]] u64 ranges_past_the_bound() const noexcept { return ranges_past_the_bound_; }
++  [[nodiscard]] const Range& range(u32 index) const noexcept { return ranges_[index]; }
++
++  /** The first write that carried a value which is not a number, kept once for the whole run. */
++  [[nodiscard]] bool captured() const noexcept { return captured_; }
++  [[nodiscard]] u32 capture_first_constant() const noexcept { return capture_first_constant_; }
++  [[nodiscard]] u32 capture_dwords() const noexcept { return capture_dwords_; }
++  [[nodiscard]] u32 capture(u32 index) const noexcept { return capture_[index]; }
++
++ private:
++  u32 low_ = 0;
++  u32 high_ = 256;
++
++  u64 writes_ = 0;
++  u64 dwords_ = 0;
++  u64 nan_ = 0;
++  u64 infinity_ = 0;
++  u64 zero_ = 0;
++  u64 finite_ = 0;
++
++  Range ranges_[kRanges] = {};
++  u32 range_count_ = 0;
++  u64 ranges_past_the_bound_ = 0;
++
++  bool captured_ = false;
++  u32 capture_first_constant_ = 0;
++  u32 capture_dwords_ = 0;
++  u32 capture_[kCaptureDwords] = {};
++};
++
++inline void ConstantLoadWatch::Record(u32 start_dword, const u32* values, u32 count) noexcept {
++  if (!Touches(start_dword, count) || values == nullptr) {
++    return;
++  }
++  ++writes_;
++  u64 nan_here = 0;
++  u64 infinity_here = 0;
++  u64 dwords_here = 0;
++  for (u32 i = 0; i < count; ++i) {
++    const u32 constant = (start_dword + i) / 4;
++    if (constant < low_ || constant >= high_) {
++      continue;
++    }
++    ++dwords_here;
++    switch (ShapeOf(values[i])) {
++      case FloatShape::kZero:
++        ++zero_;
++        break;
++      case FloatShape::kFinite:
++        ++finite_;
++        break;
++      case FloatShape::kNaN:
++        ++nan_here;
++        break;
++      case FloatShape::kInfinity:
++        ++infinity_here;
++        break;
++    }
++  }
++  dwords_ += dwords_here;
++  nan_ += nan_here;
++  infinity_ += infinity_here;
++
++  const u32 first = start_dword / 4;
++  const u32 constants = (count + 3) / 4;
++  u32 slot = 0;
++  for (; slot < range_count_; ++slot) {
++    if (ranges_[slot].first_constant == first && ranges_[slot].constants == constants) {
++      break;
++    }
++  }
++  if (slot == range_count_) {
++    if (range_count_ < kRanges) {
++      ranges_[slot] = Range{first, constants, 0, 0, 0, 0};
++      ++range_count_;
++    } else {
++      ++ranges_past_the_bound_;
++      slot = kRanges;
++    }
++  }
++  if (slot < kRanges) {
++    ++ranges_[slot].writes;
++    ranges_[slot].dwords += dwords_here;
++    ranges_[slot].nan += nan_here;
++    ranges_[slot].infinity += infinity_here;
++  }
++
++  if (!captured_ && (nan_here != 0 || infinity_here != 0)) {
++    captured_ = true;
++    capture_first_constant_ = first;
++    capture_dwords_ = count < kCaptureDwords ? count : kCaptureDwords;
++    for (u32 i = 0; i < capture_dwords_; ++i) {
++      capture_[i] = values[i];
++    }
++  }
++}
++
++inline void ConstantLoadWatch::ResetCounts() noexcept {
++  writes_ = 0;
++  dwords_ = 0;
++  nan_ = 0;
++  infinity_ = 0;
++  zero_ = 0;
++  finite_ = 0;
++  for (u32 i = 0; i < range_count_; ++i) {
++    ranges_[i].writes = 0;
++    ranges_[i].dwords = 0;
++    ranges_[i].nan = 0;
++    ranges_[i].infinity = 0;
++  }
++  ranges_past_the_bound_ = 0;
++}
++
++}  // namespace rex::gpu
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -20,12 +20,15 @@
+ #include <vector>
+ 
+ #include <format>
++#include <iterator>
++#include <string>
+ 
+ #include <rex/bit.h>
+ #include <rex/platform/perf.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/chrono.h>
+ #include "gpu/xenos/command_processor.h"
++#include "gpu/xenos/constant_watch.h"
+ #include "gpu/xenos/xenos_graphics_driver_base.h"
+ #include "gpu/xenos/physical_memory.h"
+ #include <rex/xenos/texture.h>
+@@ -465,6 +468,31 @@
+   return counts;
+ }
+ 
++/**
++ * Diagnostic (D-025, J4-08). Patch 0030 established that the title writes values which are not
++ * numbers into c64 to c191 -- 100 percent of the writes to c96 to c191 -- while every family of
++ * draws that declares its constants statically declares none of them, and the families shaped
++ * like a player index at run time and can reach the band.
++ *
++ * Three things are still unknown and this watch answers them without a line per value. Whether
++ * those values are already not numbers in the memory they are read from, which separates a title
++ * computing them from anything the GPU path does afterwards. How many are NaN and how many are
++ * infinities, which come from different arithmetic -- an infinity from a division or a reciprocal
++ * of zero, a NaN from zero times infinity or from a square root of a negative. And which
++ * destination ranges carry them, so a region rewritten every frame is told from one written once.
++ *
++ * The window is c64 to c191, the band patch 0030 measured. The logic lives in
++ * gpu/xenos/constant_watch.h, which holds no pointer and does no I/O, and has synthetic tests.
++ */
++rex::gpu::ConstantLoadWatch& ConstantWatch() {
++  static rex::gpu::ConstantLoadWatch watch = [] {
++    rex::gpu::ConstantLoadWatch fresh;
++    fresh.Watch(64, 192);
++    return fresh;
++  }();
++  return watch;
++}
++
+ /** start_index and count are in dwords from the first float constant; four dwords a constant. */
+ void CountConstantWrites(u64* by_region, u32 start_index, u32 count) {
+   for (u32 i = 0; i < count; ++i) {
+@@ -509,6 +537,39 @@
+       counts.loads_by_type[3], counts.loads_by_type[4],
+       counts.loads_by_type[5] + counts.loads_by_type[6] + counts.loads_by_type[7],
+       counts.loads_dropped, counts.first_dropped_address, counts.first_dropped_size);
++  const rex::gpu::ConstantLoadWatch& watch = ConstantWatch();
++  REXGPU_INFO(
++      "constants c64-c191 in the memory they come from: {} writes, {} dwords, {} NaN, {} "
++      "infinities, {} finite, {} zero; {} destination ranges, {} writes past the bound",
++      watch.writes(), watch.dwords(), watch.nan(), watch.infinity(), watch.finite(),
++      watch.zero(), watch.ranges(), watch.ranges_past_the_bound());
++  for (u32 slot = 0; slot < watch.ranges(); ++slot) {
++    const rex::gpu::ConstantLoadWatch::Range& range = watch.range(slot);
++    if (!range.writes) {
++      continue;
++    }
++    REXGPU_INFO(
++        "constants c64-c191 range: {} constants from c{}, {} writes, {} dwords, {} NaN, {} "
++        "infinities",
++        range.constants, range.first_constant, range.writes, range.dwords, range.nan,
++        range.infinity);
++  }
++  // Kept out of ConstantWriteCounts on purpose: that struct is reset every window, and a first
++  // sighting reported once a second would stop being a first sighting.
++  static bool capture_reported = false;
++  if (watch.captured() && !capture_reported) {
++    capture_reported = true;
++    std::string words;
++    for (u32 i = 0; i < watch.capture_dwords(); ++i) {
++      words += std::format("{}{:08x}", i ? " " : "", watch.capture(i));
++    }
++    REXGPU_INFO(
++        "constants c64-c191, first write carrying a value that is not a number: at c{}, {} "
++        "dwords kept: {}",
++        watch.capture_first_constant(), watch.capture_dwords(), words);
++  }
++  ConstantWatch().ResetCounts();
++
+   counts = ConstantWriteCounts{};
+   counts.window_started = now;
+ }
+@@ -671,6 +732,31 @@
+ }
+ 
+ void CommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u32 num_registers) {
++  // Diagnostic (D-025, J4-08). This is the one place the source dwords of a constant write are
++  // read, whichever packet brought them -- the ring path funnels through here too. The values are
++  // classified from the memory they come from, before the write, which is what makes "already not
++  // a number in guest memory" a measurement rather than an inference. The overlap is computed
++  // rather than assumed, so a write that starts below the block and runs into it is not missed.
++  {
++    constexpr u32 kBlockBegin = 0x4000;
++    constexpr u32 kBlockEnd = 0x4400;
++    const u32 begin = std::max(start_index, kBlockBegin);
++    const u32 end = std::min(start_index + num_registers, kBlockEnd);
++    if (begin < end && base != nullptr) {
++      const u32 offset = begin - start_index;
++      const u32 dword = begin - kBlockBegin;
++      u32 swapped[64];
++      u32 done = 0;
++      while (done < end - begin) {
++        const u32 chunk = std::min<u32>(static_cast<u32>(std::size(swapped)), end - begin - done);
++        for (u32 i = 0; i < chunk; ++i) {
++          swapped[i] = memory::load<be_u32>(base + offset + done + i);
++        }
++        ConstantWatch().Record(dword + done, swapped, chunk);
++        done += chunk;
++      }
++    }
++  }
+   for (u32 i = 0; i < num_registers; ++i) {
+     u32 data = memory::load<be_u32>(base + i);
+     WriteRegister(start_index + i, data);
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -34,6 +34,7 @@
+   gpu/xenos_base_test.cpp
+   gpu/headless_test.cpp
+   gpu/draw_state_test.cpp
++  gpu/constant_watch_test.cpp
+   gpu/dxbc_operand_test.cpp
+   gpu/present_policy_test.cpp
+   gpu/vblank_pacing_test.cpp
+--- /dev/null
++++ b/tests/unit/gpu/constant_watch_test.cpp
+@@ -0,0 +1,192 @@
++/**
++ * @file        tests/unit/gpu/constant_watch_test.cpp
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include "rex_test.h"
++
++#include <rex/types.h>
++
++#include "gpu/xenos/constant_watch.h"
++
++using rex::gpu::ConstantLoadWatch;
++using rex::gpu::FloatShape;
++using rex::gpu::ShapeOf;
++
++namespace {
++
++constexpr u32 kOne = 0x3F800000;        /**< 1.0f */
++constexpr u32 kMinusOne = 0xBF800000;   /**< -1.0f */
++constexpr u32 kDenormal = 0x00000001;   /**< the smallest positive denormal */
++constexpr u32 kPlusInfinity = 0x7F800000;
++constexpr u32 kMinusInfinity = 0xFF800000;
++constexpr u32 kQuietNaN = 0x7FC00000;
++constexpr u32 kSignallingNaN = 0x7F800001;
++constexpr u32 kMinusZero = 0x80000000;
++
++/** A write of four dwords, which is one constant, starting at the given constant. */
++void WriteOneConstant(ConstantLoadWatch& watch, u32 constant, u32 a, u32 b, u32 c, u32 d) {
++  const u32 values[4] = {a, b, c, d};
++  watch.Record(constant * 4, values, 4);
++}
++
++}  // namespace
++
++REX_TEST_CASE("ShapeOf separates zero, finite, NaN and infinity by bits alone", "[gpu]") {
++  CHECK(ShapeOf(0) == FloatShape::kZero);
++  CHECK(ShapeOf(kMinusZero) == FloatShape::kZero);
++  CHECK(ShapeOf(kOne) == FloatShape::kFinite);
++  CHECK(ShapeOf(kMinusOne) == FloatShape::kFinite);
++  // A denormal is a number. Calling it anything else would hide the very case the NJ bit of
++  // VSCR changes, and this watch must not take a side on that.
++  CHECK(ShapeOf(kDenormal) == FloatShape::kFinite);
++  CHECK(ShapeOf(kPlusInfinity) == FloatShape::kInfinity);
++  CHECK(ShapeOf(kMinusInfinity) == FloatShape::kInfinity);
++  CHECK(ShapeOf(kQuietNaN) == FloatShape::kNaN);
++  CHECK(ShapeOf(kSignallingNaN) == FloatShape::kNaN);
++}
++
++REX_TEST_CASE("the watched window decides which writes are seen", "[gpu]") {
++  ConstantLoadWatch watch;
++  watch.Watch(64, 192);
++
++  CHECK_FALSE(watch.Touches(0, 4));          // constant 0, below the window
++  CHECK_FALSE(watch.Touches(63 * 4, 4));     // constant 63, the last one below
++  CHECK(watch.Touches(64 * 4, 4));           // constant 64, the first one inside
++  CHECK(watch.Touches(191 * 4, 4));          // constant 191, the last one inside
++  CHECK_FALSE(watch.Touches(192 * 4, 4));    // constant 192, the first one above
++  CHECK_FALSE(watch.Touches(64 * 4, 0));     // an empty write reaches nothing
++  // A write that starts below the window and runs into it is seen.
++  CHECK(watch.Touches(60 * 4, 8 * 4));
++}
++
++REX_TEST_CASE("a write outside the window changes no count", "[gpu]") {
++  ConstantLoadWatch watch;
++  watch.Watch(64, 192);
++  WriteOneConstant(watch, 10, kQuietNaN, kQuietNaN, kQuietNaN, kQuietNaN);
++  CHECK(watch.writes() == 0);
++  CHECK(watch.dwords() == 0);
++  CHECK(watch.nan() == 0);
++  CHECK(watch.ranges() == 0);
++  CHECK_FALSE(watch.captured());
++}
++
++REX_TEST_CASE("NaN and infinity are counted apart, being different arithmetic", "[gpu]") {
++  ConstantLoadWatch watch;
++  watch.Watch(64, 192);
++  WriteOneConstant(watch, 70, kQuietNaN, kPlusInfinity, kOne, 0);
++  CHECK(watch.writes() == 1);
++  CHECK(watch.dwords() == 4);
++  CHECK(watch.nan() == 1);
++  CHECK(watch.infinity() == 1);
++  CHECK(watch.finite() == 1);
++  CHECK(watch.zero() == 1);
++}
++
++REX_TEST_CASE("only the dwords inside the window are classified", "[gpu]") {
++  ConstantLoadWatch watch;
++  watch.Watch(64, 192);
++  // Sixteen dwords from constant 62, four dwords to a constant: the first eight are constants 62
++  // and 63, outside the window, and the last eight are constants 64 and 65, inside it. The first
++  // version of this case used eight dwords and claimed to straddle the boundary, which it did not
++  // -- eight dwords from constant 62 never leave constants 62 and 63. The test failed and the
++  // code was right, which is the whole point of having the test.
++  const u32 values[16] = {kQuietNaN, kQuietNaN, kQuietNaN, kQuietNaN,
++                          kQuietNaN, kQuietNaN, kQuietNaN, kQuietNaN,
++                          kQuietNaN, kPlusInfinity, kOne, 0,
++                          kOne, kOne, kOne, kOne};
++  watch.Record(62 * 4, values, 16);
++  CHECK(watch.writes() == 1);
++  CHECK(watch.dwords() == 8);
++  CHECK(watch.nan() == 1);
++  CHECK(watch.infinity() == 1);
++  CHECK(watch.finite() == 5);
++  CHECK(watch.zero() == 1);
++}
++
++REX_TEST_CASE("destination ranges are kept apart and their repeats counted", "[gpu]") {
++  ConstantLoadWatch watch;
++  watch.Watch(64, 192);
++  WriteOneConstant(watch, 70, kQuietNaN, kOne, kOne, kOne);
++  WriteOneConstant(watch, 70, kQuietNaN, kOne, kOne, kOne);
++  WriteOneConstant(watch, 100, kOne, kOne, kOne, kOne);
++  REQUIRE(watch.ranges() == 2);
++  CHECK(watch.range(0).first_constant == 70);
++  CHECK(watch.range(0).constants == 1);
++  CHECK(watch.range(0).writes == 2);
++  CHECK(watch.range(0).nan == 2);
++  CHECK(watch.range(1).first_constant == 100);
++  CHECK(watch.range(1).writes == 1);
++  CHECK(watch.range(1).nan == 0);
++}
++
++REX_TEST_CASE("writes past the bound are counted, never dropped in silence", "[gpu]") {
++  ConstantLoadWatch watch;
++  watch.Watch(64, 192);
++  for (u32 i = 0; i < ConstantLoadWatch::kRanges + 3; ++i) {
++    WriteOneConstant(watch, 64 + i, kOne, kOne, kOne, kOne);
++  }
++  CHECK(watch.ranges() == ConstantLoadWatch::kRanges);
++  CHECK(watch.ranges_past_the_bound() == 3);
++  // The totals still account for every write, bound or no bound.
++  CHECK(watch.writes() == ConstantLoadWatch::kRanges + 3);
++  CHECK(watch.dwords() == (ConstantLoadWatch::kRanges + 3) * 4);
++}
++
++REX_TEST_CASE("the first write that is not a number is captured once", "[gpu]") {
++  ConstantLoadWatch watch;
++  watch.Watch(64, 192);
++  WriteOneConstant(watch, 64, kOne, kOne, kOne, kOne);
++  CHECK_FALSE(watch.captured());
++  WriteOneConstant(watch, 80, kPlusInfinity, kOne, kOne, kOne);
++  REQUIRE(watch.captured());
++  CHECK(watch.capture_first_constant() == 80);
++  CHECK(watch.capture_dwords() == 4);
++  CHECK(watch.capture(0) == kPlusInfinity);
++  // A later one does not replace it: a first sighting is first.
++  WriteOneConstant(watch, 120, kQuietNaN, kQuietNaN, kQuietNaN, kQuietNaN);
++  CHECK(watch.capture_first_constant() == 80);
++}
++
++REX_TEST_CASE("the capture is bounded by kCaptureDwords", "[gpu]") {
++  ConstantLoadWatch watch;
++  watch.Watch(64, 192);
++  u32 values[32];
++  for (u32& value : values) {
++    value = kQuietNaN;
++  }
++  watch.Record(64 * 4, values, 32);
++  REQUIRE(watch.captured());
++  CHECK(watch.capture_dwords() == ConstantLoadWatch::kCaptureDwords);
++}
++
++REX_TEST_CASE("resetting the counts keeps the first sighting", "[gpu]") {
++  ConstantLoadWatch watch;
++  watch.Watch(64, 192);
++  WriteOneConstant(watch, 80, kQuietNaN, kOne, kOne, kOne);
++  watch.ResetCounts();
++  CHECK(watch.writes() == 0);
++  CHECK(watch.nan() == 0);
++  CHECK(watch.ranges() == 1);          // the range stays known
++  CHECK(watch.range(0).writes == 0);   // its count is cleared
++  CHECK(watch.captured());             // the first sighting is not a count
++  CHECK(watch.capture_first_constant() == 80);
++}
++
++REX_TEST_CASE("a null pointer records nothing", "[gpu]") {
++  ConstantLoadWatch watch;
++  watch.Watch(64, 192);
++  watch.Record(64 * 4, nullptr, 4);
++  CHECK(watch.writes() == 0);
++}
++
++REX_TEST_CASE("the default window is the whole block", "[gpu]") {
++  ConstantLoadWatch watch;
++  CHECK(watch.Touches(0, 4));
++  CHECK(watch.Touches(255 * 4, 4));
++  CHECK_FALSE(watch.Touches(256 * 4, 4));
++}

@@ -383,6 +383,98 @@ in
       '';
     };
 
+  # D-025, lot 1: the game host (app/wc2010_host.cmake) built on a synthetic private folder,
+  # with no game data. tests/host-chain/make_generated.py renders the codegen templates of the
+  # pinned ReXGlue source for an entrypoint and one DLL module, one made-up function each.
+  # 1. Configure and build from host/, as on the owner's machine; the build never runs codegen
+  #    (no `rexglue codegen` in build.ninja, and no manifest in the folder).
+  # 2. Without generated code, the configure step stops and names B2.
+  # 3. The executable and the module library: $ORIGIN on the RUNPATH, every dependency in the
+  #    store or next to the executable, the module library next to it.
+  # 4. The executable starts: the SDK modules load and the command line is parsed.
+  host-synthetic-chain =
+    let
+      wrappedLld = "${pkgs.llvmPackages_20.bintools}/bin/ld.lld";
+    in
+    pkgs.llvmPackages_20.stdenv.mkDerivation {
+      name = "host-synthetic-chain";
+      src = self;
+      nativeBuildInputs = [
+        pkgs.cmake
+        pkgs.ninja
+        pkgs.patchelf
+        (pkgs.python3.withPackages (ps: [ ps.jinja2 ]))
+      ];
+      buildInputs = [ rexglue-sdk ];
+      hardeningDisable = [
+        "fortify"
+        "fortify3"
+      ];
+      REXGLUE_LLD = wrappedLld;
+      dontUseCmakeConfigure = true;
+      buildPhase = ''
+        runHook preBuild
+        set -euo pipefail
+        W="$NIX_BUILD_TOP/host"
+        R="$W/report"
+        mkdir -p "$R" "$W/home"
+        export HOME="$W/home"
+        configure() { # <host folder> <build folder>
+          cmake -S "$1" -B "$2" -G Ninja -DFIFA2010WC_SOURCE_DIR="$PWD" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS=-march=x86-64-v2 -DREXGLUE_LLD="$REXGLUE_LLD"
+        }
+
+        echo "== 1. Synthetic private folder, configure and build" > "$R/chain.txt"
+        python3 tests/host-chain/make_generated.py ${rexglue-src} "$PWD" "$W/private"
+        P="$W/private/host"
+        B="$P/build"
+        configure "$P" "$B" > "$R/configure.log" 2>&1 || { cat "$R/configure.log" >&2; exit 1; }
+        if grep -nE 'bin/rexglue[^ ]* codegen' "$B/build.ninja"; then
+          echo "the host build runs codegen" >&2; exit 1
+        fi
+        cmake --build "$B" > "$R/build.log" 2>&1 || { tail -n 40 "$R/build.log" >&2; exit 1; }
+        echo "built with no codegen step: wc2010 and libwc2010_fifadllzf.so" >> "$R/chain.txt"
+
+        echo "== 2. No generated code: the configure step stops" >> "$R/chain.txt"
+        mkdir -p "$W/empty/host"
+        cp "$P/CMakeLists.txt" "$W/empty/host/"
+        if configure "$W/empty/host" "$W/empty/build" > "$R/configure-empty.log" 2>&1; then
+          echo "configure succeeded without generated code" >&2; exit 1
+        fi
+        tr -s ' \n' '  ' < "$R/configure-empty.log" | grep -qF "run the B2 code generation first"
+        echo "refused: run the B2 code generation first" >> "$R/chain.txt"
+
+        echo "== 3. RUNPATH and dependencies" >> "$R/chain.txt"
+        [ -f "$B/libwc2010_fifadllzf.so" ] || { echo "the module library is not next to wc2010" >&2; exit 1; }
+        interp=$(patchelf --print-interpreter "$B/wc2010")
+        case "$interp" in /nix/store/*) ;; *) echo "interpreter outside the store" >&2; exit 1 ;; esac
+        for f in "$B/wc2010" "$B/libwc2010_fifadllzf.so"; do
+          case ":$(patchelf --print-rpath "$f"):" in *:'$ORIGIN':*) ;; *)
+            echo "no \$ORIGIN on the RUNPATH of $f" >&2; exit 1 ;; esac
+          deps=$("$interp" --list "$f" 2>&1) || { printf '%s\n' "$deps" >&2; exit 1; }
+          if printf '%s\n' "$deps" | grep 'not found' \
+             || printf '%s\n' "$deps" | grep -E '=> /' | grep -vE "=> (/nix/store/|$B/)"; then
+            echo "a dependency of $f resolves outside the store and its folder" >&2; exit 1
+          fi
+          echo "$(basename "$f"): \$ORIGIN, every dependency in the store or next to it" >> "$R/chain.txt"
+        done
+
+        echo "== 4. Start" >> "$R/chain.txt"
+        (cd "$B" && env -u LD_LIBRARY_PATH ./wc2010 --fifa2010wc-probe > "$R/start.log" 2>&1) || true
+        grep -q "module 'rexkernel' loaded" "$R/start.log"
+        grep -q "unknown option '--fifa2010wc-probe'" "$R/start.log"
+        echo "wc2010 starts: the SDK modules load and the command line is parsed" >> "$R/chain.txt"
+        runHook postBuild
+      '';
+      installPhase = ''
+        mkdir -p "$out"
+        # Reports and logs only: no generated source, object or program.
+        for f in "$NIX_BUILD_TOP"/host/report/*; do cat "$f" > "$out/$(basename "$f")"; done
+        cat "$out/chain.txt"
+      '';
+    };
+
   # D-015 (O3): the SDK patch series leaves XEX loading and decryption as upstream wrote
   # them. Lists every file the patches touch, and fails if one is an XEX or cryptography
   # file (src/filesystem/xex.cpp, src/kernel/xex_module.cpp, thirdparty/excrypt, ...).
@@ -451,10 +543,188 @@ in
              test_unprivileged_real_unreadable_own_folder_is_a_finding \
              test_new_link_into_the_private_folder_is_found \
              test_eperm_is_a_finding \
-             test_folder_on_another_file_system_is_a_finding; do
+             test_folder_on_another_file_system_is_a_finding \
+             test_finds_a_mount_under_the_place \
+             test_the_place_of_a_submount_is_searched_when_it_is_watched; do
       grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
     done
     ${private-guard}/bin/fifa2010wc-private-guard --help > "$out/help.txt"
+  '';
+
+  # The crash reports of the host name host addresses; naming the guest functions behind them
+  # needs the program headers of the ELF (a segment's virtual address is not its file offset)
+  # and the extents of the symbols (the host compiler folds and inlines the recompiled
+  # bodies). Both were got wrong by hand during J3, which is why the tool exists and why its
+  # tests synthesize ELF files rather than read a build (D-025).
+  symbolize-crash-selftest = pkgs.runCommand "symbolize-crash-selftest" { } ''
+    set -euo pipefail
+    mkdir -p "$out"
+    ${python}/bin/python3 -I ${self}/tools/test_symbolize_crash.py > "$out/selftest.txt" 2>&1 \
+      || { cat "$out/selftest.txt"; exit 1; }
+    tail -n 3 "$out/selftest.txt"
+    for t in test_an_offset_of_the_executable_segment_is_shifted \
+             test_reading_a_report_offset_as_an_address_names_the_wrong_symbol \
+             test_an_address_past_a_symbol_belongs_to_no_symbol \
+             test_mismatch_after_a_rebuild \
+             test_a_frame_inside_no_extent_says_so_instead_of_guessing; do
+      grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
+    done
+    ${python}/bin/python3 -I ${self}/tools/symbolize_crash.py --help > "$out/help.txt"
+  '';
+
+  # The seeds of the configuration name a function at addresses that are not always one, and
+  # one such cut killed the title (report §11.7). Classifying them is what lets the chunk
+  # declaration rest on evidence rather than on a guess (D-029, J3-16): its tests synthesize
+  # a generated tree, one start per family.
+  seed-audit-selftest = pkgs.runCommand "seed-audit-selftest" { } ''
+    set -euo pipefail
+    mkdir -p "$out"
+    ${python}/bin/python3 -I ${self}/tools/test_seed_audit.py > "$out/selftest.txt" 2>&1 \
+      || { cat "$out/selftest.txt"; exit 1; }
+    tail -n 3 "$out/selftest.txt"
+    for t in test_a_body_with_a_prologue_is_a_real_function \
+             test_a_start_a_direct_call_names_is_a_multiple_entry \
+             test_a_start_the_body_before_runs_into_is_an_internal_block \
+             test_a_start_nothing_reaches_is_undetermined \
+             test_a_start_without_a_body_is_a_data_island; do
+      grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
+    done
+    ${python}/bin/python3 -I ${self}/tools/seed_audit.py --help > "$out/help.txt"
+  '';
+
+  # Register preservation and stack balance are properties of a *chain* -- a head body and the
+  # fragments that continue it -- not of a body alone: judging bodies alone raised some fifteen
+  # thousand candidates on one module, almost all structural noise (D-033, C1 to C5). This runs
+  # the tool's synthetic tests only; it reads no generated code and sets no threshold on any
+  # module.
+  chain-audit-selftest = pkgs.runCommand "chain-audit-selftest" { } ''
+    set -euo pipefail
+    mkdir -p "$out"
+    ${python}/bin/python3 -I ${self}/tools/test_chain_audit.py > "$out/selftest.txt" 2>&1 \
+      || { cat "$out/selftest.txt"; exit 1; }
+    tail -n 3 "$out/selftest.txt"
+    for t in test_a_balanced_function_is_not_a_candidate \
+             test_a_non_volatile_register_never_restored_is_a_violation \
+             test_a_frame_never_released_is_a_violation \
+             test_a_chain_of_fragments_that_balances_is_a_demonstrated_false_positive \
+             test_a_chain_whose_exit_is_wrong_is_a_violation \
+             test_a_shared_epilogue_reached_by_a_call_is_a_tail_call_not_a_continuation \
+             test_a_legitimate_tail_call_stops_the_chain \
+             test_an_indirect_exit_leaves_the_chain_undetermined \
+             test_an_ambiguous_attachment_is_not_a_verdict \
+             test_a_closed_cycle_is_undetermined_and_does_not_hang \
+             test_a_new_anomaly_a_gone_one_and_a_reclassification_are_told_apart \
+             test_the_generated_tree_is_not_touched; do
+      grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
+    done
+    ${python}/bin/python3 -I ${self}/tools/chain_audit.py --help > "$out/help.txt"
+  '';
+
+  # A milestone the owner validated by looking at the screen is not reproducible from the
+  # repository alone: the generated code comes from a B2 run over the game's own files. This
+  # tool keeps that state and puts it back (D-031, J4-01), and its tests check that it never
+  # copies a file of the game.
+  # The reduced harness of D-039. It creates, records, stops and observes, and the lifecycle of
+  # whatever it starts belongs to systemd -- after three independent reviews of the previous harness
+  # each found a path by which it reported a clean machine over a process it had left running, the
+  # last of them created by the fix for the one before.
+  #
+  # systemd is mocked here so this runs in the sandbox. The three things that cannot be mocked --
+  # real cgroup confinement, RuntimeMaxSec outliving the driving script, and a SIGTERM-ignoring
+  # process being reported rather than cleaned -- are in drive_guard_cgroup_test.sh, run on the
+  # owner's machine and recorded in docs/INCIDENTS.md.
+  drive-guard-selftest =
+    pkgs.runCommand "drive-guard-selftest"
+      { nativeBuildInputs = [ pkgs.coreutils pkgs.gnugrep pkgs.gnused ]; } ''
+        set -euo pipefail
+        mkdir -p "$out"
+        ${pkgs.bash}/bin/bash ${self}/tools/harness/drive_guard_test.sh > "$out/selftest.txt" 2>&1 \
+          || { cat "$out/selftest.txt"; exit 1; }
+        tail -n 2 "$out/selftest.txt"
+        grep -q "^46 passed, 0 failed$" "$out/selftest.txt" \
+          || { echo "the case count changed; update this check"; cat "$out/selftest.txt"; exit 1; }
+        for c in "sends no signal and walks no process tree" \
+                 "deletes nothing but its own registry" \
+                 "no weaker mode to fall back to" \
+                 "systemd refuses to create leaves the intention recorded" \
+                 "never becomes active is recorded as an unresolved intention" \
+                 "intention is written before systemd-run is called" \
+                 "deadline is handed to systemd" \
+                 "interruption during a session leaves its scope recorded" \
+                 "unrecognised state is unknown" \
+                 "never answers makes the state unknown" \
+                 "deactivating scope is active, not stopped" \
+                 "still holds tasks is active, not stopped" \
+                 "refused while anything is unresolved" \
+                 "recorded intention alone blocks" \
+                 "half-written file from an interrupted close" \
+                 "leaves nothing and says so" \
+                 "kept, reported, and blocks the next session" \
+                 "reported and never removed, whatever it holds" \
+                 "owner removed is not a finding" \
+                 "dangling symlink at a watched path" \
+                 "gives up when the scope it watches has stopped" \
+                 "expires with 124 when nothing arrives" \
+                 "launched or watched before a session is opened" \
+                 "injection is refused" \
+                 "name no function that exists nowhere" \
+                 "B1 a state directory that cannot be written" \
+                 "B1 a write that fails mid-session" \
+                 "B2 a degraded manager is still usable" \
+                 "B2 a manager that does not answer at all" \
+                 "B3 an intention with no unit record is kept" \
+                 "B3 an intention whose unit was recorded and stopped" \
+                 "intention is appended before systemd-run is called" \
+                 "deactivating alone makes a scope active" \
+                 "deadline of zero or an absurd one is refused" \
+                 "gave no deadline is a finding" \
+                 "unparsable registry line is kept and reported" \
+                 "close between phases leaves the traps armed" \
+                 "shared memory object of the title is a finding" \
+                 "A3 a deadline that does not match exactly" \
+                 "A3 the humanised forms systemd uses" \
+                 "A4 a stop phase that is not the one asked for" \
+                 "A4 a scope systemd would never kill" \
+                 "A5 a stop can only ever target a unit of this session" \
+                 "A6 a failed write or replacement in the close"; do
+          grep -q "^ok   .*$c" "$out/selftest.txt" || { echo "case not run: $c"; exit 1; }
+        done
+        # The removed mechanisms may not return. Comments are stripped so the file may still
+        # explain what was withdrawn and why.
+        if ${pkgs.gnused}/bin/sed 's/#.*//' ${self}/tools/harness/drive_guard.sh \
+             | grep -qE 'kill |pgrep|setsid|ydotool'; then
+          echo "a withdrawn mechanism is back in the reduced harness"; exit 1
+        fi
+      '';
+
+  decisions-audit = pkgs.runCommand "decisions-audit" { } ''
+    set -euo pipefail
+    mkdir -p "$out"
+    ${python}/bin/python3 -I ${self}/tools/decisions_audit.py --selftest > "$out/selftest.txt" 2>&1 \
+      || { cat "$out/selftest.txt"; exit 1; }
+    grep -q "^8 passed, 0 failed$" "$out/selftest.txt" \
+      || { echo "the case count changed; update this check"; cat "$out/selftest.txt"; exit 1; }
+    ${python}/bin/python3 -I ${self}/tools/decisions_audit.py ${self}/docs/DECISIONS.md \
+      --also ${self}/docs/INCIDENTS.md ${self}/docs/J4_DRIVE_MECHANISM.md \
+             ${self}/docs/J4_DRIVE_HARNESS_OPTIONS.md ${self}/docs/ROADMAP.md \
+      > "$out/register.txt" 2>&1 || { cat "$out/register.txt"; exit 1; }
+    tail -n 1 "$out/register.txt"
+  '';
+
+  milestone-selftest = pkgs.runCommand "milestone-selftest" { } ''
+    set -euo pipefail
+    mkdir -p "$out"
+    ${python}/bin/python3 -I ${self}/tools/test_milestone.py > "$out/selftest.txt" 2>&1 \
+      || { cat "$out/selftest.txt"; exit 1; }
+    tail -n 3 "$out/selftest.txt"
+    for t in test_a_save_copies_the_trees_and_the_binaries \
+             test_it_copies_no_file_of_the_game \
+             test_a_changed_binary_shows_up \
+             test_a_restore_puts_the_state_back_and_keeps_the_previous_one \
+             test_restoring_needs_the_confirmation; do
+      grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
+    done
+    ${python}/bin/python3 -I ${self}/tools/milestone.py --help > "$out/help.txt"
   '';
 
   # J2 step A6 (#21, docs/J2_A6_LINUX_GAPS.md): the settings of the phase B procedure
@@ -887,7 +1157,7 @@ in
           test_resources_are_recorded_without_a_claimed_need \
           test_the_log_level_is_info_and_local \
           test_the_staged_configuration_of_c_a_passes_prepare \
-          test_g3_is_checked_at_each_prepare \
+          test_g3_is_checked_at_each_prepare test_the_autofix_overlay_is_counted_and_checked \
           test_each_stage_of_a_failure_is_named test_markers_phases_and_families_are_counted \
           test_a_success_reads_as_finished test_missing_partial_and_unknown_outputs \
           test_links_fifos_sockets_and_folders_are_not_read \
@@ -1267,6 +1537,24 @@ in
         ${b2-m1}/bin/fifa2010wc-b2-m1 --help > "$out/help.txt"
         grep -q -- "--apply" "$out/help.txt" && grep -q -- "--restore" "$out/help.txt"
       '';
+
+  # D-025, lot 3: the autofix overlay tool on a synthetic private folder (made-up addresses).
+  b2-autofix-selftest = pkgs.runCommand "b2-autofix-selftest" { } ''
+    set -euo pipefail
+    mkdir -p "$out"
+    ${python}/bin/python3 -I ${self}/tools/test_b2_autofix.py -v > "$out/selftest.txt" 2>&1 \
+      || { cat "$out/selftest.txt"; exit 1; }
+    tail -n 3 "$out/selftest.txt"
+    for t in test_seed_adds_one_start_per_new_target_and_names_the_overlays \
+             test_the_checks_of_stage_config_accept_it_and_nothing_else \
+             test_a_second_seed_on_the_same_run_adds_nothing test_a_dry_run_writes_nothing \
+             test_drop_restores_the_includes_and_keeps_the_files \
+             test_overlay_content_outside_the_format_is_refused \
+             test_an_output_folder_without_its_code_range_refuses \
+             test_a_run_name_that_is_not_a_b2_run_is_refused; do
+      grep -q "^$t .* ok$" "$out/selftest.txt" || { echo "$t did not run"; exit 1; }
+    done
+  '';
 
   private-project-selftest =
     pkgs.runCommand "private-project-selftest" { nativeBuildInputs = [ pkgs.git ]; } ''

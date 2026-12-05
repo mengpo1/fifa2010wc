@@ -1,0 +1,207 @@
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -29,6 +29,7 @@
+ #include <rex/chrono.h>
+ #include "gpu/xenos/command_processor.h"
+ #include "gpu/xenos/constant_watch.h"
++#include <rex/gpu/emitter_journal.h>
+ #include "gpu/xenos/xenos_graphics_driver_base.h"
+ #include "gpu/xenos/physical_memory.h"
+ #include <rex/xenos/texture.h>
+@@ -541,6 +542,51 @@
+   return shapes;
+ }
+ 
++/**
++ * Which guest site reserved the room each type-0 packet was written in (D-025, J4-17). Keyed as
++ * PacketShapes() is, so the two tables are read side by side.
++ */
++rex::gpu::EmitterTally& Emitters() {
++  static rex::gpu::EmitterTally emitters;
++  return emitters;
++}
++
++/**
++ * Where the packets now executing came from. Thread local, not a member: the command processor has
++ * one thread of its own, and a thread local is correct even if that ever stops being true.
++ *
++ * It is saved and restored around a nested buffer, because ExecuteIndirectBuffer is reached from
++ * inside a type-3 packet of the primary ring: without the restore, every packet after an indirect
++ * buffer would be attributed to the indirect buffer's base.
++ */
++struct ExecutingBuffer final {
++  rex::gpu::BufferKind kind = rex::gpu::BufferKind::kUnknown;
++  u32 guest_base = 0;
++  u32 bytes = 0;
++};
++
++thread_local ExecutingBuffer t_executing{};
++/** The guest address of the header of the packet being executed, when it is known. */
++thread_local u32 t_packet_address = 0;
++thread_local bool t_packet_address_known = false;
++/** Packets whose buffer was never recorded. Reported, because a silent zero would read as an address. */
++thread_local u64 t_packets_without_a_buffer = 0;
++
++/** Sets the executing buffer for a scope and puts back whatever was there. */
++class ExecutingBufferScope final {
++ public:
++  ExecutingBufferScope(rex::gpu::BufferKind kind, u32 guest_base, u32 bytes)
++      : saved_(t_executing) {
++    t_executing = ExecutingBuffer{kind, guest_base, bytes};
++  }
++  ~ExecutingBufferScope() { t_executing = saved_; }
++  ExecutingBufferScope(const ExecutingBufferScope&) = delete;
++  ExecutingBufferScope& operator=(const ExecutingBufferScope&) = delete;
++
++ private:
++  ExecutingBuffer saved_;
++};
++
+ rex::gpu::RegionFirsts& RegionFirstSightings() {
+   static rex::gpu::RegionFirsts firsts;
+   return firsts;
+@@ -633,6 +679,61 @@
+           shape.first_nan_value);
+     }
+   }
++  // Who reserved the room each shape was written in (D-025, J4-17).
++  //
++  // The instance tag is the address of the one journal. The probe that fills it reports its own. If
++  // the two differ there are two journals, every lookup is a miss, and the zeros below are the
++  // instrument's and not the title's -- which is why the number is printed rather than assumed.
++  const rex::gpu::JournalCounters journal = rex::gpu::EmitterJoin::Counters();
++  REXGPU_INFO(
++      "reservation journal at {}: {} reservations noted ({} of nothing), {} evictions, full: {}, "
++      "{} flushes, windows noted {:#04x}, windows looked up {:#04x}",
++      rex::gpu::EmitterJoin::InstanceTag(), journal.notes, journal.notes_of_nothing,
++      journal.evictions, journal.full ? "yes" : "no", journal.flushes, journal.windows_noted,
++      journal.windows_looked_up);
++  REXGPU_INFO(
++      "reservation lookups: {} attempts, {} attributed, {} ambiguous, {} across the address "
++      "spaces, {} unattributed; {} packets executed from a buffer that was never recorded",
++      journal.lookups, journal.attributed, journal.ambiguous, journal.across_spaces,
++      journal.unattributed, t_packets_without_a_buffer);
++  const rex::gpu::EmitterTally& emitters = Emitters();
++  REXGPU_INFO("packet emitters: {} shapes, {} past the bound", emitters.kinds(),
++              emitters.past_the_bound());
++  for (u32 slot = 0; slot < emitters.kinds(); ++slot) {
++    const rex::gpu::EmitterTally::Shape& shape = emitters.shape(slot);
++    const bool base_is_a_constant = rex::gpu::InFloatConstantBlock(shape.base_index);
++    REXGPU_INFO(
++        "emitter shape: base {:04x}{}, {} registers{}, {} packets, {} of them carrying {} words "
++        "that are not numbers; from {}{}, first packet at {:#010x}; {} attempts: {} attributed, "
++        "{} ambiguous, {} across the address spaces, {} unattributed",
++        shape.base_index,
++        base_is_a_constant ? std::format(" = c{}", rex::gpu::ConstantOfRegister(shape.base_index))
++                           : std::string(" below the block"),
++        shape.registers, shape.one_register ? " to one register" : "", shape.packets,
++        shape.nan_packets, shape.nan_words, rex::gpu::NameOfBufferKind(shape.kind),
++        shape.kinds_disagree ? " and from another kind of buffer too" : "",
++        shape.first_packet_address, shape.attempts, shape.attributed, shape.ambiguous,
++        shape.across_spaces, shape.unattributed);
++    for (u32 i = 0; i < shape.reserver_count; ++i) {
++      const rex::gpu::EmitterTally::Reserver& reserver = shape.reservers[i];
++      // always_at_the_start is the whole of the difference between "this site reserved the room"
++      // and "this site wrote this packet". A reserver whose packets sit at varying offsets packed
++      // several packets into one reservation, and then the writer of this one is not demonstrated.
++      REXGPU_INFO(
++          "emitter shape: base {:04x}, {} registers <- reserved by {:#010x} (called from "
++          "{:#010x}), {} packets, at words {} to {} of reservations of {} to {} words; one packet "
++          "per reservation: {}",
++          shape.base_index, shape.registers, reserver.address, reserver.caller, reserver.packets,
++          reserver.first_word_in_reservation, reserver.last_word_in_reservation,
++          reserver.smallest_reservation_words, reserver.largest_reservation_words,
++          reserver.always_at_the_start() ? "yes" : "no");
++    }
++    if (shape.reservers_past_the_bound) {
++      REXGPU_INFO("emitter shape: base {:04x}, {} registers: {} attributions to a fifth reserver "
++                  "and beyond, not kept",
++                  shape.base_index, shape.registers, shape.reservers_past_the_bound);
++    }
++  }
+   const rex::gpu::ConstantLoadWatch& watch = ConstantWatch();
+   REXGPU_INFO(
+       "constants c64-c191 in the memory they come from: {} writes, {} dwords, {} NaN, {} "
+@@ -1068,6 +1169,10 @@
+     REXGPU_ERROR("primary ring buffer is outside physical memory");
+     return write_index;
+   }
++  // Diagnostic (D-025, J4-17): the base the read offset is measured from, so a packet can be
++  // joined to the reservation it was written in.
++  const ExecutingBufferScope executing(rex::gpu::BufferKind::kPrimaryRing, primary_buffer_ptr_,
++                                       primary_buffer_size_);
+   memory::RingBuffer reader(primary_buffer, primary_buffer_size_);
+   reader.SetReadOffset(read_index * sizeof(u32));
+   reader.SetWriteOffset(write_index * sizeof(u32));
+@@ -1092,6 +1197,8 @@
+     REXGPU_ERROR("indirect buffer is outside physical memory");
+     return;
+   }
++  const ExecutingBufferScope executing(rex::gpu::BufferKind::kIndirect, ptr,
++                                       count * static_cast<u32>(sizeof(u32)));
+   memory::RingBuffer reader(indirect_buffer, count * sizeof(u32));
+   reader.SetWriteOffset(count * sizeof(u32));
+   do {
+@@ -1109,6 +1216,8 @@
+     REXGPU_ERROR("ExecutePacket buffer is outside physical memory");
+     return;
+   }
++  const ExecutingBufferScope executing(rex::gpu::BufferKind::kDirect, ptr,
++                                       count * static_cast<u32>(sizeof(u32)));
+   memory::RingBuffer reader(packet_buffer, count * sizeof(u32));
+   reader.SetWriteOffset(count * sizeof(u32));
+   do {
+@@ -1121,6 +1230,16 @@
+ }
+ 
+ bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
++  // Read before the header is consumed. The reader has already taken its offset modulo the
++  // capacity, so this is the address of this packet and not a running total: a ring that came
++  // round to its start gives the address at its start.
++  if (t_executing.kind == rex::gpu::BufferKind::kUnknown) {
++    t_packet_address_known = false;
++    ++t_packets_without_a_buffer;
++  } else {
++    t_packet_address_known = true;
++    t_packet_address = t_executing.guest_base + static_cast<u32>(reader->GetReadOffset());
++  }
+   const u32 packet = reader->ReadAndSwap<u32>();
+   const u32 packet_type = packet >> 30;
+   if (packet == 0) {
+@@ -1168,6 +1287,22 @@
+   const u32 shape_slot = touches_constants
+                              ? PacketShapes().Note(base_index, count, write_one_reg != 0)
+                              : rex::gpu::PacketShapeTally::kNoSlot;
++  // Who reserved the room this packet was written in (D-025, J4-17). Three exhaustive static
++  // searches of the guest code failed to name the emitters of the contaminated bases, because those
++  // bases are computed at run time; this measures them instead. The lookup is a scan of a bounded
++  // journal, so it is throttled: every one of a shape's first packets, then one in 256, and the
++  // attempts are reported next to the packets so no sampling is hidden.
++  u32 emitter_slot = rex::gpu::EmitterTally::kNoSlot;
++  if (touches_constants) {
++    emitter_slot = Emitters().Note(base_index, count, write_one_reg != 0,
++                                   t_packet_address_known ? t_executing.kind
++                                                          : rex::gpu::BufferKind::kUnknown,
++                                   t_packet_address_known ? t_packet_address : 0);
++    if (t_packet_address_known && Emitters().ShouldAttribute(emitter_slot)) {
++      Emitters().NoteAttribution(emitter_slot,
++                                 rex::gpu::EmitterJoin::Attribute(t_packet_address));
++    }
++  }
+   u64 nan_in_this_packet = 0;
+   for (u32 m = 0; m < count; m++) {
+     u32 reg_data = reader->ReadAndSwap<u32>();
+@@ -1184,6 +1319,13 @@
+   if (shape_slot != rex::gpu::PacketShapeTally::kNoSlot) {
+     PacketShapes().AddNaN(shape_slot, nan_in_this_packet);
+   }
++  Emitters().AddNaN(emitter_slot, nan_in_this_packet);
++  if (touches_constants) {
++    // Reported from here as well: the range path reports on its own, but a scene fed only by these
++    // scalar packets would otherwise produce no line, and silence from an instrument cannot be
++    // told from an instrument that does not work. ReportConstantWrites is gated on the clock.
++    ReportConstantWrites();
++  }
+ 
+   return true;
+ }

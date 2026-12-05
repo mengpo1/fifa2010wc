@@ -1,0 +1,519 @@
+--- /dev/null
++++ b/src/gpu/xenos/descriptor_watch.h
+@@ -0,0 +1,267 @@
++/**
++ * @file        src/gpu/xenos/descriptor_watch.h
++ *
++ * @brief       The constant-upload descriptors of sub_827399C0, and what may be concluded from them.
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#pragma once
++
++#include <algorithm>
++#include <array>
++
++#include <rex/types.h>
++
++#include "gpu/xenos/constant_watch.h"
++
++/**
++ * Report section 61: sub_827399C0 walks a table of eight-byte records and uploads, for each, a block
++ * of shader constants as a type-0 packet.
++ *
++ *   +0  u16  the first constant's index
++ *   +2  u16  the declared register count
++ *   +4  u32  the source offset, relative to the function's third argument
++ *
++ * The header it emits is ((count - 1) << 16) | ((index + 0x1000) * 4), which is why the 0x4000 of
++ * the constant block never appears as an immediate anywhere in the guest code.
++ *
++ * This header holds the part worth testing, and performs no I/O: it reads no memory, holds no
++ * pointer into the guest, and cannot be the thing that faults. The probe that walks the real table
++ * passes it already-decoded values.
++ *
++ * Four rules the owner set for this measurement, and how each is enforced here rather than
++ * remembered:
++ *
++ *   1. Bounds are checked **before** any read of guest memory. The caller must present an explicit
++ *      readable range, and ClipToReadable tells it how many words it may take. There is no path that
++ *      reads first and checks afterwards.
++ *
++ *   2. The first non-finite word is **not** the end of the initialised data. The field is called
++ *      first_non_finite_word for that reason, and there is deliberately no field named for a length
++ *      of initialised data: nothing in memory distinguishes a valid float from a valid float left by
++ *      an earlier use, so that length is not observable and must not be implied by a name.
++ *
++ *   3. A page boundary is **not** an allocation boundary. The readable range is supplied by the
++ *      caller and never derived here, and `bound_origin` records what the caller's bound was based
++ *      on, so a page-derived bound can never be read later as an allocation.
++ *
++ *   4. The values at the source are correlated with the packets actually emitted. The record keeps
++ *      the index and count it declared, which are exactly the key of PacketShapeTally's shapes, so
++ *      the two measurements can be joined after the fact instead of being assumed to agree.
++ */
++namespace rex::gpu {
++
++/** What a caller's readable bound is based on. Never inferred, always stated. */
++enum class BoundOrigin : u8 {
++  /** No bound could be established. Nothing may be read. */
++  kUnknown,
++  /** The allocation's own size, from the title's heap. The only exact answer. */
++  kAllocation,
++  /** The next record's source offset. An ordering assumption, not a bound. */
++  kNextRecord,
++  /** A page or region end. A ceiling, never an allocation's extent. */
++  kPage,
++};
++
++[[nodiscard]] constexpr bool IsExactBound(BoundOrigin origin) noexcept {
++  return origin == BoundOrigin::kAllocation;
++}
++
++/** One record of the guest's table, decoded. */
++struct DescriptorRecord final {
++  u32 first_constant = 0;
++  /** In registers, that is in dwords. Four registers make one constant. */
++  u32 registers = 0;
++  u32 source_offset = 0;
++
++  /** The register index the emitter would put in its packet header. */
++  [[nodiscard]] constexpr u32 base_register_index() const noexcept {
++    return (first_constant + 0x1000u) * 4u;
++  }
++  /** The type-0 header the emitter would write, for joining with PacketShapeTally. */
++  [[nodiscard]] constexpr u32 packet_header() const noexcept {
++    return registers == 0 ? 0u : (((registers - 1u) & 0x3FFFu) << 16) | (base_register_index() & 0x7FFFu);
++  }
++  [[nodiscard]] constexpr u32 declared_bytes() const noexcept { return registers * 4u; }
++};
++
++/**
++ * How many words of a declared range may actually be read, given an explicit bound.
++ *
++ * Rule 1. `readable_words` is what the caller has established it may read from the source onward,
++ * and this returns the smaller of that and the declaration. A caller with no bound passes zero and
++ * gets zero: refusing to read is the answer when the extent is unknown, not reading cautiously.
++ */
++struct ReadableRange final {
++  u32 words = 0;
++  /** True when the declaration asked for more than the bound allows. */
++  bool declaration_exceeds_bound = false;
++};
++
++[[nodiscard]] constexpr ReadableRange ClipToReadable(const DescriptorRecord& record,
++                                                     u32 readable_words,
++                                                     BoundOrigin origin) noexcept {
++  if (origin == BoundOrigin::kUnknown) {
++    return ReadableRange{0, false};
++  }
++  if (record.registers <= readable_words) {
++    return ReadableRange{record.registers, false};
++  }
++  return ReadableRange{readable_words, true};
++}
++
++/**
++ * What one record measured.
++ *
++ * Every field is an observation. None is a conclusion, and the names are chosen so that none can be
++ * read as one -- which is the whole of rule 2.
++ */
++struct DescriptorMeasurement final {
++  DescriptorRecord record{};
++  /** Where the caller's bound came from. kUnknown means nothing below was read. */
++  BoundOrigin bound_origin = BoundOrigin::kUnknown;
++  /** The bound the caller presented, in words. */
++  u32 readable_words = 0;
++  /** How many words were actually classified. */
++  u32 words_read = 0;
++  /** True when the declared count asked for more than the bound allowed. */
++  bool declaration_exceeds_bound = false;
++
++  /**
++   * The offset, in words from the source, of the first word whose bit pattern is not finite.
++   *
++   * This is NOT the end of the initialised data, and it must never be reported as one. A title may
++   * legitimately store a NaN, and a word that looks finite may be stale rather than written. All
++   * this says is where the first such pattern sits.
++   */
++  u32 first_non_finite_word = 0;
++  bool any_non_finite = false;
++  u32 non_finite_words = 0;
++  u32 finite_words = 0;
++  u32 zero_words = 0;
++  /** The first such pattern, kept once. */
++  u32 first_non_finite_value = 0;
++
++  /** Whether every word from first_non_finite_word to the end that was read is non-finite. */
++  bool non_finite_runs_to_the_end = false;
++};
++
++/**
++ * Classifies the words of one record. `words` are host-order dwords the caller has already read,
++ * having first established it was allowed to.
++ *
++ * The caller is expected to call ClipToReadable and read exactly that many words. Passing more than
++ * the clip allows is refused rather than trusted: the one thing this function must never do is
++ * encourage a read past a bound.
++ */
++[[nodiscard]] inline DescriptorMeasurement MeasureDescriptor(const DescriptorRecord& record,
++                                                             const u32* words, u32 count,
++                                                             u32 readable_words,
++                                                             BoundOrigin origin) noexcept {
++  DescriptorMeasurement out;
++  out.record = record;
++  out.bound_origin = origin;
++  out.readable_words = readable_words;
++  const ReadableRange allowed = ClipToReadable(record, readable_words, origin);
++  out.declaration_exceeds_bound = allowed.declaration_exceeds_bound;
++  if (words == nullptr || allowed.words == 0) {
++    return out;
++  }
++  out.words_read = std::min(count, allowed.words);
++  u32 last_non_finite = 0;
++  for (u32 i = 0; i < out.words_read; ++i) {
++    switch (ShapeOf(words[i])) {
++      case FloatShape::kZero:
++        ++out.zero_words;
++        break;
++      case FloatShape::kFinite:
++        ++out.finite_words;
++        break;
++      case FloatShape::kNaN:
++      case FloatShape::kInfinity:
++        ++out.non_finite_words;
++        if (!out.any_non_finite) {
++          out.any_non_finite = true;
++          out.first_non_finite_word = i;
++          out.first_non_finite_value = words[i];
++        }
++        last_non_finite = i;
++        break;
++    }
++  }
++  // A tail that runs to the end of what was read is the shape section 59 measured. Stated as the
++  // observation it is: it does not say the data ended there, only that nothing finite followed.
++  out.non_finite_runs_to_the_end =
++      out.any_non_finite && out.words_read > 0 && last_non_finite == out.words_read - 1 &&
++      (out.non_finite_words == out.words_read - out.first_non_finite_word);
++  return out;
++}
++
++/**
++ * The records of one table, kept apart and counted.
++ *
++ * Bounded, and what it drops is counted: a table larger than the bound must show as a number rather
++ * than stand for the whole, which is the lesson of the two tables that saturated in sections 58
++ * and 59.
++ */
++class DescriptorTally final {
++ public:
++  static constexpr u32 kSlots = 64;
++
++  struct Kept final {
++    DescriptorRecord record{};
++    u64 times_seen = 0;
++    u64 times_exceeding_bound = 0;
++    u64 times_with_a_non_finite_word = 0;
++    u64 times_running_to_the_end = 0;
++    /** The first measurement of this record, kept whole. */
++    DescriptorMeasurement first{};
++  };
++
++  /** Records are keyed on the triple: the same index with another count is another upload. */
++  u32 Note(const DescriptorMeasurement& measurement) noexcept {
++    const DescriptorRecord& record = measurement.record;
++    for (u32 slot = 0; slot < kinds_; ++slot) {
++      Kept& kept = kept_[slot];
++      if (kept.record.first_constant == record.first_constant &&
++          kept.record.registers == record.registers &&
++          kept.record.source_offset == record.source_offset) {
++        Account(kept, measurement);
++        return slot;
++      }
++    }
++    if (kinds_ >= kSlots) {
++      ++past_the_bound_;
++      return kNoSlot;
++    }
++    const u32 slot = kinds_++;
++    kept_[slot] = Kept{};
++    kept_[slot].record = record;
++    kept_[slot].first = measurement;
++    Account(kept_[slot], measurement);
++    return slot;
++  }
++
++  static constexpr u32 kNoSlot = ~0U;
++
++  [[nodiscard]] u32 kinds() const noexcept { return kinds_; }
++  [[nodiscard]] u64 past_the_bound() const noexcept { return past_the_bound_; }
++  [[nodiscard]] const Kept& kept(u32 slot) const noexcept { return kept_[slot]; }
++
++ private:
++  static void Account(Kept& kept, const DescriptorMeasurement& measurement) noexcept {
++    ++kept.times_seen;
++    kept.times_exceeding_bound += measurement.declaration_exceeds_bound ? 1 : 0;
++    kept.times_with_a_non_finite_word += measurement.any_non_finite ? 1 : 0;
++    kept.times_running_to_the_end += measurement.non_finite_runs_to_the_end ? 1 : 0;
++  }
++
++  std::array<Kept, kSlots> kept_{};
++  u32 kinds_ = 0;
++  u64 past_the_bound_ = 0;
++};
++
++}  // namespace rex::gpu
+--- /dev/null
++++ b/tests/unit/gpu/descriptor_watch_test.cpp
+@@ -0,0 +1,236 @@
++/**
++ * @file        tests/unit/gpu/descriptor_watch_test.cpp
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#include "rex_test.h"
++
++#include <rex/types.h>
++
++#include "gpu/xenos/descriptor_watch.h"
++
++using rex::gpu::BoundOrigin;
++using rex::gpu::ClipToReadable;
++using rex::gpu::DescriptorMeasurement;
++using rex::gpu::DescriptorRecord;
++using rex::gpu::DescriptorTally;
++using rex::gpu::IsExactBound;
++using rex::gpu::MeasureDescriptor;
++
++namespace {
++
++constexpr u32 kNaN = 0x7FC00000U;
++constexpr u32 kNegNaN = 0xFFC00000U;
++constexpr u32 kOne = 0x3F800000U;
++
++DescriptorRecord Record(u32 first, u32 registers, u32 offset = 0) {
++  return DescriptorRecord{first, registers, offset};
++}
++
++}  // namespace
++
++// --- the decoding, against what section 61 read in the guest code ------------------------------
++
++REX_TEST_CASE("a record's packet header is the one the emitter would write", "[gpu]") {
++  // ((count - 1) << 16) | ((index + 0x1000) * 4), read off sub_827399C0.
++  CHECK(Record(0, 48).base_register_index() == 0x4000);
++  CHECK(Record(64, 240).base_register_index() == 0x4100);
++  CHECK(Record(252, 16).base_register_index() == 0x43F0);
++  CHECK(Record(0, 48).packet_header() == 0x002F4000);   // the shape section 58 measured
++  CHECK(Record(64, 240).packet_header() == 0x00EF4100);
++  CHECK(Record(0, 48).declared_bytes() == 192);         // the 192-byte memcpy of section 58
++  // A count of zero cannot be a packet, and the emitter's loop skips it.
++  CHECK(Record(0, 0).packet_header() == 0);
++}
++
++// --- rule 1: bounds are checked before anything is read ----------------------------------------
++
++REX_TEST_CASE("without a bound, nothing may be read", "[gpu]") {
++  // Refusing is the answer when the extent is unknown; reading cautiously is not.
++  const auto clip = ClipToReadable(Record(64, 240), 1000, BoundOrigin::kUnknown);
++  CHECK(clip.words == 0);
++  CHECK_FALSE(clip.declaration_exceeds_bound);
++  u32 words[4] = {kOne, kOne, kOne, kOne};
++  const DescriptorMeasurement measured =
++      MeasureDescriptor(Record(64, 240), words, 4, 1000, BoundOrigin::kUnknown);
++  CHECK(measured.words_read == 0);
++  CHECK_FALSE(measured.any_non_finite);
++}
++
++REX_TEST_CASE("a declaration larger than the bound is clipped and flagged", "[gpu]") {
++  const auto clip = ClipToReadable(Record(64, 240), 100, BoundOrigin::kAllocation);
++  CHECK(clip.words == 100);
++  CHECK(clip.declaration_exceeds_bound);
++  const auto fits = ClipToReadable(Record(64, 240), 240, BoundOrigin::kAllocation);
++  CHECK(fits.words == 240);
++  CHECK_FALSE(fits.declaration_exceeds_bound);
++  const auto exact = ClipToReadable(Record(64, 240), 239, BoundOrigin::kAllocation);
++  CHECK(exact.words == 239);
++  CHECK(exact.declaration_exceeds_bound);  // one word short is still short
++}
++
++REX_TEST_CASE("a measurement never reads past the bound, whatever it is handed", "[gpu]") {
++  u32 words[8] = {kOne, kOne, kNaN, kNaN, kNaN, kNaN, kNaN, kNaN};
++  // The caller offers eight words but has established a bound of three.
++  const DescriptorMeasurement measured =
++      MeasureDescriptor(Record(64, 8), words, 8, 3, BoundOrigin::kAllocation);
++  CHECK(measured.words_read == 3);
++  CHECK(measured.declaration_exceeds_bound);
++  CHECK(measured.non_finite_words == 1);  // only the third word was looked at
++  CHECK(measured.first_non_finite_word == 2);
++}
++
++REX_TEST_CASE("a null pointer measures nothing", "[gpu]") {
++  const DescriptorMeasurement measured =
++      MeasureDescriptor(Record(64, 8), nullptr, 8, 8, BoundOrigin::kAllocation);
++  CHECK(measured.words_read == 0);
++  CHECK_FALSE(measured.any_non_finite);
++}
++
++// --- rule 2: the first non-finite word is not the end of the data ------------------------------
++
++REX_TEST_CASE("the first non-finite word is recorded as an offset, never as a length", "[gpu]") {
++  // A title may legitimately store a NaN, and a finite-looking word may be stale rather than
++  // written, so this offset says where a pattern sits and nothing more. The structure has no field
++  // for a length of initialised data, because that length is not observable.
++  u32 words[8] = {kOne, kNaN, kOne, kOne, kOne, kOne, kOne, kOne};
++  const DescriptorMeasurement measured =
++      MeasureDescriptor(Record(64, 8), words, 8, 8, BoundOrigin::kAllocation);
++  CHECK(measured.any_non_finite);
++  CHECK(measured.first_non_finite_word == 1);
++  CHECK(measured.non_finite_words == 1);
++  CHECK(measured.finite_words == 7);
++  // Finite words follow it, so nothing ended there.
++  CHECK_FALSE(measured.non_finite_runs_to_the_end);
++}
++
++REX_TEST_CASE("a non-finite tail is reported as a tail, and only when it is one", "[gpu]") {
++  u32 tail[8] = {kOne, kOne, kOne, kOne, kOne, kNaN, kNaN, kNegNaN};
++  const DescriptorMeasurement a = MeasureDescriptor(Record(64, 8), tail, 8, 8,
++                                                    BoundOrigin::kAllocation);
++  CHECK(a.first_non_finite_word == 5);
++  CHECK(a.non_finite_words == 3);
++  CHECK(a.non_finite_runs_to_the_end);
++  CHECK(a.first_non_finite_value == kNaN);
++
++  // A gap in the middle is not a tail, even though the last word is non-finite.
++  u32 gapped[8] = {kOne, kNaN, kOne, kOne, kOne, kNaN, kNaN, kNaN};
++  const DescriptorMeasurement b = MeasureDescriptor(Record(64, 8), gapped, 8, 8,
++                                                    BoundOrigin::kAllocation);
++  CHECK(b.first_non_finite_word == 1);
++  CHECK_FALSE(b.non_finite_runs_to_the_end);
++}
++
++REX_TEST_CASE("a zero is counted apart from a finite value", "[gpu]") {
++  u32 words[4] = {0, 0x80000000U, kOne, kNaN};
++  const DescriptorMeasurement measured =
++      MeasureDescriptor(Record(0, 4), words, 4, 4, BoundOrigin::kAllocation);
++  CHECK(measured.zero_words == 2);  // both signed zeros
++  CHECK(measured.finite_words == 1);
++  CHECK(measured.non_finite_words == 1);
++}
++
++// --- rule 3: a page is not an allocation -------------------------------------------------------
++
++REX_TEST_CASE("only an allocation bound is exact, and the others say so", "[gpu]") {
++  CHECK(IsExactBound(BoundOrigin::kAllocation));
++  CHECK_FALSE(IsExactBound(BoundOrigin::kPage));
++  CHECK_FALSE(IsExactBound(BoundOrigin::kNextRecord));
++  CHECK_FALSE(IsExactBound(BoundOrigin::kUnknown));
++  // The origin travels with the measurement, so a page-derived ceiling can never be read later as
++  // an allocation's extent.
++  u32 words[4] = {kOne, kOne, kNaN, kNaN};
++  const DescriptorMeasurement page =
++      MeasureDescriptor(Record(64, 4), words, 4, 4, BoundOrigin::kPage);
++  CHECK(page.words_read == 4);
++  CHECK(page.bound_origin == BoundOrigin::kPage);
++  CHECK_FALSE(IsExactBound(page.bound_origin));
++}
++
++// --- rule 4: the record can be joined with the packets actually emitted ------------------------
++
++REX_TEST_CASE("the record's header is the key of a measured packet shape", "[gpu]") {
++  // Section 58 measured base 4100 with 240 registers. A record declaring c64 and 240 produces
++  // exactly that header, so the two measurements join instead of being assumed to agree.
++  const DescriptorRecord record = Record(64, 240);
++  CHECK(record.base_register_index() == 0x4100);
++  CHECK(((record.packet_header() >> 16) & 0x3FFF) + 1 == 240);
++  CHECK((record.packet_header() & 0x7FFF) == 0x4100);
++}
++
++// --- the tally ---------------------------------------------------------------------------------
++
++REX_TEST_CASE("records are kept apart on all three fields", "[gpu]") {
++  DescriptorTally tally;
++  const auto m1 = MeasureDescriptor(Record(64, 240, 0x100), nullptr, 0, 0, BoundOrigin::kUnknown);
++  const auto m2 = MeasureDescriptor(Record(64, 240, 0x200), nullptr, 0, 0, BoundOrigin::kUnknown);
++  const auto m3 = MeasureDescriptor(Record(64, 224, 0x100), nullptr, 0, 0, BoundOrigin::kUnknown);
++  CHECK(tally.Note(m1) == 0);
++  CHECK(tally.Note(m1) == 0);
++  CHECK(tally.Note(m2) == 1);  // same index and count, another source
++  CHECK(tally.Note(m3) == 2);  // same index and source, another count
++  CHECK(tally.kinds() == 3);
++  CHECK(tally.kept(0).times_seen == 2);
++}
++
++REX_TEST_CASE("the tally counts the occasions, not just the kinds", "[gpu]") {
++  DescriptorTally tally;
++  u32 clean[4] = {kOne, kOne, kOne, kOne};
++  u32 dirty[4] = {kOne, kOne, kNaN, kNaN};
++  const auto a = MeasureDescriptor(Record(64, 4), clean, 4, 4, BoundOrigin::kAllocation);
++  const auto b = MeasureDescriptor(Record(64, 4), dirty, 4, 4, BoundOrigin::kAllocation);
++  const auto c = MeasureDescriptor(Record(64, 4), dirty, 4, 2, BoundOrigin::kAllocation);
++  tally.Note(a);
++  tally.Note(b);
++  tally.Note(c);
++  const DescriptorTally::Kept& kept = tally.kept(0);
++  CHECK(kept.times_seen == 3);
++  CHECK(kept.times_with_a_non_finite_word == 1);  // c read only two clean words
++  CHECK(kept.times_running_to_the_end == 1);
++  CHECK(kept.times_exceeding_bound == 1);         // c's bound was short
++  // The first measurement is kept whole, and is the clean one.
++  CHECK_FALSE(kept.first.any_non_finite);
++}
++
++REX_TEST_CASE("a table larger than the bound is counted, never stood for", "[gpu]") {
++  // Two earlier tables saturated at 24 and at 128 kinds. A bound that hides what it drops turns a
++  // fraction into an apparent whole.
++  DescriptorTally tally;
++  for (u32 i = 0; i < DescriptorTally::kSlots; ++i) {
++    const auto m = MeasureDescriptor(Record(i, 4, i * 16), nullptr, 0, 0, BoundOrigin::kUnknown);
++    REQUIRE(tally.Note(m) == i);
++  }
++  CHECK(tally.past_the_bound() == 0);
++  const auto extra = MeasureDescriptor(Record(999, 4, 0xF000), nullptr, 0, 0,
++                                       BoundOrigin::kUnknown);
++  CHECK(tally.Note(extra) == DescriptorTally::kNoSlot);
++  CHECK(tally.past_the_bound() == 1);
++  // A known record is still found when full.
++  const auto known = MeasureDescriptor(Record(0, 4, 0), nullptr, 0, 0, BoundOrigin::kUnknown);
++  CHECK(tally.Note(known) == 0);
++  CHECK(tally.past_the_bound() == 1);
++}
++
++REX_TEST_CASE("a declared count of zero is not a packet and reads nothing", "[gpu]") {
++  u32 words[4] = {kNaN, kNaN, kNaN, kNaN};
++  const DescriptorMeasurement measured =
++      MeasureDescriptor(Record(64, 0), words, 4, 4, BoundOrigin::kAllocation);
++  CHECK(measured.words_read == 0);
++  CHECK_FALSE(measured.any_non_finite);
++  CHECK_FALSE(measured.declaration_exceeds_bound);
++}
++
++REX_TEST_CASE("a u16 count at its maximum is handled, since nothing in the guest clamps it",
++              "[gpu]") {
++  // Section 61: the count is a u16 and is not checked against the data at that point. 65535
++  // registers is 16383.75 constants, which is not even a whole number of them -- worth noticing if
++  // it is ever measured rather than dismissing it as impossible.
++  const DescriptorRecord record = Record(0, 65535);
++  CHECK(record.declared_bytes() == 262140);
++  const auto clip = ClipToReadable(record, 1024, BoundOrigin::kAllocation);
++  CHECK(clip.words == 1024);
++  CHECK(clip.declaration_exceeds_bound);
++}
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -37,6 +37,7 @@
+   gpu/headless_test.cpp
+   gpu/draw_state_test.cpp
+   gpu/constant_watch_test.cpp
++  gpu/descriptor_watch_test.cpp
+   gpu/dxbc_operand_test.cpp
+   gpu/present_policy_test.cpp
+   gpu/vblank_pacing_test.cpp

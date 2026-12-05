@@ -130,16 +130,104 @@ def g3_derive(data):
     return copy, index + 1, []
 
 
-def g3_check(original, staged):
-    """The problems of a staged default.toml against the kept original: it must be exactly
-    g3_derive(original), byte for byte."""
+# Derogation G-4 to C-a, after G-3 (D-021) and M-1 (D-022). The dispatch table of a module
+# sits at image_base + image_size unless function_table_base moves it (SDK patch 0001), and
+# the table of default.xex then runs into the image of fifadllzf.xex: measured at the first
+# start, table 0x821F0000-0x82430CF8 against image 0x82300000-0x83B50000. Step 2 of
+# docs/J2_A3_FUNCTION_TABLE.md section 7 settles the value once the code sizes are known
+# (c_def 0x11067C, c_dll 0x1288DD4): the value below is the one that holds whatever they are,
+# past the greatest end the table of fifadllzf.xex can have. The inherited value of project A
+# is never taken, which is what option F-a protects; the original stays intact in
+# config/original/, where no include reaches it. The test copy has exactly two allowed forms:
+# the line removed (G-3, for B2) or the line set to this value (G-4, to run the game).
+TABLE_BASE_J3 = 0x86C10000
+
+
+def g4_derive(data):
+    """Derogation G-4: the pinned default.toml with the value of its one function_table_base
+    line set to TABLE_BASE_J3, and nothing else. The refusals of g3_derive hold, and the
+    parsed table must differ from the original by that value alone. Returns (copy, line
+    number, problems)."""
+    _, number, problems = g3_derive(data)
+    if problems:
+        return None, None, [text.replace("G-3:", "G-4:") for text in problems]
+    lines = data.splitlines(keepends=True)
+    index = number - 1
+    ending = b""
+    for candidate in (b"\r\n", b"\n"):
+        if lines[index].endswith(candidate):
+            ending = candidate
+            break
+    written = f"{TABLE_BASE_KEY} = 0x{TABLE_BASE_J3:X}".encode() + ending
+    copy = b"".join(lines[:index] + [written] + lines[index + 1:])
+    try:
+        original = tomllib.loads(data.decode("utf-8"))
+        derived = tomllib.loads(copy.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        return None, None, [f"G-4: {G3_FILE} is not TOML ({type(error).__name__})"]
+    expected = dict(original)
+    expected[TABLE_BASE_KEY] = TABLE_BASE_J3
+    if derived != expected:
+        return None, None, [f"G-4: setting line {number} of {G3_FILE} changes more than the "
+                            f"value of its top-level {TABLE_BASE_KEY}"]
+    return copy, number, []
+
+
+def table_base_state(original, staged):
+    """(state, problems) of a staged default.toml against the kept original: "removed" when it
+    is the G-3 form, "set" when it is the G-4 form, None with the problems otherwise."""
     copy, _, problems = g3_derive(original)
     if problems:
-        return problems
-    if staged != copy:
-        return [f"G-3: {CONFIG_DIR}/{G3_FILE} is not the original less its {TABLE_BASE_KEY} "
-                "line: another change"]
-    return []
+        return None, problems
+    if staged == copy:
+        return "removed", []
+    g4, _, problems = g4_derive(original)
+    if problems:
+        return None, problems
+    if staged == g4:
+        return "set", []
+    return None, [f"G-3/G-4: {CONFIG_DIR}/{G3_FILE} is neither the original less its "
+                  f"{TABLE_BASE_KEY} line nor that line set to the pinned value"]
+
+
+def g3_check(original, staged):
+    """The problems of a staged default.toml against the kept original: it must be exactly
+    g3_derive(original) (G-3) or g4_derive(original) (G-4), byte for byte."""
+    return table_base_state(original, staged)[1]
+
+
+def table_base(private, apply_g4):
+    """Write the test copy of default.toml in the G-4 form (`apply_g4`) or back in the G-3
+    form, from the kept original, under the lock M-1 takes. Counts and fixed words only."""
+    root_fd = os.open(canonical(private), DIR_FLAGS)
+    lock_fd = None
+    try:
+        lock_fd = open_below(root_fd, [PROJECT_DIR, CONFIG_DIR], create=False)
+        if not m1_lock(lock_fd, exclusive=True):
+            return ["table-base: the M-1 tool or a prepare of B2 holds the lock"], []
+        status, original = read_below(root_fd, [PROJECT_DIR, CONFIG_DIR] +
+                                      G3_ORIGINAL.split("/"))
+        if status != "ok":
+            return [f"table-base: {CONFIG_DIR}/{G3_ORIGINAL}: {status}"], []
+        copy, _, problems = (g4_derive(original) if apply_g4 else g3_derive(original))
+        if problems:
+            return problems, []
+        staged = os.path.join(canonical(private), PROJECT_DIR, CONFIG_DIR, G3_FILE)
+        temporary = os.path.join(os.path.dirname(staged), f".{G3_FILE}.table-base")
+        with open(temporary, "wb") as out:
+            out.write(copy)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, staged)
+        state, problems = table_base_state(original, copy)
+        if problems:
+            return problems, []
+        return [], [f"the test copy of {G3_FILE} is the original with its {TABLE_BASE_KEY} "
+                    f"{state}" + (f", at 0x{TABLE_BASE_J3:X}" if state == "set" else "")]
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        os.close(root_fd)
 
 
 # Derogation M-1 to C-a (D-022): after G-3, the only other change to the pinned
@@ -170,6 +258,16 @@ M1_FAILED = re.compile(r"^Failed: (.*?)(?: \(after \d+(?:\.\d+)?s\))?$")
 M1_REASON = re.compile(r"^function 0x([0-9A-Fa-f]{8}) is millicode, which no config entry "
                        r"may replace$")
 M1_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# D-025: the autofix overlay. One file per binary, config/autofix/<XEX name without .xex>.toml,
+# named last in that binary's includes, after those of project A (a later file overrides).
+# It holds only a [functions] table of entries ReXGlue v0.11.0 reads (src/codegen/config.cpp:
+# 221-262): a start seed { name = "sub_<address>" }, a bound (size or end), or a chunk
+# (parent). The files of project A stay as they are; removing the include and the file
+# undoes it all.
+AUTOFIX_DIR = "autofix"
+AUTOFIX_KEY = re.compile(r"^0x[0-9A-F]{8}$")
+AUTOFIX_FIELDS = {"name", "size", "end", "parent", "share_registers"}
+MAX_AUTOFIX_ENTRIES = 200000
 MAX_FILE_READ = 64 << 20
 MAX_JOURNAL_READ = 1 << 20
 # Phases of a journal. The last three end an attempt; any other is an interrupted one.
@@ -1231,8 +1329,13 @@ def staged_findings(root_fd, files, includes, commit):
         return [f"{PROJECT_DIR}/{MANIFEST_NAME}: {type(error).__name__}"], 0, None
     for label, binary in binaries(table):
         xex = os.path.basename(str(binary.get("file_path", ""))).lower()
-        if binary.get("includes", []) != includes.get(xex):
-            findings.append(f"{label}.includes is not that of project A at {commit}")
+        if xex not in includes:
+            findings.append(f"{label} is not a binary of project A at {commit}")
+            continue
+        problems, _ = autofix_findings(root_fd, xex, binary.get("includes", []),
+                                       includes[xex])
+        findings += [f"{label}.includes: {problem} (project A at {commit})"
+                     for problem in problems]
     verify = m1_verify(root_fd, blobs=files, commit=commit)
     findings += verify["problems"]
     applied = verify["state"] == "applied"
@@ -1269,6 +1372,72 @@ def staged_findings(root_fd, files, includes, commit):
     return findings, (1 if applied and not findings else 0), verify
 
 
+def autofix_include(xex):
+    """The include of the autofix overlay of the binary `xex` (D-025), relative to project/."""
+    stem = xex[:-len(".xex")] if xex.lower().endswith(".xex") else xex
+    return f"{CONFIG_DIR}/{AUTOFIX_DIR}/{stem.lower()}.toml"
+
+
+def autofix_check(data):
+    """(problems, entries) of an autofix overlay (D-025): only a [functions] table whose keys are
+    upper-case 0xXXXXXXXX addresses and whose values hold only name (sub_<that address>),
+    size or end (positive integers, not both, end above the address), parent (an address)
+    and share_registers (a boolean: the caller syncs its localized registers across the
+    call, which a function carved out of the middle of another one needs, since ReXGlue
+    keeps CR, CTR and XER in locals). Problems are fixed texts: no address or value."""
+    try:
+        table = tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        return [f"autofix overlay: not TOML ({type(error).__name__})"], 0
+    if set(table) - {"functions"}:
+        return ["autofix overlay: a key outside [functions]"], 0
+    functions = table.get("functions", {})
+    if not isinstance(functions, dict):
+        return ["autofix overlay: [functions] is not a table"], 0
+    problems = set()
+    for key, value in functions.items():
+        if not AUTOFIX_KEY.match(key):
+            problems.add("autofix overlay: a key is not an upper-case 0xXXXXXXXX address")
+            continue
+        address = int(key, 16)
+        if not isinstance(value, dict) or not value or set(value) - AUTOFIX_FIELDS:
+            problems.add("autofix overlay: an entry is not a table of name, size, end, "
+                         "parent, share_registers")
+            continue
+        if "name" in value and value["name"] != f"sub_{key[2:]}":
+            problems.add("autofix overlay: a name is not sub_<its address>")
+        for field in ("size", "end", "parent"):
+            if field in value and (not isinstance(value[field], int)
+                                   or isinstance(value[field], bool)
+                                   or not 0 < value[field] <= 0xFFFFFFFF):
+                problems.add(f"autofix overlay: a {field} is not a positive 32-bit integer")
+        if "share_registers" in value and not isinstance(value["share_registers"], bool):
+            problems.add("autofix overlay: a share_registers is not a boolean")
+        if "size" in value and "end" in value:
+            problems.add("autofix overlay: an entry has both size and end")
+        if isinstance(value.get("end"), int) and value["end"] <= address:
+            problems.add("autofix overlay: an end is not above its address")
+    if len(functions) > MAX_AUTOFIX_ENTRIES:
+        problems.add(f"autofix overlay: more than {MAX_AUTOFIX_ENTRIES} entries")
+    return sorted(problems), len(functions)
+
+
+def autofix_findings(root_fd, xex, includes, expected):
+    """(findings, entries): the includes of one binary of the private manifest against those
+    of project A, `expected`. They are equal, or the same followed by the binary's autofix
+    overlay (D-025), which must pass autofix_check."""
+    overlay = autofix_include(xex)
+    if includes == expected:
+        return [], 0
+    if not isinstance(includes, list) or includes != list(expected) + [overlay]:
+        return ["includes are neither those of project A nor those followed by the autofix "
+                "overlay of the binary"], 0
+    status, data = read_below(root_fd, [PROJECT_DIR] + overlay.split("/"))
+    if status != "ok":
+        return [f"the autofix overlay is {status}"], 0
+    return autofix_check(data)
+
+
 def report(findings, notes=(), ok_message="nothing found"):
     for note in notes:
         print(f"note: {note}")
@@ -1301,6 +1470,11 @@ def main(argv):
     stg.add_argument("--check", action="store_true",
                      help="check the staged copy against the commit and write nothing: G-3 "
                           "and M-1 (D-022) are the only differences allowed")
+    tbl = sub.add_parser("table-base", help="derogation G-4: set the function_table_base of "
+                                            "the test copy to the pinned value, or undo it")
+    one = tbl.add_mutually_exclusive_group(required=True)
+    one.add_argument("--set", action="store_true", help="write the G-4 form")
+    one.add_argument("--restore", action="store_true", help="write the G-3 form back")
     chk = sub.add_parser("check", help="check the manifest of the private folder")
     chk.add_argument("--manifest", default=None,
                      help=f"default: <private folder>/{PROJECT_DIR}/{MANIFEST_NAME}")
@@ -1328,6 +1502,9 @@ def main(argv):
         findings, notes = stage_config(args.private_dir, args.source, args.guard,
                                        repo=args.repo, git=args.git, commit=args.commit)
         return report(findings, notes, ok_message="the test configuration is staged")
+    if args.command == "table-base":
+        findings, notes = table_base(args.private_dir, args.set)
+        return report(findings, notes, ok_message="the test copy carries the form asked for")
     manifest = args.manifest or os.path.join(args.private_dir, PROJECT_DIR, MANIFEST_NAME)
     findings, resolved = check_manifest(manifest, args.private_dir)
     notes = [f"{label} -> {path}" for label, path in resolved.items()]

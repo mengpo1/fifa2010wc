@@ -1,0 +1,148 @@
+diff -u -r --unidirectional-new-file a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+--- a/src/gpu/xenos/command_processor.cpp	2026-12-04 18:01:17.668004278 +0100
++++ b/src/gpu/xenos/command_processor.cpp	2026-12-04 18:01:43.758464436 +0100
+@@ -625,6 +625,13 @@
+         base_is_a_constant ? std::format(" = c{}", rex::gpu::ConstantOfRegister(shape.base_index))
+                            : std::string(" below the block"),
+         shape.registers, shape.one_register ? " to one register" : "", shape.packets, shape.nan);
++    if (shape.any_nan) {
++      REXGPU_INFO(
++          "type-0 packet shape: base {:04x}, {} registers: words that are not numbers lie between "
++          "register {} and register {} of the packet, first one {:08x}",
++          shape.base_index, shape.registers, shape.first_nan_register, shape.last_nan_register,
++          shape.first_nan_value);
++    }
+   }
+   const rex::gpu::ConstantLoadWatch& watch = ConstantWatch();
+   REXGPU_INFO(
+@@ -1168,6 +1175,9 @@
+     if (touches_constants && rex::gpu::InFloatConstantBlock(target_index) &&
+         rex::gpu::ShapeOf(reg_data) == rex::gpu::FloatShape::kNaN) {
+       ++nan_in_this_packet;
++      // Where in the packet, not just how many (D-025, J4-11). m is the offset in registers from
++      // the base, so for a packet writing one register it is always zero, which is correct.
++      PacketShapes().NoteNaNAt(shape_slot, m, reg_data);
+     }
+     WriteRegister(target_index, reg_data);
+   }
+diff -u -r --unidirectional-new-file a/src/gpu/xenos/constant_watch.h b/src/gpu/xenos/constant_watch.h
+--- a/src/gpu/xenos/constant_watch.h	2026-12-04 18:01:17.668131546 +0100
++++ b/src/gpu/xenos/constant_watch.h	2026-12-04 18:01:17.905930803 +0100
+@@ -418,7 +418,11 @@
+  */
+ class PacketShapeTally final {
+  public:
+-  static constexpr u32 kSlots = 24;
++  // Raised from 24 (D-025, J4-11): the first reading saturated at 24 kinds with 98,031 occurrences
++  // past the bound, so the table stood for a fraction of the shapes and said so. 128 is chosen to
++  // be larger than the plausible number of distinct (base, count) pairs a frame uses, and the
++  // overflow counter stays, because a bound that is never reached is still a bound.
++  static constexpr u32 kSlots = 128;
+   static constexpr u32 kNoSlot = ~0U;
+ 
+   struct Shape final {
+@@ -427,6 +431,19 @@
+     bool one_register = false;
+     u64 packets = 0;
+     u64 nan = 0;
++    /**
++     * Where inside the packet the words that are not numbers sit, as an offset in registers from
++     * the base. The question this answers (D-025, J4-11): base c64 arrives both as 224 registers
++     * with no such word and as 240 registers with 47,040 of them. If the contamination of the
++     * larger packet began at register 224, the larger packet would be the smaller one with four
++     * contaminated constants appended, which is a statement about the producer and not about the
++     * destination.
++     */
++    u32 first_nan_register = 0;
++    u32 last_nan_register = 0;
++    bool any_nan = false;
++    /** The first such word seen in this shape, kept once and never overwritten. */
++    u32 first_nan_value = 0;
+   };
+ 
+   /** Returns the slot that holds this shape, or kNoSlot when the table is full. */
+@@ -454,6 +471,27 @@
+     }
+   }
+ 
++  /** One word that is not a number, at `offset` registers from the packet's base. */
++  constexpr void NoteNaNAt(u32 slot, u32 offset, u32 value) noexcept {
++    if (slot >= kinds_) {
++      return;
++    }
++    Shape& kept = shapes_[slot];
++    if (!kept.any_nan) {
++      kept.any_nan = true;
++      kept.first_nan_register = offset;
++      kept.last_nan_register = offset;
++      kept.first_nan_value = value;
++      return;
++    }
++    if (offset < kept.first_nan_register) {
++      kept.first_nan_register = offset;
++    }
++    if (offset > kept.last_nan_register) {
++      kept.last_nan_register = offset;
++    }
++  }
++
+   [[nodiscard]] constexpr u32 kinds() const noexcept { return kinds_; }
+   [[nodiscard]] constexpr u64 past_the_bound() const noexcept { return past_the_bound_; }
+   [[nodiscard]] constexpr const Shape& shape(u32 slot) const noexcept { return shapes_[slot]; }
+diff -u -r --unidirectional-new-file a/tests/unit/gpu/constant_watch_test.cpp b/tests/unit/gpu/constant_watch_test.cpp
+--- a/tests/unit/gpu/constant_watch_test.cpp	2026-12-04 18:01:17.668204313 +0100
++++ b/tests/unit/gpu/constant_watch_test.cpp	2026-12-04 18:01:43.771591241 +0100
+@@ -489,3 +489,53 @@
+   CHECK_FALSE(InFloatConstantBlock(0x3FF0));
+   CHECK(ClipToFloatConstants(0x3FF0, 0x20).first_dword == 0);
+ }
++
++// Where inside a packet the words that are not numbers sit (patch 0040). The reading that prompted
++// it: base c64 arrives both as 224 registers with none and as 240 registers with 47,040.
++
++REX_TEST_CASE("the span of the words that are not numbers is tracked, not just their count",
++              "[gpu]") {
++  PacketShapeTally shapes;
++  const u32 slot = shapes.Note(0x4100, 240, false);
++  CHECK_FALSE(shapes.shape(slot).any_nan);
++  shapes.NoteNaNAt(slot, 228, 0xFFC00000U);
++  CHECK(shapes.shape(slot).any_nan);
++  CHECK(shapes.shape(slot).first_nan_register == 228);
++  CHECK(shapes.shape(slot).last_nan_register == 228);
++  CHECK(shapes.shape(slot).first_nan_value == 0xFFC00000U);
++  // Arriving out of order must still give the true span.
++  shapes.NoteNaNAt(slot, 239, 0x7FC00000U);
++  shapes.NoteNaNAt(slot, 224, 0x7FC00000U);
++  shapes.NoteNaNAt(slot, 230, 0x7FC00000U);
++  CHECK(shapes.shape(slot).first_nan_register == 224);
++  CHECK(shapes.shape(slot).last_nan_register == 239);
++  // The first value is kept, never overwritten by a later one.
++  CHECK(shapes.shape(slot).first_nan_value == 0xFFC00000U);
++}
++
++REX_TEST_CASE("a span is per shape, so a clean shape stays clean", "[gpu]") {
++  PacketShapeTally shapes;
++  const u32 dirty = shapes.Note(0x4100, 240, false);
++  const u32 clean = shapes.Note(0x4100, 224, false);
++  shapes.NoteNaNAt(dirty, 0, 0x7FC00000U);
++  CHECK(shapes.shape(dirty).any_nan);
++  CHECK_FALSE(shapes.shape(clean).any_nan);
++  CHECK(shapes.shape(clean).first_nan_register == 0);
++  CHECK(shapes.shape(clean).last_nan_register == 0);
++  // A slot past the end must change nothing, as for AddNaN.
++  shapes.NoteNaNAt(PacketShapeTally::kNoSlot, 7, 0x7FC00000U);
++  shapes.NoteNaNAt(PacketShapeTally::kSlots, 7, 0x7FC00000U);
++  CHECK_FALSE(shapes.shape(clean).any_nan);
++}
++
++REX_TEST_CASE("the raised bound holds 128 shapes and still counts what it drops", "[gpu]") {
++  PacketShapeTally shapes;
++  REQUIRE(PacketShapeTally::kSlots == 128);
++  for (u32 i = 0; i < PacketShapeTally::kSlots; ++i) {
++    REQUIRE(shapes.Note(0x4000, 1 + i, false) == i);
++  }
++  CHECK(shapes.past_the_bound() == 0);
++  CHECK(shapes.Note(0x4000, 1 + PacketShapeTally::kSlots, false) == PacketShapeTally::kNoSlot);
++  CHECK(shapes.past_the_bound() == 1);
++  CHECK(shapes.Note(0x4000, 1, false) == 0);  // a known shape is still found when full
++}

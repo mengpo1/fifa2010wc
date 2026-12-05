@@ -1,0 +1,177 @@
+fifa2010wc patch 0002 for ReXGlue v0.11.0 (a3e1d82): a counter branch to a function entry
+is a call, not a goto
+
+Need (D-025, lot 2): the first real builds of the game host stopped on one error class
+only, `use of undeclared label 'loc_XXXXXXXX'`, in the generated code of fifadllzf. The
+targets are function entries the configuration of the recompilation already holds, and no
+message of the code builder names them.
+
+Cause: of the branch paths of the builder, only the counter branches (bdz, bdnz and their
+condition forms, five call sites of EmitBranchWithBoundsCheck in
+src/codegen/builder/control_flow.cpp) emit a goto on the range of the function alone,
+without classifying the target. Every other path classifies it first
+(Build<PPC_INST_B>:44, BuilderContext::EmitConditionalBranch in builder/context.cpp:359,
+Build<PPC_INST_BCTR>:147). When the range of a function covers the entry of another, which
+the exception directory of this module does, a counter branch to that entry becomes
+`goto loc_<entry>`; the label is only written for a block of the function being emitted
+(src/codegen/function_graph.cpp:598), the entry is not one, and the file does not compile.
+Nothing in the generator checks that a goto it wrote has a label.
+
+Change: EmitBranchWithBoundsCheck classifies the target with
+FunctionGraph::ClassifyTarget, like its neighbours. A function or an import becomes a
+conditional call and return, the form EmitConditionalBranch already uses for the same
+case; an internal label stays a goto; anything else keeps the former behaviour, a goto
+inside the range and a warning with a return outside it. A target classified as a function
+that the graph does not hold is an error line, as in Build<PPC_INST_BCTR>.
+
+Tests (tests/unit/codegen/ctr_branch_test.cpp, run in checkPhase): on a synthetic image
+of two functions where the first covers the second, no game data, the bdnz of the first
+emits a call to the second and no goto to its entry; and every goto of the emitted body
+has its label.
+
+Provenance: written for this project against v0.11.0 (a3e1d82). It is not a patch of
+project A: its series holds nothing about this path. Touches no XEX or cryptography file
+(O3, D-015).
+
+--- a/src/codegen/builder/control_flow.cpp
++++ b/src/codegen/builder/control_flow.cpp
+@@ -23,10 +23,36 @@
+ 
+ namespace {
+ 
+-/** Emits a goto when the target is inside the function, otherwise a warning and a return. */
++/**
++ * Emits a goto when the target is a label of this function, a conditional call and return when
++ * it is a function or an import, and otherwise a warning and a return.
++ *
++ * The target is classified, as every other branch path of the builder does
++ * (Build<PPC_INST_B>, BuilderContext::EmitConditionalBranch, Build<PPC_INST_BCTR>). Without
++ * that, a counter branch to a function entry covered by the range of the function it sits in
++ * was emitted as a goto to a label that no block of that function defines, and the generated
++ * file did not compile: "use of undeclared label 'loc_XXXXXXXX'".
++ */
+ void EmitBranchWithBoundsCheck(BuilderContext& ctx, u32 target, std::string_view condition,
+                                std::string_view instr_name) {
+-  if (target < ctx.fn.GetBase() || target >= ctx.fn.GetEnd()) {
++  const auto type = ctx.GetGraph().ClassifyTarget(target, ctx.base, false);
++
++  if (type == TargetType::kFunction || type == TargetType::kImport) {
++    if (auto* target_fn = ctx.GetGraph().GetFunction(target)) {
++      ctx.emit_ctx.Reference(target_fn->GetName());
++      ctx.Println("\tif ({}) {{", condition);
++      ctx.Println("\t\t{}(ctx, base);", target_fn->GetName());
++      ctx.Println("\t\treturn;");
++      ctx.Println("\t}}");
++      return;
++    }
++    REXCG_ERROR("{} at {:X} branches to function {:X}, which is not in the graph", instr_name,
++                ctx.base, target);
++  }
++
++  if (type == TargetType::kInternalLabel) {
++    ctx.Println("\tif ({}) goto loc_{:X};", condition, target);
++  } else if (target < ctx.fn.GetBase() || target >= ctx.fn.GetEnd()) {
+     REXCG_WARN("{} at {:X} branches outside function to {:X}", instr_name, ctx.base, target);
+     ctx.Println("\tif ({}) {{ /* branch to 0x{:X} outside function */ return; }}", condition,
+                 target);
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -233,6 +233,7 @@
+   codegen/setjmp_test.cpp
+   codegen/skip_lr_test.cpp
+   codegen/call_usage_test.cpp
++  codegen/ctr_branch_test.cpp
+   codegen/function_scanner_test.cpp
+   codegen/hook_scan_test.cpp
+   codegen/manifest_test.cpp
+--- /dev/null
++++ b/tests/unit/codegen/ctr_branch_test.cpp
+@@ -0,0 +1,88 @@
++/**
++ * @file        tests/unit/codegen/ctr_branch_test.cpp
++ * @brief       A counter branch to a function entry is a call, not a goto (fifa2010wc patch)
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include "code_image.h"
++#include "rex_test.h"
++#include "temp_folder.h"
++
++#include <charconv>
++#include <format>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace {
++
++using rex::i32;
++using rex::u32;
++
++constexpr u32 kBlr = 0x4E800020;
++constexpr u32 kNop = 0x60000000;
++constexpr u32 kMtctrR3 = 0x7C6903A6;
++constexpr u32 kCalleeIndex = 2;
++
++constexpr u32 Address(u32 index) {
++  return rex::test::kCodeImageBase + rex::test::kCodeImageCodeOffset + index * 4;
++}
++
++/** bdnz: bc 16,0,target, which decrements the counter and branches while it is not zero. */
++constexpr u32 Bdnz(u32 from_index, u32 to_index) {
++  return 0x42000000 |
++         ((static_cast<i32>(to_index) - static_cast<i32>(from_index)) * 4 & 0x0000FFFC);
++}
++
++/**
++ * Two functions in a synthetic image, no game data: the first covers the second, as the
++ * exception directory of a real module can, and its bdnz branches to the entry of the second.
++ */
++std::string Generate() {
++  const std::vector<u32> words = {kMtctrR3, Bdnz(1, kCalleeIndex), kNop, kBlr};
++  const rex::test::PDataEntry pdata[] = {{Address(0), 4}, {Address(kCalleeIndex), 2}};
++  rex::test::TempFolder folder;
++  const auto result = rex::test::GenerateFromImage(
++      folder, rex::test::BuildCodeImage(words, pdata), {}, /*force=*/false);
++  INFO((result ? std::string() : result.error().message));
++  REQUIRE(result);
++  const auto tree = rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
++  const auto begin = tree.find("DEFINE_REX_FUNC(xstart)");
++  REQUIRE(begin != std::string::npos);
++  return tree.substr(begin, tree.find("\n}\n", begin) - begin);
++}
++
++std::string CalleeName() {
++  return std::format("sub_{:08X}", Address(kCalleeIndex));
++}
++
++/** Every address a `goto loc_` of a body names, in the order they appear. */
++std::vector<u32> GotoTargets(const std::string& body) {
++  std::vector<u32> targets;
++  for (size_t at = body.find("goto loc_"); at != std::string::npos;
++       at = body.find("goto loc_", at + 1)) {
++    u32 target = 0;
++    const char* digits = body.data() + at + 9;
++    std::from_chars(digits, body.data() + body.size(), target, 16);
++    targets.push_back(target);
++  }
++  return targets;
++}
++
++}  // namespace
++
++REX_TEST_CASE("A counter branch to a function entry is a call", "[codegen][ctrbranch]") {
++  const auto body = Generate();
++  CHECK(body.find(std::format("{}(ctx, base);", CalleeName())) != std::string::npos);
++  CHECK(body.find(std::format("goto loc_{:X};", Address(kCalleeIndex))) == std::string::npos);
++}
++
++REX_TEST_CASE("Every goto of a body has its label", "[codegen][ctrbranch]") {
++  const auto body = Generate();
++  for (u32 target : GotoTargets(body)) {
++    INFO(std::format("goto loc_{:X}", target));
++    CHECK(body.find(std::format("loc_{:X}:", target)) != std::string::npos);
++  }
++}
