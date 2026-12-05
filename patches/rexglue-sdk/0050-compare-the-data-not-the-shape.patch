@@ -39,7 +39,7 @@
  /**
   * Where the packets now executing came from. Thread local, not a member: the command processor has
   * one thread of its own, and a thread local is correct even if that ever stops being true.
-@@ -734,6 +759,56 @@
+@@ -734,6 +759,75 @@
                    shape.base_index, shape.registers, shape.reservers_past_the_bound);
      }
    }
@@ -56,25 +56,39 @@
 +    static rex::gpu::SourceClaimTable claims;
 +    rex::gpu::SourceClaims::CopyInto(claims);
 +    REXGPU_INFO(
-+        "source claims: {} shapes, {} past the bound; {} published, {} compared, {} matched, {} "
-+        "mismatched, {} without a claim",
-+        claims.shapes(), claims.shapes_past_the_bound(), claims.published(), claims.compared(),
++        "source claims: {} shapes of {}, {} shapes past the bound, {} runs past the bound; {} "
++        "published, {} compared, {} matched, {} mismatched, {} without a claim",
++        claims.shapes(), rex::gpu::SourceClaimTable::kShapes, claims.shapes_past_the_bound(),
++        claims.fingerprints_past_the_bound(), claims.published(), claims.compared(),
 +        claims.matched(), claims.mismatched(), claims.no_claim());
++    // The owner's third check, answered by a count rather than by a caveat: a run of one repeated
++    // value has the same fingerprint wherever it is read, so a match on it shows that the words
++    // agree and not which buffer the payload came from.
++    REXGPU_INFO(
++        "source claims: of the matches, {} are on a run holding more than one distinct value and "
++        "discriminate between buffers; {} are on a uniform run and show agreement of content only",
++        claims.matched_discriminating(), claims.matched_uniform());
++    // The fifth check: a payload consumed before its shape had any claim is not a payload from
++    // somewhere else, and must not be read as one.
++    REXGPU_INFO(
++        "source claims: {} payloads were compared before their shape had any claim, and {} when "
++        "the shape table was already full -- neither is evidence against a source",
++        claims.compared_before_any_claim(), claims.compared_without_a_slot());
 +    for (u32 slot = 0; slot < claims.shapes(); ++slot) {
 +      const rex::gpu::SourceClaimTable::Shape& shape = claims.shape(slot);
 +      const bool base_is_a_constant = rex::gpu::InFloatConstantBlock(shape.base_index);
 +      REXGPU_INFO(
 +          "source claim: base {:04x}{}, {} registers: {} distinct runs of words read from +{:#010x}"
-+          "{}, {} published, {} matched, {} mismatched, {} runs past the bound; readable through "
-+          "the virtual path: {}",
++          "{}, {} published, {} matched, {} mismatched, {} compared before any claim, {} runs past "
++          "the bound; readable through the virtual path: {}",
 +          shape.base_index,
 +          base_is_a_constant
 +              ? std::format(" = c{}", rex::gpu::ConstantOfRegister(shape.base_index))
 +              : std::string(" below the block"),
 +          shape.registers, shape.known_count, shape.first_source_address,
 +          shape.any_clipped ? " (some reads clipped at the end of physical memory)" : "",
-+          shape.published, shape.matched, shape.mismatched, shape.fingerprints_past_the_bound,
-+          shape.any_virtually_readable
++          shape.published, shape.matched, shape.mismatched, shape.compared_with_no_claims,
++          shape.fingerprints_past_the_bound, shape.any_virtually_readable
 +              ? (shape.any_not_virtually_readable ? "sometimes" : "yes")
 +              : "no");
 +      for (u32 i = 0; i < shape.known_count; ++i) {
@@ -82,21 +96,26 @@
 +        // An accessible physical address is not a valid allocation, so this line says what was
 +        // read and never that the read was legitimate.
 +        REXGPU_INFO(
-+            "source claim: base {:04x}, {} registers, run {}: {} words, {} published, {} matched "
-+            "a payload; {} canonical quiet NaN, {} other NaN, {} infinities, {} finite, {} zero, "
-+            "{} distinct values{}; first word {:08x}",
-+            shape.base_index, shape.registers, i, known.words, known.times_published,
-+            known.times_matched, known.census.canonical_nan, known.census.other_nan,
-+            known.census.infinity, known.census.finite, known.census.zero,
++            "source claim: base {:04x}, {} registers, run {} read {}: {} words, {} published, {} "
++            "matched a payload; {} canonical quiet NaN, {} other NaN, {} infinities, {} finite, "
++            "{} zero, {} distinct values{}; first word {:08x}; a match on this run {}",
++            shape.base_index, shape.registers, i,
++            known.from_before && known.from_after ? "before and after the call"
++                                                  : (known.from_before ? "before the call"
++                                                                       : "after the call"),
++            known.words, known.times_published, known.times_matched, known.census.canonical_nan,
++            known.census.other_nan, known.census.infinity, known.census.finite, known.census.zero,
 +            known.census.distinct_values,
-+            known.census.distinct_past_the_bound ? " or more" : "", known.census.first_value);
++            known.census.distinct_past_the_bound ? " or more" : "", known.census.first_value,
++            known.discriminating() ? "discriminates between buffers"
++                                   : "shows agreement of content only, the run being uniform");
 +      }
 +    }
 +  }
    const rex::gpu::ConstantLoadWatch& watch = ConstantWatch();
    REXGPU_INFO(
        "constants c64-c191 in the memory they come from: {} writes, {} dwords, {} NaN, {} "
-@@ -1304,8 +1379,17 @@
+@@ -1304,8 +1398,17 @@
      }
    }
    u64 nan_in_this_packet = 0;
@@ -114,7 +133,7 @@
      u32 target_index = write_one_reg ? base_index : base_index + m;
      if (touches_constants && rex::gpu::InFloatConstantBlock(target_index) &&
          rex::gpu::ShapeOf(reg_data) == rex::gpu::FloatShape::kNaN) {
-@@ -1321,6 +1405,10 @@
+@@ -1321,6 +1424,10 @@
    }
    Emitters().AddNaN(emitter_slot, nan_in_this_packet);
    if (touches_constants) {
