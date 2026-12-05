@@ -25,9 +25,19 @@ ok()  { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
 bad() { FAIL=$((FAIL + 1)); printf 'FAIL %s\n' "$1"; }
 
 if ! guard_manager_ready; then
-  printf 'SKIP no systemd user session: the real harness cannot be tested here\n'
-  printf '\n0 passed, 0 failed, skipped\n'
-  exit 0
+  # A failure, not a skip. The fourth review reached a state where this printed "0 passed, 0 failed"
+  # and exited 0 while being the only gate over the three properties no mock can show -- so it
+  # passed green having run nothing. Skipping must be asked for by name, and only where there
+  # genuinely is no session manager, such as a build sandbox.
+  if [ "${GUARD_ALLOW_SKIP:-0}" = "1" ]; then
+    printf 'SKIP no systemd user session, and skipping was asked for\n'
+    printf '\n0 passed, 0 failed, skipped\n'
+    exit 0
+  fi
+  printf 'FAIL no systemd user session: the three un-mockable properties cannot be tested\n'
+  printf '      set GUARD_ALLOW_SKIP=1 only where there is genuinely no manager\n'
+  printf '\n0 passed, 1 failed\n'
+  exit 1
 fi
 
 WORK=$(mktemp -d)
@@ -100,8 +110,10 @@ guard_begin "$2" >/dev/null
 unit=$(guard_launch longrunner - 5 sleep 600)
 printf '%s\n' "$unit" > "$2/unit"
 printf 'ready\n' > "$2/ready"
-# Killed from outside before this returns, so nothing here can do the stopping.
-sleep 600
+# Killed from outside before this returns, so nothing here can do the stopping. A poll loop rather
+# than one long sleep, so a signal would be handled promptly if one were ever sent -- here it is a
+# SIGKILL, which no handler can catch, which is the point of the case.
+for _ in $(seq 1 6000); do sleep 0.1; done
 INNER
 mkdir -p "$WORK/s2"
 bash "$WORK/driver.sh" "$HERE" "$WORK/s2" >/dev/null 2>&1 &
@@ -169,10 +181,19 @@ if unit3=$(guard_launch stubborn - 300 bash "$WORK/stubborn.sh" "$WORK"); then
     ok "a new session is refused while it is unresolved"
   # Now wait it out properly: systemd's own TimeoutStopSec must finish the job.
   GUARD_STOP_WAIT=120
-  if guard_close; then
-    ok "once systemd's stop timeout elapses, the close succeeds"
+  guard_close
+  # The close still reports a failure, and that is right: findings already written stay until a
+  # person clears them with guard_resolve. What must be true now is that the scope itself is gone
+  # from the registry, which is the part systemd's timeout settles.
+  if grep -q "$unit3" "$GUARD_UNITS" 2>/dev/null; then
+    bad "the unit entry survived systemd's own stop timeout"
   else
-    bad "the close never succeeded even after systemd's own timeout"
+    ok "once systemd's stop timeout elapses, the unit entry is released"
+  fi
+  if [ -s "$GUARD_UNRESOLVED" ]; then
+    ok "the findings already written are kept until a person resolves them"
+  else
+    bad "the findings were cleared by a close rather than by guard_resolve"
   fi
   sleep 1
   if [ -n "$stubborn" ] && kill -0 "$stubborn" 2>/dev/null; then

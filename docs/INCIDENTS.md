@@ -493,3 +493,63 @@ vérifiés en **cassant la production** : retirer la garde de racine fait échou
 l'enregistrement du scope à l'allumage fait échouer **H11**, **F3** et **M3**.
 
 **L'essai attend une quatrième revue ciblée.** Trois revues l'ont refusé, et chacune avait raison.
+
+### 24. La quatrième revue, sur l'architecture réduite : trois défauts bloquants, dont un déterministe
+
+Verdict du 2026-12-05 : **ne pas procéder**. Trois défauts bloquants, et un résultat de test par
+mutation qui compte autant qu'eux.
+
+| | Défaut | Correction |
+|---|---|---|
+| **B1** | **aucune écriture de registre n'était vérifiée**. Dossier d'état non inscriptible — disque plein, quota, système en lecture seule, mauvais propriétaire : `guard_begin` rendait 0, `guard_launch` rendait 0 **et un nom d'unité**, un scope réel tournait, rien sur disque ne le nommait, et le harnais imprimait « aucun résidu ». **Déterministe, pas une course**, et cela annulait la propriété sur laquelle toute l'architecture repose | le dossier est prouvé inscriptible avant toute promesse ; chaque écriture est vérifiée **et relue** ; un échec pose `GUARD_BROKEN`, et aucun chemin ne peut plus rendre succès ensuite |
+| **B2** | `guard_manager_ready` posait la **mauvaise question**. `is-system-running` est un bulletin de santé : il rend `degraded` et sort 1 dès qu'une unité utilisateur a échoué, alors que le gestionnaire sait parfaitement créer un scope. La revue l'a atteint par accident, tous les lancements ont été refusés — **et la suite cgroup a sauté en vert**, seul contrôle des trois propriétés insimulables, passant sans rien exécuter | la question devient une **capacité** : la version du gestionnaire, non sa santé. Et la suite cgroup **échoue** au lieu de sauter, sauf si on le demande par son nom |
+| **B3** | `guard_scope_state` rend `stopped` pour une unité qui **n'a jamais existé** — systemd répond `inactive` sans tâches. Et `systemd-run` est lancé en arrière-plan, donc un client orphelin peut créer le scope *après* que `guard_launch` a renoncé. Effacer une intention sur `stopped` seul supprimait la seule ligne qui la nommait | une intention n'est effacée que sur **preuve positive** : sa ligne d'unité existe **et** cette unité est démontrée arrêtée. Sinon elle reste |
+
+Et `guard_close` comme `guard_observe` lisent désormais le fichier des constats : aucun des deux ne
+le faisait, si bien qu'une session pouvait finir sur « aucun résidu » avec un constat écrit sur
+disque.
+
+### 25. Le test par mutation, et ce qu'il a dit de mes tests
+
+La revue a muté le code dix fois. **Quatre mutants n'étaient pas détectés**, dont celui qui déplace
+l'écriture de l'intention **après** le `systemd-run` — c'est-à-dire la propriété affichée de D-039.
+
+Trois sont désormais pris, et le quatrième a une leçon.
+
+1. **L'ordre de l'intention** ne peut pas être vérifié à l'exécution : `systemd-run` est lancé en
+   arrière-plan, donc une sentinelle « copie le fichier quand tu démarres » est une course que le
+   parent gagne presque toujours. J'en ai écrit une, et **elle passait contre le mutant**. Le
+   contrôle est maintenant **structurel** : l'ajout doit apparaître avant l'appel dans le corps de
+   la fonction.
+2. **`deactivating`** passait par construction : le compte de tâches du simulacre disait `active` de
+   toute façon. Un cas l'isole, tâches à zéro.
+3. **Le balayage de la mémoire partagée** n'avait aucune sentinelle. Un cas crée un objet au vrai
+   motif et le retire.
+4. **Le réarmement des gestionnaires de signaux** est resté indétectable — et la raison est la
+   bonne : dans le harnais réduit, `guard_close` ne désarme **jamais**, seul `guard_end` le fait.
+   Le réarmement était donc **du code mort**. Je l'ai retiré. Une ligne qu'aucun test ne peut
+   atteindre est une ligne dont on ne peut rien savoir, et la garder pour se rassurer est pire que
+   de ne pas l'avoir.
+
+Deux autres défauts de mes cas, relevés par la revue : le test d'« interruption » n'interrompait
+rien — bash diffère un gestionnaire jusqu'à la fin de la commande au premier plan, et le script
+intérieur dormait cinq minutes, soit **cinq des six minutes de la suite**. Et le contrôle des noms
+fantômes acceptait tout nom présent dans le harnais **archivé**, si bien que la procédure d'essai
+nommait trois fonctions retirées : **elle n'était pas exécutable telle qu'écrite**. La suite tourne
+maintenant en 52 secondes.
+
+### 26. Corrections secondaires du même passage
+
+`timeout` sans `-k` envoie `SIGTERM` puis attend indéfiniment, donc aucune des attentes n'était
+réellement bornée face à un client qui l'ignore. Les gestionnaires de signaux appelaient `guard_close`
+puis `exit`, ce qui déclenchait le gestionnaire `EXIT` et fermait **deux fois**. Une ligne de registre
+tronquée était écartée en silence ; elle est conservée et signalée. `RuntimeMaxSec=0` est accepté par
+systemd et **tue à l'instant** (mesuré, code 143) tandis qu'une valeur énorme équivaut à aucun délai :
+les deux sont refusées. Et le délai est désormais **relu** chez systemd par `RuntimeMaxUSec`, car le
+harnais ne pouvait pas distinguer un délai en vigueur d'un délai rejeté — alors que c'est la seule
+chose qui termine le run si le script meurt.
+
+### 27. État
+
+**40 cas** simulés, **19** sur le vrai gestionnaire, CI verte. La suite simulée dure 52 secondes.
+Quatre revues ont refusé l'essai, et chacune avait raison.

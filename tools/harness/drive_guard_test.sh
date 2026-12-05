@@ -41,6 +41,10 @@ make_mocks() {
   bash_path=$(command -v bash)
   { printf '#!%s\n' "$bash_path"; cat <<'MOCK'
 echo "$*" >> "$MOCKDIR/run"
+# The ordering sentinel: a copy of the intents file as it stands at the moment systemd-run runs.
+# Moving the intent write after the fork used to pass every case, because every case only looked
+# at the file afterwards.
+[ -n "${MOCK_INTENTS:-}" ] && [ -f "$MOCK_INTENTS" ] && cp "$MOCK_INTENTS" "$MOCKDIR/intents-at-run"
 if [ -e "$MOCKDIR/refuse" ]; then
   # A refused creation means no scope exists, so the state must read inactive from here on.
   echo stopped > "$MOCKDIR/state"
@@ -58,7 +62,14 @@ MOCK
 echo "$*" >> "$MOCKDIR/systemctl"
 state=$(cat "$MOCKDIR/state" 2>/dev/null || echo active)
 tasks=$(cat "$MOCKDIR/tasks" 2>/dev/null || echo 1)
-case "${2:-}" in is-system-running) [ -e "$MOCKDIR/no-manager" ] && exit 1; exit 0 ;; esac
+# A degraded manager answers `degraded` and exits 1 while being perfectly able to create scopes.
+# The guard must not consult this, which is what the B2 case checks.
+case "${2:-}" in
+  is-system-running)
+    [ -e "$MOCKDIR/no-manager" ] && exit 1
+    [ -e "$MOCKDIR/degraded" ] && { echo degraded; exit 1; }
+    echo running; exit 0 ;;
+esac
 if [ "${2:-}" = "show" ]; then
   case "$*" in
     *ActiveState*)
@@ -70,6 +81,11 @@ if [ "${2:-}" = "show" ]; then
         silent)       sleep 30 ;;          # never answers, so the ask must expire
         *)            echo inactive ;;
       esac ;;
+    *Version*)
+      [ -e "$MOCKDIR/no-manager" ] && exit 1
+      echo "260.5" ;;
+    *RuntimeMaxUSec*)
+      if [ -e "$MOCKDIR/no-deadline" ]; then echo infinity; else echo "5min"; fi ;;
     *TasksCurrent*)
       case "$state" in
         stopped) echo "${tasks:-[not set]}" ;;
@@ -108,7 +124,7 @@ else
 fi
 
 # Every rm must name one of the harness's own registry files, never a path it was given.
-if sed 's/#.*//' "$HERE/drive_guard.sh" | grep -E '\brm\b' | grep -vE 'GUARD_UNRESOLVED|\$dir/guard\.|\$dir"/guard\.|\$dir"/ask\.|\$out' >/dev/null 2>&1; then
+if sed 's/#.*//' "$HERE/drive_guard.sh" | grep -E '\brm\b' | grep -vE 'GUARD_UNRESOLVED|GUARD_INTENTS|\$dir/guard\.|\$dir"/guard\.|\$dir"/ask\.|\$out|\$probe' >/dev/null 2>&1; then
   bad "the harness deletes nothing but its own registry"
 else
   ok "the harness deletes nothing but its own registry"
@@ -175,7 +191,10 @@ PATH="$3:$PATH"
 guard_begin "$2" >/dev/null
 guard_launch game - 300 sleep 300 >/dev/null
 printf 'ready\n' > "$2/ready"
-sleep 300
+# A poll loop, not `sleep 300`: a non-interactive bash defers a trap until the running foreground
+# command returns, so the close used to happen five minutes later as an ordinary exit -- the case
+# tested no interruption at all, and was five of the suite's six minutes.
+for _ in $(seq 1 3000); do sleep 0.1; done
 INNER
 mock_session "$WORK/s4" active
 bash "$WORK/interrupted.sh" "$HERE" "$WORK/s4" "$WORK/mock/bin" >/dev/null 2>&1 &
@@ -185,7 +204,10 @@ if [ ! -f "$WORK/s4/ready" ]; then
   bad "an interruption during a session leaves its scope recorded (the case never started)"
   kill -TERM "$inner" 2>/dev/null
 else
+  before=$(date +%s)
   kill -TERM "$inner" 2>/dev/null; wait "$inner" 2>/dev/null
+  # It must react promptly, which is the half of this case that was missing.
+  [ $(( $(date +%s) - before )) -le 30 ] || bad "the interruption took too long to be handled"
   # The scope was active and the mock cannot stop it, so the entry must survive the interruption.
   if grep -q 'wc2010-drive-' "$WORK/s4/guard.units" 2>/dev/null &&
      grep -q 'ACTIVE' "$WORK/s4/guard.unresolved" 2>/dev/null; then
@@ -355,19 +377,179 @@ run "injection is refused, there being none" '
 
 # --- 11. the documents may not name a function the harness lacks ------------------------------
 phantom=""
-for doc in "$HERE/../../docs/INCIDENTS.md" "$HERE/../../docs/J4_DRIVE_MECHANISM.md"; do
-  [ -f "$doc" ] || continue
-  for name in $(grep -oE '\bguard_[a-z_]+' "$doc" | sort -u); do
-    grep -qE "^$name\(\)" "$HERE/drive_guard.sh" ||
-      grep -qE "^$name\(\)" "$HERE/archive/drive_guard_full.sh" ||
-        phantom="$phantom $(basename "$doc"):$name"
-  done
+# Only INCIDENTS.md may name the archived harness, being the record of what was found in it.
+# J4_DRIVE_MECHANISM.md describes the live procedure, so every name in it must exist now --
+# otherwise the acceptance procedure for the real run cannot be followed as written, which the
+# fourth review found to be the case.
+# Lines marked <!-- archived-names --> describe what was replaced, so the names in them are meant
+# to be absent. Everything else in that document is the live procedure.
+for name in $(grep -v 'archived-names' "$HERE/../../docs/J4_DRIVE_MECHANISM.md" 2>/dev/null \
+                | grep -oE '\bguard_[a-z_]+' | sort -u); do
+  grep -qE "^$name\(\)" "$HERE/drive_guard.sh" || phantom="$phantom mechanism:$name"
+done
+for name in $(grep -oE '\bguard_[a-z_]+' "$HERE/../../docs/INCIDENTS.md" 2>/dev/null | sort -u); do
+  grep -qE "^$name\(\)" "$HERE/drive_guard.sh" ||
+    grep -qE "^$name\(\)" "$HERE/archive/drive_guard_full.sh" ||
+      phantom="$phantom incidents:$name"
 done
 if [ -n "$phantom" ]; then
   bad "the documents name no function that exists nowhere:$phantom"
 else
   ok "the documents name no function that exists nowhere"
 fi
+
+# --- B1: a registry that cannot be written poisons every verdict -------------------------------
+run "B1 a state directory that cannot be written refuses the session outright" '
+  dir="'"$WORK"'/b1a"; mkdir -p "$dir"; chmod 500 "$dir"
+  guard_begin "$dir" >/dev/null 2>&1 && { chmod 700 "$dir"; exit 1; }
+  chmod 700 "$dir"'
+
+run "B1 a write that fails mid-session makes every later verdict a failure" '
+  mock_session "'"$WORK"'/b1b" active
+  guard_begin "'"$WORK"'/b1b" >/dev/null
+  # Simulated the only way a shell can: the file is replaced by a directory, so appends fail.
+  rm -f "$GUARD_INTENTS"; mkdir -p "$GUARD_INTENTS"
+  guard_launch game - 300 sleep 60 >/dev/null 2>&1 && exit 1
+  guard_broken || exit 1
+  # No path may report success once the registry is untrustworthy.
+  guard_observe >/dev/null && exit 1
+  guard_close && exit 1
+  rmdir "$GUARD_INTENTS" 2>/dev/null
+  guard_resolve >/dev/null'
+
+# --- B2: the manager probe asks a capability question, not a health one ------------------------
+run "B2 a degraded manager is still usable, and only an unreachable one is refused" '
+  mock_session "'"$WORK"'/b2" active
+  guard_begin "'"$WORK"'/b2" >/dev/null
+  # The mock reports degraded for is-system-running, which used to refuse every launch.
+  touch "$MOCKDIR/degraded"
+  guard_manager_ready || exit 1
+  guard_launch game - 300 sleep 60 >/dev/null || exit 1
+  touch "$MOCKDIR/stop-works"
+  guard_end'
+
+run "B2 a manager that does not answer at all is refused" '
+  mock_session "'"$WORK"'/b2b" active
+  touch "$MOCKDIR/no-manager"
+  guard_begin "'"$WORK"'/b2b" >/dev/null
+  guard_manager_ready && exit 1
+  guard_launch game - 300 sleep 60 >/dev/null 2>&1; [ "$?" -eq 3 ]'
+
+# --- B3: an intention is never cleared on `stopped` alone --------------------------------------
+run "B3 an intention with no unit record is kept, whatever the state reads" '
+  mock_session "'"$WORK"'/b3" stopped "[not set]"
+  guard_begin "'"$WORK"'/b3" >/dev/null
+  # Exactly what a unit that never existed reports: inactive with no tasks.
+  printf "game wc2010-drive-ghost.scope\n" > "$GUARD_INTENTS"
+  [ "$(guard_scope_state wc2010-drive-ghost.scope)" = "stopped" ] || exit 1
+  guard_close && exit 1
+  grep -q "wc2010-drive-ghost.scope" "$GUARD_INTENTS" || exit 1
+  grep -q "never been recorded as created\|never was\|was never recorded" "$GUARD_UNRESOLVED" || exit 1
+  guard_observe >/dev/null && exit 1
+  guard_resolve >/dev/null'
+
+run "B3 an intention whose unit was recorded and stopped is settled with it" '
+  mock_session "'"$WORK"'/b3b" active
+  touch "$MOCKDIR/stop-works"
+  guard_begin "'"$WORK"'/b3b" >/dev/null
+  guard_launch game - 300 sleep 60 >/dev/null || exit 1
+  guard_end || exit 1
+  [ ! -s "$GUARD_INTENTS" ] && [ ! -s "$GUARD_UNITS" ]'
+
+# --- the sentinels the fourth review found missing ---------------------------------------------
+# The ordering is checked structurally, because it cannot be checked at run time: systemd-run is
+# backgrounded, so a copy-the-file-when-it-runs sentinel is a race the parent almost always wins --
+# I wrote one, and it passed against the mutant. The property is "the append appears before the
+# call in the function body", and that is what is asserted.
+launch_body=$(awk '/^guard_launch\(\) \{/{on=1} on{print} on&&/^\}/{exit}' "$HERE/drive_guard.sh")
+intent_line=$(printf '%s\n' "$launch_body" | grep -n 'guard__append "\$GUARD_INTENTS"' | head -1 | cut -d: -f1)
+run_line=$(printf '%s\n' "$launch_body" | grep -n 'systemd-run' | head -1 | cut -d: -f1)
+if [ -z "$intent_line" ] || [ -z "$run_line" ] || [ "$intent_line" -ge "$run_line" ]; then
+  bad "the intention is appended before systemd-run is called (intent $intent_line, run $run_line)"
+else
+  ok "the intention is appended before systemd-run is called"
+fi
+
+run "deactivating alone makes a scope active, with no task count to lean on" '
+  mock_session "'"$WORK"'/sent2" deactivating "[not set]"
+  guard_begin "'"$WORK"'/sent2" >/dev/null
+  # Tasks report none, so only the ActiveState name can carry this. Removing deactivating from the
+  # live states used to pass because the mock default task count said active anyway.
+  [ "$(guard_scope_state some.scope)" = "active" ]'
+
+run "a deadline of zero or an absurd one is refused" '
+  mock_session "'"$WORK"'/sent3" active
+  guard_begin "'"$WORK"'/sent3" >/dev/null
+  guard_launch game - 0 sleep 60 >/dev/null 2>&1 && exit 1
+  guard_launch game - 999999999 sleep 60 >/dev/null 2>&1 && exit 1
+  [ ! -s "$GUARD_INTENTS" ]'
+
+run "a scope systemd gave no deadline is a finding, not a launch" '
+  mock_session "'"$WORK"'/sent4" active
+  touch "$MOCKDIR/no-deadline"
+  guard_begin "'"$WORK"'/sent4" >/dev/null
+  guard_launch game - 300 sleep 60 >/dev/null 2>&1 && exit 1
+  grep -q "carries no runtime deadline" "$GUARD_UNRESOLVED" || exit 1
+  touch "$MOCKDIR/stop-works"
+  guard_close >/dev/null 2>&1
+  guard_resolve >/dev/null'
+
+run "an unparsable registry line is kept and reported, never dropped" '
+  mock_session "'"$WORK"'/sent5" active
+  touch "$MOCKDIR/stop-works"
+  guard_begin "'"$WORK"'/sent5" >/dev/null
+  printf "truncated\n" > "$GUARD_UNITS"
+  guard_close && exit 1
+  grep -q "could not be parsed" "$GUARD_UNRESOLVED" || exit 1
+  grep -q "truncated" "$GUARD_UNITS" || exit 1
+  guard_resolve >/dev/null'
+
+# --- the two sentinels the fourth review's mutation testing found missing ----------------------
+cat > "$WORK/phases.sh" <<'INNER'
+set -u
+. "$1/drive_guard.sh"
+export MOCKDIR="$2"
+PATH="$3:$PATH"
+guard_begin "$2" >/dev/null
+guard_launch first - 300 sleep 300 >/dev/null
+guard_close                      # end of phase one
+# The mock keeps one state for all units, so the stop above left it reading `stopped` and the next
+# launch would never see `active`. A limitation of the mock, not of the harness, reset here.
+printf 'active\n' > "$2/state"; printf '1\n' > "$2/tasks"
+guard_launch second - 300 sleep 300 >/dev/null
+printf 'ready\n' > "$2/ready"
+for _ in $(seq 1 3000); do sleep 0.1; done
+INNER
+mock_session "$WORK/sent6" active
+touch "$MOCKDIR/stop-works"
+bash "$WORK/phases.sh" "$HERE" "$WORK/sent6" "$WORK/mock/bin" >/dev/null 2>&1 &
+phases=$!
+for _ in $(seq 1 40); do [ -f "$WORK/sent6/ready" ] && break; sleep 0.5; done
+if [ ! -f "$WORK/sent6/ready" ]; then
+  bad "a close between phases leaves the traps armed (the case never started)"
+  kill -TERM "$phases" 2>/dev/null
+else
+  kill -TERM "$phases" 2>/dev/null; wait "$phases" 2>/dev/null; sleep 1
+  # The second phase's unit must have been stopped by the interrupted close, which can only happen
+  # if the first close left the handlers in place.
+  if grep -q 'stop wc2010-drive-.*second' "$WORK/sent6/systemctl" 2>/dev/null ||
+     [ "$(grep -c 'stop wc2010-drive-' "$WORK/sent6/systemctl" 2>/dev/null || echo 0)" -ge 2 ]; then
+    ok "a close between phases leaves the traps armed, so the second phase is still covered"
+  else
+    bad "a close between phases leaves the traps armed, so the second phase is still covered"
+  fi
+fi
+
+run "a shared memory object of the title is a finding" '
+  mock_session "'"$WORK"'/sent7" active
+  guard_begin "'"$WORK"'/sent7" >/dev/null
+  # The real glob, so removing the sweep makes this fail. The file is ours and is taken away again.
+  shm="/dev/shm/xenia_memory_guardtest_$$"
+  : > "$shm" || exit 0
+  ! guard_observe >/dev/null || { rm -f "$shm"; exit 1; }
+  guard_observe 2>/dev/null | grep -q "shared memory object" || { rm -f "$shm"; exit 1; }
+  rm -f "$shm"
+  guard_observe >/dev/null'
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

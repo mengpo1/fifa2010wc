@@ -107,14 +107,14 @@ huit vérifications, dans l'ordre demandé :
 
 | | Vérification | Comment elle est mesurée |
 |---|---|---|
-| 1 | le scope dédié est créé | le nom d'unité est lu dans `guard.procs`, sixième champ |
-| 2 | la socket privée est créée | attente **bornée** à 60 s, puis son mode doit être exactement `600` |
+| 1 | le scope dédié est créé | `guard_launch` rend le nom d'unité, et systemd en confirme le délai par `RuntimeMaxUSec` |
+| 2 | la socket privée est créée | `guard_wait_exists`, bornée à 60 s, puis son mode doit être exactement `600`. Le harnais la **surveille** et ne la supprime jamais : c'est le pilote qui la retire |
 | 3 | l'authentification réussit | `drive.py … PING` doit rendre 0 ; un refus rend 3 |
 | 4 | le titre **reçoit effectivement** les commandes | le tracé du correctif 0021 journalise `last told buttons 0x1000` pour le bouton A. C'est une preuve directe, prise dans le titre et non dans le client |
 | 5 | les boutons sont relâchés | le même tracé doit ensuite montrer `0x0000` |
 | 6 | la navigation s'arrête | aucun client de pilotage ne subsiste |
-| 7 | le jeu se termine | `guard_end` arrête le scope et le vérifie |
-| 8 | aucune ressource résiduelle | `guard_report_leftovers` : processus, sockets, scopes, mémoire partagée |
+| 7 | le jeu se termine | `guard_end` demande l'arrêt à systemd et vérifie l'état et le compte de tâches du cgroup |
+| 8 | aucune ressource résiduelle | `guard_observe` : scopes, intentions sans unité, chemins surveillés, mémoire partagée, et le fichier des constats |
 
 Tout échec **arrête** l'essai au lieu de poursuivre, et le jeu est arrêté par le garde dans tous les
 cas, y compris sur un échec précoce.
@@ -136,3 +136,18 @@ Ce second point n'est pas un défaut mais une **conséquence voulue** de l'exige
 concrète : les deux modes sont réellement exclusifs, et une session automatisée doit éteindre le
 clavier-manette. La configuration du porteur n'est pas modifiée ; l'essai écrit la sienne dans son
 dossier de run.
+
+## 10. Mise à jour après D-039
+
+Le harnais a été réduit. Les vérifications de l'essai sont inchangées dans leur intention ; leurs
+moyens ont changé :
+
+| Avant | Maintenant |
+|---|---|
+| `guard_spawn`, un PID suivi, `timeout(1)` autour du jeu <!-- archived-names --> | `guard_launch`, **aucun PID**, `RuntimeMaxSec` porté par systemd |
+| vivacité lue sur un PID | vivacité lue sur l'état du scope |
+| `guard_register_socket` puis suppression au nettoyage <!-- archived-names --> | `guard_watch` : surveillée, **jamais** supprimée |
+| `guard_report_leftovers` <!-- archived-names --> | `guard_observe` |
+
+Le protocole lui-même, `host/trial_o3.sh` dans le dossier privé, a été adapté et ne nomme plus
+aucune fonction retirée.

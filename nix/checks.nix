@@ -641,7 +641,7 @@ in
         ${pkgs.bash}/bin/bash ${self}/tools/harness/drive_guard_test.sh > "$out/selftest.txt" 2>&1 \
           || { cat "$out/selftest.txt"; exit 1; }
         tail -n 2 "$out/selftest.txt"
-        grep -q "^27 passed, 0 failed$" "$out/selftest.txt" \
+        grep -q "^40 passed, 0 failed$" "$out/selftest.txt" \
           || { echo "the case count changed; update this check"; cat "$out/selftest.txt"; exit 1; }
         for c in "sends no signal and walks no process tree" \
                  "deletes nothing but its own registry" \
@@ -667,7 +667,20 @@ in
                  "expires with 124 when nothing arrives" \
                  "launched or watched before a session is opened" \
                  "injection is refused" \
-                 "name no function that exists nowhere"; do
+                 "name no function that exists nowhere" \
+                 "B1 a state directory that cannot be written" \
+                 "B1 a write that fails mid-session" \
+                 "B2 a degraded manager is still usable" \
+                 "B2 a manager that does not answer at all" \
+                 "B3 an intention with no unit record is kept" \
+                 "B3 an intention whose unit was recorded and stopped" \
+                 "intention is appended before systemd-run is called" \
+                 "deactivating alone makes a scope active" \
+                 "deadline of zero or an absurd one is refused" \
+                 "gave no deadline is a finding" \
+                 "unparsable registry line is kept and reported" \
+                 "close between phases leaves the traps armed" \
+                 "shared memory object of the title is a finding"; do
           grep -q "^ok   .*$c" "$out/selftest.txt" || { echo "case not run: $c"; exit 1; }
         done
         # The removed mechanisms may not return. Comments are stripped so the file may still
