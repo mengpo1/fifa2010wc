@@ -4765,3 +4765,106 @@ Deux tâches statiques restent ouvertes, avec leur portée :
    plutôt que de l'entamer mal.
 2. **L'écriture du champ de longueur en +16 de la table**, qui donnerait le nombre d'enregistrements
    et donc son producteur. Même difficulté que le remplisseur.
+
+## 62. L'essai de mesure : la sonde a mesuré, et la jointure a réfuté mon décodage
+
+Un seul lancement, autorisé et surveillé. **510 secondes sur les 600** du budget, arrêt compris.
+Fermeture propre, aucun résidu — vérifié indépendamment du harnais : zéro scope connu de systemd,
+aucun processus, aucune socket, aucun objet de mémoire partagée, registres vides.
+
+### 62.1 Ce qui a fonctionné
+
+Le pilote O-3 a été employé seul. Les appuis ont été acceptés par le titre — l'essai précédent l'avait
+déjà établi dans le titre même, par le tracé `last told buttons 0x1000` puis `0x0000`.
+
+La sonde de `sub_827399C0` a mesuré abondamment :
+
+```
+descriptors: 359917 calls, 467673 records walked, 8 kinds kept,
+             0 past the bound, 0 tables past the record bound,
+             0 unreadable addresses refused
+```
+
+**La discipline des bornes a tenu, et elle a tenu sous une vraie erreur de décodage** — ce qui est la
+démonstration la plus forte qu'on puisse en avoir. Deux enregistrements ont été relevés comme
+« exceeded the bound 314 fois » et « bound 0 words », parce que je sondais une adresse fausse : la
+vérification de page a **refusé de lire** au lieu de fauter. Aucune lecture n'a été tentée sur une
+adresse que le titre lui-même ne pouvait pas lire.
+
+### 62.2 Ce que la navigation n'a pas démontré
+
+Le taux de dessin est resté entre 52 et 57 par trame, du début à la fin. Aucune géométrie articulée
+n'a été atteinte : le marqueur du correctif 0034 n'est jamais apparu.
+
+Et la distinction que le porteur demande explicitement doit être faite ici : **la réception d'une
+commande n'est pas une transition de menu démontrée.** Les appuis sont reçus, c'est établi ; le taux
+de dessin a bougé à l'intérieur d'une plage de menu ; rien ne démontre qu'un écran ait changé, et je
+ne regarde pas l'image (D-007).
+
+### 62.3 La jointure a réfuté mon décodage
+
+C'est le résultat de l'essai, et il est négatif.
+
+| Descripteurs relevés | Formes réellement émises |
+|---|---|
+| c0 × 96, c0 × 83, c0 × 160, c0 × 147, c0 × 316, c0 × 305, c252 × 16, c508 × 16 | c0 × **48**, c0 × **1008**, c0 × **1024** |
+
+**Aucun** en-tête de descripteur ne correspond à une forme que le côté GPU a vue passer. La
+correspondance avait été bâtie exprès pour la consigne 4 du porteur, et elle a fait son office : elle
+a **réfuté** le décodage au lieu de me laisser y croire.
+
+### 62.4 Deux erreurs de décodage, trouvées par relecture après la mesure
+
+Les deux sont dans le code généré, et les deux expliquent ce qui précède.
+
+**Un nombre déclaré nul termine la fonction, il ne saute pas un enregistrement.**
+
+```
+cmplwi r28,0
+beq 0x82739afc      <- l'épilogue, et non le test de boucle à 0x82739af4
+```
+
+Ma sonde continuait. Elle lisait donc des enregistrements au-delà du terminateur : d'où des nombres
+invraisemblables, des décalages qui semblaient négatifs, et l'absence de toute correspondance.
+
+**L'adresse source n'est pas `décalage + r5`.** L'émetteur transforme cette somme avant de s'en
+servir :
+
+```
+r31 = décalage + r5
+r11 = (r31 >> 20) & 0xFFF        rlwinm r11,r31,12,20,31
+r8  = r11 + 512                  addi   r8,r11,512
+r10 = r8 & 0x1000                rlwinm r10,r8,0,19,19
+r11 = r31 & 0x1FFFFFFF           clrlwi r11,r31,3
+src = (r10 + r11) - 0x40000000   add ; addis r30,r11,-16384
+```
+
+Je lisais la somme non transformée. Les deux corrections sont faites dans la sonde, qui compile ;
+elle n'a **pas** été relancée.
+
+### 62.5 L'hypothèse n'est ni confirmée ni réfutée
+
+Il faut le dire nettement : **cette mesure ne l'a pas testée.** Le nombre déclaré n'a pas été comparé
+aux données disponibles, puisque les enregistrements lus n'étaient pas les bons et que l'adresse
+source était fausse. Rien ici ne permet d'affirmer que la longueur déclarée soit incorrecte, et rien
+ne permet de l'exclure.
+
+Un seul motif non fini a été relevé, et il ne prouve rien de plus que son existence : `ffffffff`,
+au mot 7 d'un enregistrement — **l'entier −1**, un motif de **niveau 1** au sens du §54.2, sur un
+enregistrement qui provient probablement de la zone lue au-delà du terminateur.
+
+Et la consigne du porteur vaut d'être répétée : ne pas présumer que ces motifs correspondent à des
+matrices de squelette. Rien ne l'établit.
+
+### 62.6 Ce que l'essai a tout de même acquis
+
+1. **Le pilotage par O-3 fonctionne en conditions réelles**, et le confinement par cgroup aussi :
+   scope dédié créé, délai porté par systemd, arrêt et constat propres, 510 s sur 600.
+2. **La sonde s'exécute sur le chemin étudié** : 359 917 appels mesurés, soit le contrôle positif du
+   mandat D.
+3. **La règle des bornes a résisté à une erreur réelle** : aucune lecture hors des pages lisibles,
+   et le refus a été compté plutôt que silencieux.
+4. **Deux erreurs de décodage sont identifiées et corrigées**, par relecture du code généré et non
+   par conjecture.
+5. **La navigation vers un match reste non résolue** : les appuis arrivent, la transition n'est pas
+   démontrée.
