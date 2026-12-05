@@ -236,6 +236,7 @@ llvmPackages_20.stdenv.mkDerivation {
     ../patches/rexglue-sdk/0042-private-drive-socket-and-driver.patch
     ../patches/rexglue-sdk/0043-private-drive-socket-tests.patch
     ../patches/rexglue-sdk/0044-descriptor-watch.patch
+    ../patches/rexglue-sdk/0045-install-the-shape-test-and-the-descriptor-logic.patch
   ];
 
   nativeBuildInputs = [

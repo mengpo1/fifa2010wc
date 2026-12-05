@@ -135,3 +135,46 @@ apparence de totalité.
 
 **Il reste la sonde invitée**, qui parcourra la table et appellera ceci. Elle demande une exécution,
 donc votre validation.
+
+## 8. La sonde, écrite et compilée
+
+Neuvième passe de la sonde privée, accrochée à `sub_827399C0`. Elle **n'est pas exécutée** : les
+lancements attendent la validation du pilotage.
+
+L'en-tête testable a été **installé** pour qu'elle emploie ce code et non une copie : correctif 0045
+déplace `descriptor_watch.h` vers `include/rex/gpu/`, et en extrait `FloatShape`/`ShapeOf` vers
+`include/rex/gpu/float_shape.h`, que `constant_watch.h` inclut désormais au lieu de les déclarer. Il
+n'existe donc qu'**un seul** test de bits dans le projet, couvert par une seule suite.
+
+### Comment la consigne des bornes est tenue
+
+`rex::kernel::be_ptr<u32>::TryGetHost()` rend null « quand l'adresse n'est dans aucun tas, que sa
+page n'est pas lisible, ou que le fil appelant n'a pas de runtime ». C'est la vérification demandée,
+et elle précède **toute** lecture : la marche s'arrête au premier refus, page par page, et aucune
+lecture n'est tentée sur une adresse que le titre lui-même ne pourrait pas lire.
+
+Sa granularité est la **page**. La borne est donc enregistrée comme `kPage`, pour laquelle
+`IsExactBound` est faux — une page n'est pas une allocation, et le type l'empêche d'être relue comme
+telle plus tard. Quand le décalage de l'enregistrement suivant est plus grand, cette borne plus
+serrée est enregistrée comme `kNextRecord`, qui n'est pas non plus une allocation.
+
+### Ce qu'elle rapportera
+
+Une ligne par seconde — la fonction est appelée de 2 640 à 7 680 fois par seconde (§52), donc rien
+n'est journalisé par appel — puis une ligne par enregistrement retenu :
+
+```
+descriptor: c<indice> + <nombre> registers from +<décalage>, header <en-tête>;
+  seen N, bound W words by <origine> (exact: oui/non), read R, exceeded the bound K times;
+  non-finite M of them, first at word F value <motif>, runs to the end K times
+```
+
+Les six grandeurs demandées y sont **séparées** : l'indice, le nombre déclaré, le décalage de source,
+l'étendue lisible **et son origine**, les motifs par forme, et l'en-tête qui joint la mesure aux
+paquets réellement émis.
+
+### Bornes de l'instrument
+
+256 enregistrements par appel au plus, les tables plus longues étant **comptées** ; 64 formes
+retenues, le dépassement compté ; les adresses refusées comptées à part. Vérifié présent dans
+`libwc2010_fifadllzf.so` avec ses symboles.
