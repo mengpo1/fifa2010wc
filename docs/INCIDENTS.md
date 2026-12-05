@@ -183,29 +183,36 @@ réellement exercée et non seulement écrite.
 Les deux derniers sont des défauts de mes tests, pas du code ; ils sont consignés parce qu'un test
 faux donne une assurance fausse.
 
-### 10. Réserves H8 à H14 de la seconde revue indépendante
+### 10. Réserves H8 à H14, selon les définitions du porteur
 
-Le texte numéroté des réserves ne m'a pas été transmis ; la correspondance ci-dessous est donc
-**ma lecture** des six puces du mandat et de la contrainte sur le cgroup, et elle est écrite pour
-être contestée. La revue menée en parallèle a produit les mêmes constats, ce qui conforte la lecture.
+Ma première lecture de ces réserves, déduite des puces du mandat, était **fausse sur quatre points**
+et elle est remplacée ici par les définitions originales. Elle est conservée nulle part : une
+correspondance erronée laisse croire traité ce qui ne l'est pas, et c'est exactement ce qui s'est
+produit pour H8 et H9.
 
-| Réserve | Ce qui n'allait pas | Ce qui le remplace | Cas |
-|---|---|---|---|
-| **H8** vérification de l'identité avant signalement | l'identité pouvait valoir `-`, et `guard_kill` **sautait alors le contrôle** et signalait quand même le groupe — la faille que le contrôle existe pour fermer, réouverte par sa propre valeur de repli | une identité inconnue vaut `unknown`, et `unknown` **interdit** tout signalement (code 3) | 14 |
-| **H9** maîtrise de l'identité des groupes | un `pgid` est recyclé comme un PID ; le groupe était signalé même quand son chef était mort, donc sans preuve qu'il fût le nôtre | un groupe n'est signalé **que** tant que son chef est vivant et vérifié, et le `pgid` n'est plus deviné par `ps` mais égal au PID par construction de `setsid` | 15, 16 |
-| **H10** nettoyage des descendants des prédicats | seul le sous-shell était tué ; ce qu'il avait engendré devenait orphelin, non enregistré, signalé par rien | l'arbre des descendants est parcouru et tué du plus profond au plus haut, avec un second balayage | 18 |
-| **H11** persistance des identifiants de cgroups | les noms d'unités vivaient dans une **variable shell**, donc `pid=$(guard_spawn …)` — l'écriture documentée — les perdait, et le sous-arbre survivait en silence | `guard.scopes` sur disque | 21 |
-| **H12** conservation du registre | partiellement fait ; les formes de lignes différaient entre ce qu'écrivait `guard_spawn` et ce que réécrivait le nettoyage, et une seconde lecture les analysait de travers | un fichier par nature, une forme par fichier, vérifiée par un cas | 19, 29 |
-| **H13** refus d'ouvrir sur un registre non résolu | `guard_begin` tronquait le registre, oubliant des processus encore vivants | il **refuse** (code 2) et renvoie à `guard_resolve`, étape explicite | 20 |
-| **H14** cgroup obligatoire, sans repli silencieux | le test de disponibilité était calculé puis **jeté**, donc la branche cgroup était prise sans gestionnaire de session, `systemd-run` échouait et le registre enregistrait le lanceur mort | `GUARD_SCOPE=require` est le défaut ; un scope impossible **fait échouer** l'allumage (code 3). `off` doit être demandé par son nom | 22 |
+| Réserve | Définition du porteur | État |
+|---|---|---|
+| **H8** | identité du PID **non vérifiée avant chaque signal** | **était non traitée** — je vérifiais une seule fois à l'entrée de `guard_kill`, puis envoyais jusqu'à sept signaux sans revérifier. Corrigé par R1 |
+| **H9** | identité du groupe **non vérifiée après la mort de son chef** | **était non traitée** — je testais `pgid == pid`, ce qui prouve que j'ai créé le groupe, non que son chef vive encore au moment du `KILL`. Corrigé par R1 |
+| **H10** | descendants des prédicats bloquants insuffisamment nettoyés | traitée : l'arbre est parcouru du plus profond au plus haut, avec un second balayage (cas 18) |
+| **H11** | perte des noms de cgroups lors des substitutions de commandes | traitée : `guard.scopes` sur disque (cas 21) |
+| **H12** | **effacement du registre des cgroups après un échec d'arrêt** | partiellement : le fichier n'était pas tronqué en cas d'échec, mais rien ne distinguait un scope arrêté d'un scope dont l'état est invérifiable. Complété par R2 |
+| **H13** | **absence de test réel du confinement par cgroup** | traitée : `drive_guard_cgroup_test.sh`, 9 cas, exécuté hors bac à sable (§12) |
+| **H14** | **troncature du registre à l'ouverture d'une nouvelle session** | traitée : `guard_begin` refuse (code 2) et renvoie à `guard_resolve` (cas 20) |
 
-Quatre réserves de la revue parallèle, hors de cette liste, sont également traitées : les gestionnaires
-de signaux sont **réarmés** après un nettoyage, faute de quoi une session en deux phases perdait toute
-protection pour la seconde (cas 23) ; une commande qui ne peut pas s'exécuter **fait échouer**
-l'allumage au lieu de renvoyer un succès (cas 24) ; les sockets sont enfin **enregistrées**, la règle
-les concernant étant jusque-là vide de contenu puisque rien n'écrivait la liste que le nettoyage
-lisait (cas 25) ; et une étiquette contenant une espace ou une barre oblique est refusée, car elle
-produisait un nom d'unité impossible à arrêter (cas 26).
+Ce que j'avais appelé « H14 » — le cgroup obligatoire sans repli silencieux — n'est **pas** une de vos
+réserves : c'est un ajout de ma part, utile et conservé, mais il ne doit pas être présenté comme
+venant de la revue. Il est consigné au §13.
+
+| Réserve | Définition du porteur | État |
+|---|---|---|
+| **HID-01** | branchement d'une manette physique pendant le pilotage | traitée : révocation immédiate sous verrou, et « manette physique » inclut le clavier-souris quand il compte |
+| **HID-02** | blocage du serveur par `send()` | traitée : toutes les opérations de socket sont non bloquantes, une réponse impossible à écrire est abandonnée et comptée |
+| **HID-03** | suppression d'un chemin de socket **non possédé** | traitée : périphérique et inode enregistrés au `bind`, vérifiés avant toute suppression ; `lstat`, lien symbolique refusé |
+| **HID-04** | suppression d'une socket appartenant à **une autre instance active** | traitée : sonde `connect()` — un pair vivant signifie refus, non suppression |
+
+Ce que j'avais appelé « HID-03 » — l'expiration de l'authentification — est également un ajout de ma
+part, conservé et consigné au §13.
 
 ### 11. Quatre défauts de plus, trouvés par l'exécution
 
@@ -245,3 +252,78 @@ ok   nothing is left behind
 **Le confinement est donc démontré, et non supposé.** C'est ce qui justifie que le cgroup soit le mode
 obligatoire. Reste à valider en conditions réelles, avec le jeu, ce qui attend l'autorisation du
 porteur.
+
+### 13. Ce que j'ai ajouté de ma propre initiative
+
+Distingué des réserves de la revue, pour que l'origine de chaque exigence reste lisible.
+
+| Ajout | Pourquoi | Cas |
+|---|---|---|
+| le cgroup **obligatoire**, sans repli silencieux | un repli muet rend la garantie forte indiscernable de la faible | 22 |
+| **deux délais d'authentification** du pilote, pour saluer et pour le silence | un client attaché et muet retenait l'unique place pour la vie du processus | socket 18, 19 |
+| gestionnaires de signaux **réarmés** après un nettoyage | une session en deux phases perdait toute protection pour la seconde | 23 |
+| une commande inexécutable **fait échouer** l'allumage | sinon l'appelant ne distingue pas « démarré » de « jamais lancé » | 24 |
+| les sockets **enregistrées** | la règle les concernant était vide : rien n'écrivait la liste que le nettoyage lisait | 25 |
+| étiquettes refusées si elles portent une espace ou une barre oblique | elles produisaient un nom d'unité impossible à arrêter | 26 |
+| un cas comparant **les documents au code** | huit affirmations de la documentation n'étaient pas honorées par le code | 32 |
+
+### 14. Levée documentée de R1 à R3
+
+Préalable à l'essai réel autorisé au point D du mandat du 2026-12-05. **44 cas** de harnais, **9** de
+confinement réel, CI verte.
+
+#### R1 — vérifier l'identité avant **chaque** signal, et préférer l'arrêt du scope possédé
+
+Le défaut était exactement celui que H8 et H9 décrivent, et que ma première lecture avait manqué : le
+contrôle siégeait **une fois** à l'entrée de `guard_kill`, qui envoyait ensuite jusqu'à sept signaux.
+Un PID peut être recyclé entre le `TERM` et le `KILL`, et le `KILL` atterrit alors sur un inconnu.
+
+Tout signal passe désormais par l'une de deux fonctions, et les deux revérifient :
+
+| Fonction | Ce qu'elle exige avant de signaler |
+|---|---|
+| `guard__signal` | le PID est vivant **et** porte l'identité enregistrée |
+| `guard__signal_group` | le `pgid` **est** le PID du chef, et ce chef est vivant et vérifié |
+| `guard__signal_descendants` | l'identité de chaque descendant est lue à sa découverte et revérifiée au signal |
+
+Un cas statique vérifie qu'aucun `kill` ne subsiste hors de ce chemin. Il en reste **un**, et il est
+justifié : le prédicat borné est l'enfant direct de ce shell et nous le retenons par `wait`, donc son
+PID ne peut pas être recyclé sous nous ; ses descendants, eux, passent par le chemin vérifié.
+
+Et en mode cgroup, `guard_kill` **arrête le scope possédé d'abord**. Arrêter une unité ne demande
+aucune preuve qu'un PID ou un `pgid` soit encore celui qui a été enregistré — précisément la preuve
+que H8 et H9 montraient absente. Les signaux ne sont plus que le repli du mode sans cgroup.
+
+#### R2 — un scope arrêté, un scope actif, et un état invérifiable sont trois faits distincts
+
+`guard__scope_state` rend `active`, `stopped` ou `unknown`, et seule la preuve d'un arrêt retire une
+entrée. Les deux autres la **conservent**, avec la raison écrite dans `guard.unresolved`, et la
+clause 8 refuse alors d'ouvrir la session suivante.
+
+Un point a été établi **par la mesure et non par supposition** : `systemctl --user is-active` rend
+**4** pour une unité inexistante, et un scope transitoire lancé avec `--collect` est ramassé dès son
+arrêt. Le 4 est donc la réponse *normale* après un nettoyage réussi. L'avoir d'abord traité comme
+invérifiable faisait échouer **tous** les nettoyages réels — le test de confinement l'a montré
+immédiatement. Le 4 est une réponse définie (« pas d'unité »), pas une incapacité à répondre : une
+unité qui n'existe pas ne peut pas tourner.
+
+| Code | Lecture |
+|---|---|
+| 0 | `active` |
+| 3 | `stopped` |
+| 4 | `stopped` — pas d'unité, donc rien ne tourne |
+| 124 ou autre | `unknown` — l'état n'est pas établi |
+
+#### R3 — ne jamais supprimer ce dont la propriété et l'identité ne sont pas établies
+
+`guard_register_socket` enregistre **périphérique et inode** au moment où la socket existe et est
+connue comme nôtre, et **refuse** d'enregistrer un chemin qui n'est pas une socket ou dont l'identité
+est illisible : l'enregistrer serait enregistrer l'intention de supprimer quelque chose d'inidentifié.
+
+Au nettoyage, `guard__owns_socket` compare avant de retirer. Un chemin portant désormais autre chose
+est **laissé intact** et signalé, et l'entrée est conservée. Un cas le vérifie en remplaçant la
+socket par un fichier au contenu connu, qui doit encore s'y trouver, par son contenu, après le
+nettoyage.
+
+C'est la règle que le pilote HID applique déjà de son côté depuis HID-03 et HID-04 ; elle vaut
+maintenant aussi pour le harnais Bash, qui en était dispensé sans raison.

@@ -26,6 +26,38 @@ run() { if ( set -u; . "$HERE/drive_guard.sh"; eval "$2" ) >/dev/null 2>&1; then
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
+# A mock session manager, shared by the R1 and R2 cases. STATE decides what is-active reports.
+make_mocks() {
+  local dir="$1"
+  mkdir -p "$dir/bin"
+  local bash_path; bash_path=$(command -v bash)
+  { printf '#!%s\n' "$bash_path"; cat <<'MOCK'
+for a in "$@"; do case "$a" in --unit=*) echo "${a#--unit=}" >> "$MOCKDIR/units" ;; esac; done
+while [ "${1:-}" != "--" ] && [ "$#" -gt 0 ]; do shift; done
+shift || true
+exec "$@"
+MOCK
+  } > "$dir/bin/systemd-run"
+  { printf '#!%s\n' "$bash_path"; cat <<'MOCK'
+echo "$*" >> "$MOCKDIR/systemctl"
+case "${2:-}" in
+  is-system-running) exit 0 ;;
+  is-active)
+    case "$(cat "$MOCKDIR/state" 2>/dev/null)" in
+      active)  exit 0 ;;
+      stopped) exit 3 ;;
+      absent)  exit 4 ;;   # no such unit, which a collected transient scope gives
+      *)       exit 7 ;;   # anything else means the state was not established
+    esac ;;
+esac
+exit 0
+MOCK
+  } > "$dir/bin/systemctl"
+  chmod +x "$dir/bin/systemd-run" "$dir/bin/systemctl"
+}
+make_mocks "$WORK/mock"
+
+
 # --- 1. a wait that would never end ------------------------------------------------------------
 run "a predicate that never holds gives up with 124, inside its deadline" '
   GUARD_POLL=1; guard_begin "'"$WORK"'/s1" >/dev/null
@@ -156,20 +188,20 @@ run "H1 a reused pid is refused, the recorded one is killed" '
   [ -n "$identity" ] || exit 1
   guard_is_the_same_process "$pid" "$identity" || exit 1
   guard_is_the_same_process "$pid" "999999999" && exit 1
-  guard_kill "$pid" 2 "999999999"; [ "$?" -eq 3 ] || exit 1
+  guard_kill "$pid" 2 "999999999" "$pid" -; [ "$?" -eq 3 ] || exit 1
   guard_alive "$pid" || exit 1
-  guard_kill "$pid" 5 "$identity" "$pid"'
+  guard_kill "$pid" 5 "$identity" "$pid" -'
 
 # --- 14. H8: an unknown identity is never signalled -------------------------------------------
 run "H8 a process with no recorded identity is refused, not signalled" '
   guard_begin "'"$WORK"'/s14" >/dev/null
   pid=$(guard_spawn sleeper - sleep 120) || exit 1
-  guard_kill "$pid" 2 "unknown" "$pid"; [ "$?" -eq 3 ] || exit 1
+  guard_kill "$pid" 2 "unknown" "$pid" -; [ "$?" -eq 3 ] || exit 1
   guard_alive "$pid" || exit 1
-  guard_kill "$pid" 2 "" "$pid"; [ "$?" -eq 3 ] || exit 1
+  guard_kill "$pid" 2 "" "$pid" -; [ "$?" -eq 3 ] || exit 1
   guard_alive "$pid" || exit 1
   guard_is_the_same_process "$pid" "unknown" && exit 1
-  guard_kill "$pid" 5 "$(guard__identity "$pid")" "$pid"'
+  guard_kill "$pid" 5 "$(guard__identity "$pid")" "$pid" -'
 
 # --- 15. H2: a reparented grandchild is reached through its group ------------------------------
 run "H2 a reparented grandchild is killed through its process group" '
@@ -191,7 +223,7 @@ run "H9 a group is signalled only while its leader is alive and verified" '
   pid=$(guard_spawn sleeper - sleep 120) || exit 1
   identity=$(guard__identity "$pid")
   # A pgid that is not the pid cannot be proved to be a group this guard created.
-  guard_kill "$pid" 2 "$identity" "999999" || true
+  guard_kill "$pid" 2 "$identity" "999999" - || true
   # The process itself is still signalled; the point is that no foreign group was.
   ! guard_alive "$pid" || exit 1
   [ -z "$(guard_members 999999)" ]'
@@ -223,11 +255,11 @@ run "H12 a survivor stays in the registry with its reason" '
   guard_begin "'"$WORK"'/s19" >/dev/null
   pid=$(guard_spawn sleeper - sleep 120) || exit 1
   identity=$(guard__identity "$pid")
-  printf "proc sleeper %s %s 999999999\n" "$pid" "$pid" > "$GUARD_PROCS"
+  printf "proc sleeper %s %s 999999999 -\n" "$pid" "$pid" > "$GUARD_PROCS"
   guard_cleanup && exit 1
   grep -q "$pid" "$GUARD_PROCS" || exit 1
   grep -q "not cleaned" "$GUARD_UNRESOLVED" || exit 1
-  guard_kill "$pid" 5 "$identity" "$pid" >/dev/null 2>&1
+  guard_kill "$pid" 5 "$identity" "$pid" - >/dev/null 2>&1
   guard_resolve >/dev/null'
 
 # --- 20. H13: a session refuses to open over an unresolved registry ---------------------------
@@ -242,24 +274,9 @@ run "H13 a new session is refused while an unresolved registry exists" '
 
 # --- 21. H11: the scopes survive a command substitution ---------------------------------------
 run "H11 a cgroup unit is recorded on disk, so a command substitution cannot lose it" '
-  mkdir -p "'"$WORK"'/bin" "'"$WORK"'/s21"
-  BASH_PATH=$(command -v bash)
-  { printf "#!%s\n" "$BASH_PATH"; cat <<"MOCK"
-for a in "$@"; do case "$a" in --unit=*) echo "${a#--unit=}" >> "$MOCKDIR/units" ;; esac; done
-while [ "${1:-}" != "--" ] && [ "$#" -gt 0 ]; do shift; done
-shift || true
-exec "$@"
-MOCK
-  } > "'"$WORK"'/bin/systemd-run"
-  { printf "#!%s\n" "$BASH_PATH"; cat <<"MOCK"
-case "${2:-}" in is-active) exit 1 ;; is-system-running) exit 0 ;; esac
-echo "$*" >> "$MOCKDIR/systemctl"
-exit 0
-MOCK
-  } > "'"$WORK"'/bin/systemctl"
-  chmod +x "'"$WORK"'/bin/systemd-run" "'"$WORK"'/bin/systemctl"
-  export MOCKDIR="'"$WORK"'/s21"
-  PATH="'"$WORK"'/bin:$PATH"
+  export MOCKDIR="'"$WORK"'/s21"; mkdir -p "$MOCKDIR"
+  echo stopped > "$MOCKDIR/state"
+  PATH="'"$WORK"'/mock/bin:$PATH"
   GUARD_SCOPE=require
   guard_begin "'"$WORK"'/s21" >/dev/null
   # The documented spelling, which used to lose the unit name with it.
@@ -317,7 +334,7 @@ run "a command that does not exist fails the spawn instead of reporting success"
 # --- 25. M-7: a registered socket is removed and reported ------------------------------------
 run "a registered socket is removed at cleanup and reported when it cannot be" '
   guard_begin "'"$WORK"'/s25" >/dev/null
-  touch "'"$WORK"'/s25/drive.sock"
+  python3 -c "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])" "'"$WORK"'/s25/drive.sock"
   guard_register_socket drive "'"$WORK"'/s25/drive.sock" || exit 1
   ! guard_report_leftovers "'"$WORK"'/s25/none-*" >/dev/null || exit 1
   guard_end || exit 1
@@ -347,7 +364,7 @@ fi
 run "H7 each registry file writes as many fields as it documents" '
   guard_begin "'"$WORK"'/s28" >/dev/null
   guard_spawn probe - true >/dev/null || exit 1
-  touch "'"$WORK"'/s28/a.sock"
+  python3 -c "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])" "'"$WORK"'/s28/a.sock"
   guard_register_socket sock "'"$WORK"'/s28/a.sock" || exit 1
   [ "$(awk "NR==1{print NF}" "$GUARD_PROCS")" = "$(guard__procs_fields)" ] || exit 1
   [ "$(awk "NR==1{print NF}" "$GUARD_SOCKETS")" = "$(guard__sockets_fields)" ] || exit 1
@@ -358,13 +375,13 @@ run "a cleanup over a registry a previous cleanup wrote parses it unchanged" '
   guard_begin "'"$WORK"'/s29" >/dev/null
   pid=$(guard_spawn sleeper - sleep 120) || exit 1
   identity=$(guard__identity "$pid")
-  printf "proc sleeper %s %s 999999999\n" "$pid" "$pid" > "$GUARD_PROCS"
+  printf "proc sleeper %s %s 999999999 -\n" "$pid" "$pid" > "$GUARD_PROCS"
   guard_cleanup && exit 1
   fields=$(awk "NR==1{print NF}" "$GUARD_PROCS")
   [ "$fields" = "$(guard__procs_fields)" ] || exit 1
   guard_cleanup && exit 1
   [ "$(awk "NR==1{print NF}" "$GUARD_PROCS")" = "$fields" ] || exit 1
-  guard_kill "$pid" 5 "$identity" "$pid" >/dev/null 2>&1
+  guard_kill "$pid" 5 "$identity" "$pid" - >/dev/null 2>&1
   guard_resolve >/dev/null'
 
 # --- 30. the suite itself must leave nothing behind ------------------------------------------
@@ -410,6 +427,140 @@ if [ -n "$phantom" ]; then
 else
   ok "the documents name no function the guard lacks"
 fi
+
+# --- R1: every signal is verified, and the scope is preferred --------------------------------
+run "R1 a single signal is refused when the identity does not match" '
+  guard_begin "'"$WORK"'/r1a" >/dev/null
+  pid=$(guard_spawn sleeper - sleep 60) || exit 1
+  identity=$(guard__identity "$pid")
+  guard__signal "$pid" "999999999" TERM; [ "$?" -eq 3 ] || exit 1
+  guard_alive "$pid" || exit 1
+  guard__signal "$pid" "$identity" TERM || exit 1
+  sleep 1
+  ! guard_alive "$pid"'
+
+run "R1 a group is refused when its leader is dead or is not the leader" '
+  guard_begin "'"$WORK"'/r1b" >/dev/null
+  pid=$(guard_spawn sleeper - sleep 60) || exit 1
+  identity=$(guard__identity "$pid")
+  # The pgid must be the leader itself: anything else is a group this guard did not create.
+  guard__signal_group "999999" "$pid" "$identity" TERM; [ "$?" -eq 3 ] || exit 1
+  guard_alive "$pid" || exit 1
+  # And once the leader is dead the group cannot be proved ours, whatever the pgid says.
+  guard__signal "$pid" "$identity" KILL || exit 1
+  sleep 1
+  guard__signal_group "$pid" "$pid" "$identity" KILL; [ "$?" -eq 3 ]'
+
+if sed "s/#.*//" "$HERE/drive_guard.sh" | grep -nE '\bkill -' \
+     | grep -vE 'kill -0|kill -"\$sig"|kill -KILL "\$probe"' >/dev/null 2>&1; then
+  bad "R1 no signal is sent outside the verified path"
+else
+  ok "R1 no signal is sent outside the verified path"
+fi
+
+
+run "R1 in cgroup mode the owned scope is stopped instead of signalling" '
+  export MOCKDIR="'"$WORK"'/r1c"; mkdir -p "$MOCKDIR"
+  echo stopped > "$MOCKDIR/state"
+  PATH="'"$WORK"'/mock/bin:$PATH"
+  GUARD_SCOPE=require
+  guard_begin "'"$WORK"'/r1c" >/dev/null
+  pid=$(guard_spawn scoped - sleep 60) || exit 1
+  unit=$(awk "{print \$6}" "$GUARD_PROCS" | tail -1)
+  [ "$unit" != "-" ] || exit 1
+  # The mock cannot really stop anything, so the process survives and guard_kill says so after
+  # trying the scope first -- which is the point: the scope is the first thing it reaches for.
+  guard_kill "$pid" 2 "$(guard__identity "$pid")" "$pid" "$unit" >/dev/null 2>&1
+  grep -q "stop $unit" "$MOCKDIR/systemctl" || exit 1
+  guard__signal "$pid" "$(guard__identity "$pid")" KILL
+  guard_resolve >/dev/null'
+
+# --- R2: stopped, active and unverifiable are three different answers -------------------------
+run "R2 a stopped scope is proven stopped and its entry removed" '
+  export MOCKDIR="'"$WORK"'/r2a"; mkdir -p "$MOCKDIR"
+  echo stopped > "$MOCKDIR/state"
+  PATH="'"$WORK"'/mock/bin:$PATH"
+  guard_begin "'"$WORK"'/r2a" >/dev/null
+  printf "drive wc2010-drive-test.scope
+" > "$GUARD_SCOPES"
+  [ "$(guard__scope_state wc2010-drive-test.scope)" = "stopped" ] || exit 1
+  guard__stop_scopes || exit 1
+  [ ! -s "$GUARD_SCOPES" ]'
+
+run "R2 an active scope keeps its entry and is reported as active" '
+  export MOCKDIR="'"$WORK"'/r2b"; mkdir -p "$MOCKDIR"
+  echo active > "$MOCKDIR/state"
+  PATH="'"$WORK"'/mock/bin:$PATH"
+  guard_begin "'"$WORK"'/r2b" >/dev/null
+  printf "drive wc2010-drive-test.scope
+" > "$GUARD_SCOPES"
+  [ "$(guard__scope_state wc2010-drive-test.scope)" = "active" ] || exit 1
+  guard__stop_scopes && exit 1
+  grep -q "wc2010-drive-test.scope" "$GUARD_SCOPES" || exit 1
+  grep -q "still ACTIVE" "$GUARD_UNRESOLVED" || exit 1
+  guard_resolve >/dev/null'
+
+run "R2 an unverifiable scope keeps its entry and is reported as unknown, not as stopped" '
+  export MOCKDIR="'"$WORK"'/r2c"; mkdir -p "$MOCKDIR"
+  echo cannot-tell > "$MOCKDIR/state"
+  PATH="'"$WORK"'/mock/bin:$PATH"
+  guard_begin "'"$WORK"'/r2c" >/dev/null
+  printf "drive wc2010-drive-test.scope
+" > "$GUARD_SCOPES"
+  [ "$(guard__scope_state wc2010-drive-test.scope)" = "unknown" ] || exit 1
+  guard__stop_scopes && exit 1
+  grep -q "wc2010-drive-test.scope" "$GUARD_SCOPES" || exit 1
+  grep -q "UNKNOWN" "$GUARD_UNRESOLVED" || exit 1
+  guard_resolve >/dev/null'
+
+run "R2 a scope whose state cannot be read at all counts as unknown" '
+  guard_begin "'"$WORK"'/r2d" >/dev/null
+  PATH="/nonexistent-for-this-case"
+  [ "$(guard__scope_state some-unit.scope)" = "unknown" ]'
+
+# --- R3: nothing is deleted whose ownership cannot be established ------------------------------
+run "R3 a path that is not a socket is refused registration" '
+  guard_begin "'"$WORK"'/r3a" >/dev/null
+  touch "'"$WORK"'/r3a/plain.txt"
+  guard_register_socket plain "'"$WORK"'/r3a/plain.txt" >/dev/null 2>&1 && exit 1
+  guard_register_socket absent "'"$WORK"'/r3a/no-such" >/dev/null 2>&1 && exit 1
+  [ ! -s "$GUARD_SOCKETS" ]
+  [ -e "'"$WORK"'/r3a/plain.txt" ]'
+
+run "R3 a socket replaced since registration is left untouched and reported" '
+  guard_begin "'"$WORK"'/r3b" >/dev/null
+  sock="'"$WORK"'/r3b/drive.sock"
+  python3 -c "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])" "$sock"
+  guard_register_socket drive "$sock" || exit 1
+  # Someone else now owns the path: a different inode, and in this case not even a socket.
+  rm -f "$sock"; printf "not mine
+" > "$sock"
+  guard_cleanup && exit 1
+  [ -e "$sock" ] || exit 1
+  grep -q "not mine" "$sock" || exit 1
+  grep -q "no longer the registered inode" "$GUARD_UNRESOLVED" || exit 1
+  rm -f "$sock"
+  guard_resolve >/dev/null'
+
+run "R3 the registered socket itself is removed" '
+  guard_begin "'"$WORK"'/r3c" >/dev/null
+  sock="'"$WORK"'/r3c/drive.sock"
+  python3 -c "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])" "$sock"
+  guard_register_socket drive "$sock" || exit 1
+  guard_end || exit 1
+  [ ! -e "$sock" ]'
+
+run "R2 a unit that no longer exists counts as stopped, not as unverifiable" '
+  export MOCKDIR="'"$WORK"'/r2e"; mkdir -p "$MOCKDIR"
+  echo absent > "$MOCKDIR/state"
+  PATH="'"$WORK"'/mock/bin:$PATH"
+  guard_begin "'"$WORK"'/r2e" >/dev/null
+  printf "drive wc2010-drive-test.scope\n" > "$GUARD_SCOPES"
+  # A transient scope started with --collect is garbage-collected once stopped, so this is the
+  # normal reply after a successful cleanup; calling it unverifiable failed every real one.
+  [ "$(guard__scope_state wc2010-drive-test.scope)" = "stopped" ] || exit 1
+  guard__stop_scopes || exit 1
+  [ ! -s "$GUARD_SCOPES" ]'
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

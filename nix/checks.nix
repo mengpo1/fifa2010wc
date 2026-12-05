@@ -630,7 +630,7 @@ in
   #
   # Incident INC-001 (docs/INCIDENTS.md): four shells and an input daemon outlived their session,
   # two of them waiting on a process-name pattern their own command line contained. The guard of
-  # tools/harness/drive_guard.sh answers that, and this runs its 32 scenario cases. They are
+  # tools/harness/drive_guard.sh answers that, and this runs its 44 scenario cases. They are
   # failure-path cases on purpose: a wait with no deadline is invisible on the run that works, so
   # each case drives the guard into a state it must refuse and checks that it refuses. Three real
   # defects were found by these cases and not by reading -- setsid splitting the recorded pid, a
@@ -658,13 +658,13 @@ in
 
   drive-guard-selftest =
     pkgs.runCommand "drive-guard-selftest"
-      { nativeBuildInputs = [ pkgs.procps pkgs.coreutils pkgs.gnugrep pkgs.util-linux ]; } ''
+      { nativeBuildInputs = [ pkgs.procps pkgs.coreutils pkgs.gnugrep pkgs.util-linux pkgs.python3 ]; } ''
         set -euo pipefail
         mkdir -p "$out"
         ${pkgs.bash}/bin/bash ${self}/tools/harness/drive_guard_test.sh > "$out/selftest.txt" 2>&1 \
           || { cat "$out/selftest.txt"; exit 1; }
         tail -n 2 "$out/selftest.txt"
-        grep -q "^32 passed, 0 failed$" "$out/selftest.txt" \
+        grep -q "^44 passed, 0 failed$" "$out/selftest.txt" \
           || { echo "the case count changed; update this check"; cat "$out/selftest.txt"; exit 1; }
         for c in "gives up with 124" \
                  "does not kill it" \
@@ -696,7 +696,19 @@ in
                  "registered socket is removed at cleanup" \
                  "label with a space or a slash is refused" \
                  "leaves none of the processes it spawned" \
-                 "name no function the guard lacks"; do
+                 "name no function the guard lacks" \
+                 "R1 a single signal is refused" \
+                 "R1 a group is refused when its leader" \
+                 "R1 no signal is sent outside the verified path" \
+                 "R1 in cgroup mode the owned scope is stopped" \
+                 "R2 a stopped scope is proven stopped" \
+                 "R2 an active scope keeps its entry" \
+                 "R2 an unverifiable scope keeps its entry" \
+                 "R2 a scope whose state cannot be read" \
+                 "R3 a path that is not a socket is refused" \
+                 "R3 a socket replaced since registration" \
+                 "R3 the registered socket itself is removed" \
+                 "R2 a unit that no longer exists counts as stopped"; do
           grep -q "^ok   .*$c" "$out/selftest.txt" || { echo "case not run: $c"; exit 1; }
         done
         # Restriction E stands in the code, not only in a document: nothing may start an input
