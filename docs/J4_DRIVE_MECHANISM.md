@@ -96,3 +96,43 @@ la navigation **s'arrête** au lieu de multiplier les appuis à l'aveugle.
 ## 8. Ce qui reste à faire
 
 Le premier essai réel. Il attend la revue indépendante et votre validation.
+
+## 9. Le protocole du premier essai réel
+
+Autorisé au point D du mandat du 2026-12-05, **limité à cinq minutes** et à ce protocole. Ce n'est
+pas une autorisation de navigation autonome prolongée.
+
+Le script vit dans le dossier privé, `host/trial_o3.sh`, parce qu'il nomme des chemins privés. Ses
+huit vérifications, dans l'ordre demandé :
+
+| | Vérification | Comment elle est mesurée |
+|---|---|---|
+| 1 | le scope dédié est créé | le nom d'unité est lu dans `guard.procs`, sixième champ |
+| 2 | la socket privée est créée | attente **bornée** à 60 s, puis son mode doit être exactement `600` |
+| 3 | l'authentification réussit | `drive.py … PING` doit rendre 0 ; un refus rend 3 |
+| 4 | le titre **reçoit effectivement** les commandes | le tracé du correctif 0021 journalise `last told buttons 0x1000` pour le bouton A. C'est une preuve directe, prise dans le titre et non dans le client |
+| 5 | les boutons sont relâchés | le même tracé doit ensuite montrer `0x0000` |
+| 6 | la navigation s'arrête | aucun client de pilotage ne subsiste |
+| 7 | le jeu se termine | `guard_end` arrête le scope et le vérifie |
+| 8 | aucune ressource résiduelle | `guard_report_leftovers` : processus, sockets, scopes, mémoire partagée |
+
+Tout échec **arrête** l'essai au lieu de poursuivre, et le jeu est arrêté par le garde dans tous les
+cas, y compris sur un échec précoce.
+
+### 9.1 Deux défauts trouvés par un essai à blanc, avant tout lancement
+
+La génération de la configuration a été exécutée seule, sans le jeu. Elle a livré deux choses :
+
+1. **La configuration produite était du TOML invalide** : elle ajoutait une seconde section `[hid]`,
+   alors que celle du porteur en a déjà une. Le titre l'aurait refusée et l'essai aurait échoué pour
+   une raison étrangère à ce qu'il mesure. Les clés sont désormais insérées **dans** la section
+   existante, et un contrôle analyse le fichier avant le lancement.
+
+2. **`mnk_mode = true` aurait fait refuser le pilote.** Avec le clavier en manette, le pilote compte
+   une manette manuelle présente et répond `ERR manual` — correctement, puisque quelqu'un pourrait
+   jouer au clavier. La configuration d'essai le met donc à `false`.
+
+Ce second point n'est pas un défaut mais une **conséquence voulue** de l'exigence C, et il la rend
+concrète : les deux modes sont réellement exclusifs, et une session automatisée doit éteindre le
+clavier-manette. La configuration du porteur n'est pas modifiée ; l'essai écrit la sienne dans son
+dossier de run.
