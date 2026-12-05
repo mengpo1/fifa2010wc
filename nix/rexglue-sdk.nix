@@ -255,6 +255,12 @@ llvmPackages_20.stdenv.mkDerivation {
     # probe read from the source buffer, so the correspondence established is one of data and not
     # of shape or of address (D-025, J4-18; diagnostic).
     ../patches/rexglue-sdk/0050-compare-the-data-not-the-shape.patch
+    # 0051: what the two emissions of a vector float instruction actually do, pinned as tests --
+    # the host's invalid operations give 0xFFC00000 where PowerPC gives 0x7FC00000, the fast dot
+    # product can make 1 - dot(v,v) negative where the Xenon makes it zero, a fused operation's
+    # two roundings never cross zero on the 1 - x*x shape, and a pack and unpack round trip
+    # canonicalises any NaN. Tests only, no change of behaviour (D-025, J4-20; report section 67).
+    ../patches/rexglue-sdk/0051-pin-the-vector-math-divergence.patch
   ];
 
   nativeBuildInputs = [

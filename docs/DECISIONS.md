@@ -50,6 +50,7 @@
 | D-039 | Harnais de pilotage réduit : cycle de vie confié à systemd, aucun signal direct, aucune suppression, aucun repli | **Acceptée** (2026-12-05) après trois revues défavorables du harnais complet |
 | D-040 | Identification dynamique des émetteurs de la route A : jointure mesurée entre un paquet et le site qui a réservé sa place ; route B dépriorisée | **Acceptée** (2026-12-05) sur la piste 1 soumise au porteur |
 | D-041 | Remontée vers le producteur : recherche générale des émetteurs suspendue, priorité à l'inspection physique des tampons sources de `sub_827399C0` | **Acceptée** (2026-12-05) après l'échec mesuré de la jointure du §65 |
+| D-042 | `vector_math = fast` crée des NaN que la console n'avait pas : constat mesuré, arbitrage de régénération réservé au porteur | **Constat** (2026-12-06), arbitrage **en attente** |
 
 ---
 
@@ -1557,3 +1558,49 @@ Aucune correction spéculative. Aucun remplacement des NaN par zéro ni par une 
 Un seul essai réel après confirmation de disponibilité : dix minutes, cgroup obligatoire, O-3
 désactivé, navigation manuelle du porteur, 120 secondes de collecte après son signalement explicite
 du coup d'envoi.
+
+## D-042 — `vector_math = fast` crée des NaN que la console n'avait pas
+
+**Constat du 2026-12-06, travail de nuit autonome. Aucun arbitrage pris : il appartient au
+porteur.**
+
+### Ce qui est mesuré
+
+Le générateur de code offre deux émissions pour neuf instructions vectorielles flottantes, et le
+défaut est `kFast`, documenté ainsi dans `src/codegen/config.h` : *« Host SSE arithmetic, rounding
+and denormal results differ from the guest. »*
+
+Le code invité de cette génération contient **3 995 `vmsum3fp128`/`vmsum4fp128`** et
+**2 960 `vrsqrtefp`**, et **aucune instruction en mode exact**.
+
+Sur huit millions d'essais déterministes, la seule différence entre les deux côtés étant l'émission
+du produit scalaire, `1 - produit_scalaire(v, v)` sur un vecteur unitaire est **strictement négatif
+du côté rapide et nul du côté Xenon** 209 fois pour `vmsum3fp128` — une fois sur 38 277 — et jamais
+l'inverse. La racine carrée de ce négatif donne `0xFFC00000`, l'une des deux seules valeurs que le
+§65 a trouvées dans les tampons de constantes.
+
+Et `vrsqrtefp` d'un négatif rend `0xFFC00000` en mode rapide contre `0x7FC00000` sur le Xenon : le
+bit de signe seul, sur les quatre entrées négatives essayées.
+
+### Ce qui n'est pas démontré
+
+Qu'un seul de ces 6 955 sites se trouve dans le chemin qui remplit les constantes c64 à c223.
+Aucune analyse statique ne l'établira : il faut la mesure. Et rien ne démontre que corriger le mode
+ferait apparaître les joueurs.
+
+### L'arbitrage en attente
+
+Le mandat J4-20 interdit explicitement l'activation de `vector_math = exact` pour une nouvelle
+génération. Elle n'a donc **pas** été faite, ni préparée. C'est désormais l'arbitrage le plus
+chargé de conséquences du dossier :
+
+| | |
+|---|---|
+| Portée minimale | `vmsum3fp128`, `vmsum4fp128`, `vrsqrtefp` — les trois que la mesure incrimine |
+| Coût | une régénération complète du code invité, et le mode exact est plus lent par construction |
+| Risque | une régénération change tout le code invité ; les huit jalons sont la protection |
+| Ce que cela testerait | si les joueurs apparaissent, la cause est établie ; sinon, le §67 reste un défaut réel mais pas la cause |
+| Alternative moins coûteuse | poursuivre l'essai de mesure prévu, qui dira d'abord si les tampons sources sont contaminés (§68.2) |
+
+Ma recommandation est de faire l'essai de mesure d'abord : il est déjà prêt, il coûte dix minutes,
+et il distingue les protocoles 1 à 4 du §68 avant d'engager une régénération.

@@ -106,7 +106,7 @@
 +            known.words, known.times_published, known.times_matched, known.census.canonical_nan,
 +            known.census.other_nan, known.census.infinity, known.census.finite, known.census.zero,
 +            known.census.distinct_values,
-+            known.census.distinct_past_the_bound ? " or more" : "", known.census.first_value,
++            known.census.distinct_past_the_bound ? " or more" : "", known.print.first_word,
 +            known.discriminating() ? "discriminates between buffers"
 +                                   : "shows agreement of content only, the run being uniform");
 +      }
@@ -137,8 +137,8 @@
    }
    Emitters().AddNaN(emitter_slot, nan_in_this_packet);
    if (touches_constants) {
-+    ClaimOutcomes().Note(
-+        rex::gpu::SourceClaims::Compare(base_index, count, payload.value(), payload.words()));
++    ClaimOutcomes().Note(rex::gpu::SourceClaims::Compare(
++        base_index, count, rex::gpu::PrintOf(payload), payload.words()));
 +  }
 +  if (touches_constants) {
      // Reported from here as well: the range path reports on its own, but a scene fed only by these

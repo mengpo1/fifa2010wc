@@ -1,0 +1,219 @@
+--- a/tests/unit/ppc/vector_math_divergence_test.cpp
++++ b/tests/unit/ppc/vector_math_divergence_test.cpp
+@@ -0,0 +1,206 @@
++/**
++ * @file        tests/unit/ppc/vector_math_divergence_test.cpp
++ *
++ * @brief       Where `vector_math = fast` and `vector_math = exact` disagree, pinned as facts.
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#include "rex_test.h"
++
++#include <cmath>
++#include <cstring>
++
++#include <rex/ppc/fpu.h>
++#include <rex/ppc/vmx.h>
++#include <rex/types.h>
++
++/**
++ * These cases change nothing. They record what the two emissions of a vector float instruction do,
++ * because report section 67 rests on it and a measurement nobody can repeat is not a measurement.
++ *
++ * The emissions are the ones src/codegen/builder/vector.cpp writes:
++ *
++ *   fast   vrsqrtefp     simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_sqrt_ps(a))
++ *   exact  vrsqrtefp     rex::ppc::simd::ReciprocalSqrtEstimate(a, nj)
++ *   fast   vmsum3fp128   simde_mm_dp_ps(a, b, 0xEF)
++ *   exact  vmsum3fp128   rex::ppc::simd::DotProduct3(a, b, nj)
++ *
++ * The host control word is set exactly as the generated code sets it before a vector float
++ * instruction -- EmitSetFlushMode(true) emits ctx.fpscr.SetFlushMode(ctx.vscr.nj). A first version
++ * of this measurement omitted that and reported denormal divergences that were its own.
++ */
++namespace {
++
++constexpr u32 kQuietNaN = 0x7FC00000U;      /**< The PowerPC default QNaN. */
++constexpr u32 kNegQuietNaN = 0xFFC00000U;   /**< What an x86 invalid operation gives. */
++
++u32 Bits(f32 value) {
++  u32 out = 0;
++  std::memcpy(&out, &value, sizeof(out));
++  return out;
++}
++
++f32 FromBits(u32 value) {
++  f32 out = 0.0f;
++  std::memcpy(&out, &value, sizeof(out));
++  return out;
++}
++
++/** Sets flush to zero and denormals are zero for the scope, and puts the word back after. */
++class FlushToZero final {
++ public:
++  FlushToZero() : saved_(simde_mm_getcsr()) {
++    simde_mm_setcsr(saved_ |
++                    static_cast<u32>(SIMDE_MM_FLUSH_ZERO_MASK | _MM_DENORMALS_ZERO_MASK));
++  }
++  ~FlushToZero() { simde_mm_setcsr(saved_); }
++  FlushToZero(const FlushToZero&) = delete;
++  FlushToZero& operator=(const FlushToZero&) = delete;
++
++ private:
++  u32 saved_;
++};
++
++f32 Lane0(simde__m128 v) {
++  f32 out[4];
++  simde_mm_store_ps(out, v);
++  return out[0];
++}
++
++f32 FastReciprocalSqrt(f32 x) {
++  return Lane0(simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_sqrt_ps(simde_mm_set1_ps(x))));
++}
++
++f32 ExactReciprocalSqrt(f32 x) {
++  return Lane0(rex::ppc::simd::ReciprocalSqrtEstimate(simde_mm_set1_ps(x), true));
++}
++
++f32 FastDot3(const f32 v[4]) {
++  return Lane0(simde_mm_dp_ps(simde_mm_loadu_ps(v), simde_mm_loadu_ps(v), 0xEF));
++}
++
++f32 ExactDot3(const f32 v[4]) {
++  return Lane0(rex::ppc::simd::DotProduct3(simde_mm_loadu_ps(v), simde_mm_loadu_ps(v), true));
++}
++
++}  // namespace
++
++REX_TEST_CASE("the host's invalid operations give the negative quiet NaN, not the PowerPC one",
++              "[ppc]") {
++  const FlushToZero flush;
++  volatile f32 zero = 0.0f;
++  volatile f32 negative = -1.0f;
++  // PowerPC's default QNaN for an invalid operation is 0x7FC00000. The host's is 0xFFC00000, and
++  // that sign difference is why both values appear in the measurements of report section 65.
++  CHECK(Bits(zero / zero) == kNegQuietNaN);
++  CHECK(Bits(std::sqrt(negative)) == kNegQuietNaN);
++  CHECK(rex::ppc::kQNaN32 == kQuietNaN);
++}
++
++REX_TEST_CASE("vrsqrtefp of a negative differs between the two emissions by the sign alone",
++              "[ppc]") {
++  const FlushToZero flush;
++  for (u32 input : {0xBF800000U, 0x9E3CE508U, 0x80800000U, 0xFF800000U}) {
++    const u32 fast = Bits(FastReciprocalSqrt(FromBits(input)));
++    const u32 exact = Bits(ExactReciprocalSqrt(FromBits(input)));
++    CHECK(fast == kNegQuietNaN);
++    CHECK(exact == kQuietNaN);
++    CHECK((fast ^ exact) == 0x80000000U);
++  }
++}
++
++REX_TEST_CASE("vrsqrtefp agrees on the signed zeroes, the infinities and a NaN input", "[ppc]") {
++  const FlushToZero flush;
++  // These are not divergences, and a case that only showed the differences would read as though
++  // everything differed.
++  for (u32 input : {0x00000000U, 0x80000000U, 0x7F800000U, kQuietNaN, 0x7FC0DEADU}) {
++    CHECK(Bits(FastReciprocalSqrt(FromBits(input))) == Bits(ExactReciprocalSqrt(FromBits(input))));
++  }
++}
++
++REX_TEST_CASE("the fast dot product can make 1 - dot(v,v) negative where the Xenon makes it zero",
++              "[ppc]") {
++  const FlushToZero flush;
++  // The vector report section 67.2 found first, kept verbatim. Everything after the dot product is
++  // identical on both sides, so the difference can only come from the dot product's emission.
++  f32 v[4] = {-0.000128026295f, -0.0357716717f, -0.999360025f, 0.0f};
++  const f32 fast = 1.0f - FastDot3(v);
++  const f32 exact = 1.0f - ExactDot3(v);
++  CHECK(Bits(fast) == 0xB4000000U);   // -1.1920929e-07
++  CHECK(Bits(exact) == 0x00000000U);  // exactly zero
++  // And this is what it becomes downstream: a NaN on one side, a number on the other.
++  CHECK(Bits(std::sqrt(fast)) == kNegQuietNaN);
++  CHECK(Bits(std::sqrt(exact)) == 0x00000000U);
++}
++
++REX_TEST_CASE("a fused operation's two roundings never cross zero on the 1 - x*x shape", "[ppc]") {
++  const FlushToZero flush;
++  // A negative result recorded so it is not looked for twice. Report section 67.6: over twelve
++  // million floats the fast and exact emissions of vmaddfp and vnmsubfp differ in their last bits
++  // and never in their sign, because for x*x in [0.5, 2] the subtraction 1 - fl(x*x) is exact.
++  // Sampled here rather than swept, a suite being no place for twelve million iterations.
++  u32 differ = 0;
++  for (u32 step = 0; step < 4096; ++step) {
++    const f32 x = FromBits(0x3F000000U + step * 3072U);  // through [0.5, 1.5)
++    const auto vx = simde_mm_set1_ps(x);
++    const auto one = simde_mm_set1_ps(1.0f);
++    const f32 fast = Lane0(simde_mm_xor_ps(
++        simde_mm_sub_ps(simde_mm_mul_ps(vx, vx), one),
++        simde_mm_castsi128_ps(simde_mm_set1_epi32(static_cast<int>(0x80000000)))));
++    const f32 exact =
++        Lane0(rex::ppc::simd::NegativeMultiplySubtract(vx, vx, one, true));
++    if (Bits(fast) != Bits(exact)) {
++      ++differ;
++    }
++    const bool fast_negative = (Bits(fast) & 0x80000000U) != 0 && (Bits(fast) & 0x7FFFFFFFU) != 0;
++    const bool exact_negative = (Bits(exact) & 0x80000000U) != 0 && (Bits(exact) & 0x7FFFFFFFU) != 0;
++    CHECK(fast_negative == exact_negative);
++  }
++  // The emissions do differ, so the case above is not passing because nothing happened.
++  CHECK(differ > 0);
++}
++
++REX_TEST_CASE("a pack and unpack round trip canonicalises any NaN to 0x7FC00000", "[ppc]") {
++  const FlushToZero flush;
++  // Read in include/rex/ppc/vmx.h: PackInteger returns the lane's nan_field for any NaN, whatever
++  // its sign and payload, and vupkd3d128 turns that field back into 0x7FC00000. So a NaN that
++  // crosses the round trip loses its sign and its payload. This is the Xenon's own behaviour and
++  // not a divergence; it is recorded because report section 67.4 rests on it.
++  for (u32 input : {kQuietNaN, kNegQuietNaN, 0x7FC0DEADU, 0xFF800001U}) {
++    rex::ppc::VRegister source{};
++    for (u32 lane = 0; lane < 4; ++lane) {
++      source.u32[lane] = input;
++    }
++    u8 saturated = 0;
++    // Format 1 is SHORT2, whose NaN field is 0x8000 -- the value -32768 that the pack's own range
++    // of -32767 to 32767 can never reach by saturation.
++    const u64 packed = rex::ppc::simd::detail::PackElements<1>(source, saturated);
++    CHECK((packed & 0xFFFFU) == 0x8000U);
++    CHECK(((packed >> 16) & 0xFFFFU) == 0x8000U);
++    // And the unpack's rule, which the code generator writes inline: a field at its minimum gives
++    // the quiet NaN.
++    const i16 field = static_cast<i16>(packed & 0xFFFFU);
++    const u32 unpacked = field == -32768 ? kQuietNaN : 0x40400000U + static_cast<u32>(field);
++    CHECK(unpacked == kQuietNaN);
++  }
++}
++
++REX_TEST_CASE("the pack's range stops short of its NaN field, so saturation never forges a NaN",
++              "[ppc]") {
++  // kShortRange is -32767 to 32767 while the NaN field is -32768: a value far out of range
++  // saturates to 32767 and never to the sentinel. Were it otherwise, every clipped coordinate
++  // would become a NaN on the next unpack.
++  const FlushToZero flush;
++  rex::ppc::VRegister source{};
++  for (u32 lane = 0; lane < 4; ++lane) {
++    source.f32[lane] = 3.0f - 1.0f;  // far below the 3.0 + k/4194304 form's low bound
++  }
++  u8 saturated = 0;
++  const u64 packed = rex::ppc::simd::detail::PackElements<1>(source, saturated);
++  CHECK(saturated == 1);
++  CHECK((packed & 0xFFFFU) != 0x8000U);
++  CHECK(static_cast<i16>(packed & 0xFFFFU) == -32767);
++}
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -165,6 +165,7 @@
+   base/thread_redirect_test.cpp
+   ppc/dot_product_test.cpp
+   ppc/estimate_test.cpp
++  ppc/vector_math_divergence_test.cpp
+   ppc/fpscr_flush_test.cpp
+   ppc/vscr_register_test.cpp
+   ppc/detour_test.cpp

@@ -1,6 +1,6 @@
 --- a/include/rex/gpu/physical_read.h
 +++ b/include/rex/gpu/physical_read.h
-@@ -0,0 +1,490 @@
+@@ -0,0 +1,539 @@
 +/**
 + * @file        include/rex/gpu/physical_read.h
 + *
@@ -183,22 +183,69 @@
 +  return out;
 +}
 +
-+/** The order-sensitive fingerprint of a run of words: FNV-1a over the native values. */
++/**
++ * The order-sensitive fingerprint of a run of words, and the independent witnesses a hash alone
++ * cannot give.
++ *
++ * FNV-1a over 64 bits collides. With a few thousand distinct runs the chance is of the order of
++ * 10^-13, which is small but is not a reason to present a match as a fact when the whole point of
++ * the instrument is to stop doing that. So three more quantities travel with the hash -- the word
++ * count, the first word and the last word -- and a second hash is accumulated with a different
++ * basis and a different multiplier. A false match then needs five quantities to agree at once,
++ * which is a different kind of claim from one hash agreeing.
++ *
++ * The witnesses are also what makes a match readable: a run's first word is the value a report
++ * prints, so it is the same number on both sides of the comparison.
++ */
 +class Fingerprint final {
 + public:
 +  constexpr void Add(u32 word) noexcept {
 +    hash_ ^= word;
 +    hash_ *= 0x100000001B3ULL;
++    // A second basis and a second multiplier, so the two hashes do not fail together.
++    second_ = (second_ ^ word) * 0x9E3779B97F4A7C15ULL;
++    second_ += word;
++    if (words_ == 0) {
++      first_word_ = word;
++    }
++    last_word_ = word;
 +    ++words_;
 +  }
 +  [[nodiscard]] constexpr u64 value() const noexcept { return hash_; }
++  [[nodiscard]] constexpr u64 second() const noexcept { return second_; }
 +  [[nodiscard]] constexpr u32 words() const noexcept { return words_; }
++  [[nodiscard]] constexpr u32 first_word() const noexcept { return first_word_; }
++  [[nodiscard]] constexpr u32 last_word() const noexcept { return last_word_; }
 +  [[nodiscard]] constexpr bool empty() const noexcept { return words_ == 0; }
 +
 + private:
 +  u64 hash_ = 0xCBF29CE484222325ULL;
++  u64 second_ = 0x84222325CBF29CE4ULL;
 +  u32 words_ = 0;
++  u32 first_word_ = 0;
++  u32 last_word_ = 0;
 +};
++
++/** Everything that must agree for a run to be the same run. */
++struct RunPrint final {
++  u64 hash = 0;
++  u64 second = 0;
++  u32 words = 0;
++  u32 first_word = 0;
++  u32 last_word = 0;
++
++  [[nodiscard]] constexpr bool operator==(const RunPrint& other) const noexcept {
++    return hash == other.hash && second == other.second && words == other.words &&
++           first_word == other.first_word && last_word == other.last_word;
++  }
++
++  [[nodiscard]] constexpr bool empty() const noexcept { return words == 0; }
++};
++
++[[nodiscard]] constexpr RunPrint PrintOf(const Fingerprint& print) noexcept {
++  return RunPrint{print.value(), print.second(), print.words(), print.first_word(),
++                  print.last_word()};
++}
 +
 +/**
 + * What the probe says about one shape's source: the fingerprint of the words it read and what they
@@ -209,8 +256,8 @@
 +  u32 registers = 0;     /**< The declared count, in registers. */
 +  u32 words_hashed = 0;  /**< May be fewer than `registers` when the read was clipped. */
 +  u32 source_address = 0;
-+  u64 before = 0;        /**< The fingerprint before the function ran. */
-+  u64 after = 0;         /**< And after it ran, so a copy that rewrites its source is visible. */
++  RunPrint before{};     /**< The run read before the function ran. */
++  RunPrint after{};      /**< And after it ran, so a copy that rewrites its source is visible. */
 +  bool clipped = false;        /**< The read stopped at the end of physical memory. */
 +  bool virtually_readable = false; /**< The same address through the virtual path. Reported, never assumed. */
 +  /**
@@ -256,7 +303,7 @@
 +  static constexpr u32 kNoSlot = ~0U;
 +
 +  struct Known final {
-+    u64 fingerprint = 0;
++    RunPrint print{};
 +    u32 words = 0;
 +    u64 times_published = 0;
 +    u64 times_matched = 0;
@@ -319,7 +366,7 @@
 +      shape.any_not_virtually_readable = true;
 +    }
 +    Remember(shape, claim.before, claim.words_hashed, claim.census_before, true, false);
-+    if (claim.after != claim.before) {
++    if (!(claim.after == claim.before)) {
 +      Remember(shape, claim.after, claim.words_hashed, claim.census_after, false, true);
 +    } else {
 +      // The same words: mark the one entry as both states rather than inventing a second.
@@ -328,7 +375,7 @@
 +  }
 +
 +  /** Whether this payload is a run of words the probe read from this shape's source. */
-+  [[nodiscard]] ClaimMatch Compare(u32 base_index, u32 registers, u64 fingerprint,
++  [[nodiscard]] ClaimMatch Compare(u32 base_index, u32 registers, const RunPrint& print,
 +                                   u32 words) noexcept {
 +    ++compared_;
 +    // The slot is opened on demand, so a payload consumed before the probe published anything for
@@ -346,7 +393,9 @@
 +      return ClaimMatch::kNoClaim;
 +    }
 +    for (Known& known : shape.known) {
-+      if (!known.live || known.fingerprint != fingerprint || known.words != words) {
++      // All five quantities, not the hash alone. A collision would have to carry the word count,
++      // the first word, the last word and a second hash with it.
++      if (!known.live || known.words != words || !(known.print == print)) {
 +        continue;
 +      }
 +      ++known.times_matched;
@@ -419,10 +468,10 @@
 +  }
 +
 + private:
-+  void Remember(Shape& shape, u64 fingerprint, u32 words, const WordCensus& census, bool before,
-+                bool after) noexcept {
++  void Remember(Shape& shape, const RunPrint& print, u32 words, const WordCensus& census,
++                bool before, bool after) noexcept {
 +    for (Known& known : shape.known) {
-+      if (known.live && known.fingerprint == fingerprint && known.words == words) {
++      if (known.live && known.words == words && known.print == print) {
 +        ++known.times_published;
 +        known.from_before = known.from_before || before;
 +        known.from_after = known.from_after || after;
@@ -434,7 +483,7 @@
 +      return;
 +    }
 +    Known& fresh = shape.known[shape.known_count++];
-+    fresh.fingerprint = fingerprint;
++    fresh.print = print;
 +    fresh.words = words;
 +    fresh.times_published = 1;
 +    fresh.times_matched = 0;
@@ -444,9 +493,9 @@
 +    fresh.census = census;
 +  }
 +
-+  void MarkAfter(Shape& shape, u64 fingerprint, u32 words) noexcept {
++  void MarkAfter(Shape& shape, const RunPrint& print, u32 words) noexcept {
 +    for (Known& known : shape.known) {
-+      if (known.live && known.fingerprint == fingerprint && known.words == words) {
++      if (known.live && known.words == words && known.print == print) {
 +        known.from_after = true;
 +        return;
 +      }
@@ -529,7 +578,7 @@
 +  static void Publish(const SourceClaim& claim);
 +
 +  /** Compares a payload against the claims for its shape. Called from the GPU thread. */
-+  [[nodiscard]] static ClaimMatch Compare(u32 base_index, u32 registers, u64 fingerprint,
++  [[nodiscard]] static ClaimMatch Compare(u32 base_index, u32 registers, const RunPrint& print,
 +                                          u32 words);
 +
 +  /** How many words a claim for this shape covers, so the caller hashes the same prefix. */
@@ -548,7 +597,7 @@
 +}  // namespace rex::gpu
 --- a/src/base/source_claim.cpp
 +++ b/src/base/source_claim.cpp
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,48 @@
 +/**
 + * @file        src/base/source_claim.cpp
 + *
@@ -576,9 +625,10 @@
 +  g_claims.Publish(claim);
 +}
 +
-+ClaimMatch SourceClaims::Compare(u32 base_index, u32 registers, u64 fingerprint, u32 words) {
++ClaimMatch SourceClaims::Compare(u32 base_index, u32 registers, const RunPrint& print,
++                                 u32 words) {
 +  const std::lock_guard<std::mutex> held(g_lock);
-+  return g_claims.Compare(base_index, registers, fingerprint, words);
++  return g_claims.Compare(base_index, registers, print, words);
 +}
 +
 +u32 SourceClaims::WordsNeeded(u32 base_index, u32 registers) {
@@ -608,7 +658,7 @@
            ring_buffer.cpp
 --- a/tests/unit/gpu/physical_read_test.cpp
 +++ b/tests/unit/gpu/physical_read_test.cpp
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,592 @@
 +/**
 + * @file        tests/unit/gpu/physical_read_test.cpp
 + *
@@ -631,6 +681,8 @@
 +using rex::gpu::ClaimMatch;
 +using rex::gpu::ClipPhysicalWords;
 +using rex::gpu::Fingerprint;
++using rex::gpu::PrintOf;
++using rex::gpu::RunPrint;
 +using rex::gpu::IsCanonicalQuietNaN;
 +using rex::gpu::kPhysicalMemoryBytes;
 +using rex::gpu::PhysicalRangeFits;
@@ -659,12 +711,23 @@
 +  return out;
 +}
 +
-+u64 FingerprintOf(std::initializer_list<u32> words) {
++rex::gpu::RunPrint FingerprintOf(std::initializer_list<u32> words) {
 +  Fingerprint print;
 +  for (u32 word : words) {
 +    print.Add(word);
 +  }
-+  return print.value();
++  return rex::gpu::PrintOf(print);
++}
++
++/** A print that is not any real run's, for the cases that only need something distinct. */
++rex::gpu::RunPrint Made(u64 hash, u32 words) {
++  rex::gpu::RunPrint print{};
++  print.hash = hash;
++  print.second = hash * 3 + 1;
++  print.words = words;
++  print.first_word = static_cast<u32>(hash);
++  print.last_word = static_cast<u32>(hash >> 32);
++  return print;
 +}
 +
 +}  // namespace
@@ -817,10 +880,10 @@
 +
 +REX_TEST_CASE("the fingerprint depends on the values and on their order", "[gpu]") {
 +  CHECK(FingerprintOf({1, 2, 3}) == FingerprintOf({1, 2, 3}));
-+  CHECK(FingerprintOf({1, 2, 3}) != FingerprintOf({3, 2, 1}));
-+  CHECK(FingerprintOf({1, 2, 3}) != FingerprintOf({1, 2, 4}));
++  CHECK_FALSE(FingerprintOf({1, 2, 3}) == FingerprintOf({3, 2, 1}));
++  CHECK_FALSE(FingerprintOf({1, 2, 3}) == FingerprintOf({1, 2, 4}));
 +  // A prefix is not the whole, so a shorter run cannot pass for a longer one.
-+  CHECK(FingerprintOf({1, 2, 3}) != FingerprintOf({1, 2}));
++  CHECK_FALSE(FingerprintOf({1, 2, 3}) == FingerprintOf({1, 2}));
 +  Fingerprint empty;
 +  CHECK(empty.empty());
 +  CHECK(empty.words() == 0U);
@@ -832,7 +895,8 @@
 +
 +namespace {
 +
-+SourceClaim Claim(u32 base, u32 regs, u32 words, u64 before, u64 after) {
++SourceClaim Claim(u32 base, u32 regs, u32 words, const RunPrint& before,
++                  const RunPrint& after) {
 +  SourceClaim claim{};
 +  claim.base_index = base;
 +  claim.registers = regs;
@@ -870,8 +934,8 @@
 +
 +REX_TEST_CASE("a payload that matches the source before the call is reported as such", "[gpu]") {
 +  SourceClaimTable table;
-+  const u64 before = FingerprintOf({kQuietNaN, kQuietNaN, kOne});
-+  const u64 after = FingerprintOf({kOne, kOne, kOne});
++  const RunPrint before = FingerprintOf({kQuietNaN, kQuietNaN, kOne});
++  const RunPrint after = FingerprintOf({kOne, kOne, kOne});
 +  table.Publish(Claim(0x4100, 3, 3, before, after));
 +  CHECK(table.Compare(0x4100, 3, before, 3) == ClaimMatch::kBefore);
 +  CHECK(table.Compare(0x4100, 3, after, 3) == ClaimMatch::kAfter);
@@ -880,31 +944,31 @@
 +
 +REX_TEST_CASE("a source the call did not change reports both", "[gpu]") {
 +  SourceClaimTable table;
-+  const u64 same = FingerprintOf({kQuietNaN, kQuietNaN});
++  const RunPrint same = FingerprintOf({kQuietNaN, kQuietNaN});
 +  table.Publish(Claim(0x4100, 2, 2, same, same));
 +  CHECK(table.Compare(0x4100, 2, same, 2) == ClaimMatch::kBoth);
 +}
 +
 +REX_TEST_CASE("a payload with no claim for its shape is not a mismatch", "[gpu]") {
 +  SourceClaimTable table;
-+  table.Publish(Claim(0x4100, 3, 3, 111, 222));
++  table.Publish(Claim(0x4100, 3, 3, Made(111, 3), Made(222, 3)));
 +  // A different shape entirely: nothing was published, so nothing is claimed either way.
-+  CHECK(table.Compare(0x4130, 560, 111, 560) == ClaimMatch::kNoClaim);
++  CHECK(table.Compare(0x4130, 560, Made(111, 560), 560) == ClaimMatch::kNoClaim);
 +  CHECK(table.no_claim() == 1U);
 +  CHECK(table.mismatched() == 0U);
 +}
 +
 +REX_TEST_CASE("a claim that exists and does not match is a mismatch, not a near miss", "[gpu]") {
 +  SourceClaimTable table;
-+  table.Publish(Claim(0x4100, 3, 3, 111, 222));
-+  CHECK(table.Compare(0x4100, 3, 333, 3) == ClaimMatch::kMismatch);
++  table.Publish(Claim(0x4100, 3, 3, Made(111, 3), Made(222, 3)));
++  CHECK(table.Compare(0x4100, 3, Made(333, 3), 3) == ClaimMatch::kMismatch);
 +  CHECK(table.mismatched() == 1U);
 +  CHECK(table.matched() == 0U);
 +}
 +
 +REX_TEST_CASE("a claim hashed over fewer words is only compared against that many", "[gpu]") {
 +  SourceClaimTable table;
-+  const u64 over_two = FingerprintOf({kQuietNaN, kQuietNaN});
++  const RunPrint over_two = FingerprintOf({kQuietNaN, kQuietNaN});
 +  // The source read was clipped to two words although the packet declares sixteen.
 +  table.Publish(Claim(0x4100, 16, 2, over_two, over_two));
 +  // A payload hashed over sixteen words cannot be compared with it.
@@ -917,8 +981,8 @@
 +REX_TEST_CASE("a payload matches whenever the probe ever read those words, not only recently",
 +              "[gpu]") {
 +  SourceClaimTable table;
-+  const u64 first = FingerprintOf({kQuietNaN, kQuietNaN});
-+  const u64 later = FingerprintOf({kOne, kOne});
++  const RunPrint first = FingerprintOf({kQuietNaN, kQuietNaN});
++  const RunPrint later = FingerprintOf({kOne, kOne});
 +  table.Publish(Claim(0x4100, 2, 2, first, first));
 +  // Thousands of later publications of other words must not push the first one out of reach: the
 +  // table is keyed by content, and this is the property the ring of recent claims did not have.
@@ -935,20 +999,20 @@
 +REX_TEST_CASE("the distinct fingerprints per shape have a bound and it is counted", "[gpu]") {
 +  SourceClaimTable table;
 +  for (u32 i = 0; i < SourceClaimTable::kFingerprintsPerShape; ++i) {
-+    table.Publish(Claim(0x4100, 2, 2, 1000 + i, 1000 + i));
++    table.Publish(Claim(0x4100, 2, 2, Made(1000 + i, 2), Made(1000 + i, 2)));
 +  }
 +  CHECK(table.shape(0).known_count == SourceClaimTable::kFingerprintsPerShape);
 +  CHECK(table.shape(0).fingerprints_past_the_bound == 0U);
-+  table.Publish(Claim(0x4100, 2, 2, 9999, 9999));
++  table.Publish(Claim(0x4100, 2, 2, Made(9999, 2), Made(9999, 2)));
 +  CHECK(table.shape(0).fingerprints_past_the_bound == 1U);
 +  // And the one past the bound is honestly a mismatch rather than a silent pass.
-+  CHECK(table.Compare(0x4100, 2, 9999, 2) == ClaimMatch::kMismatch);
++  CHECK(table.Compare(0x4100, 2, Made(9999, 2), 2) == ClaimMatch::kMismatch);
 +}
 +
 +REX_TEST_CASE("a source the call rewrote is remembered in both states", "[gpu]") {
 +  SourceClaimTable table;
-+  const u64 before = FingerprintOf({kQuietNaN, kQuietNaN});
-+  const u64 after = FingerprintOf({kOne, kOne});
++  const RunPrint before = FingerprintOf({kQuietNaN, kQuietNaN});
++  const RunPrint after = FingerprintOf({kOne, kOne});
 +  table.Publish(Claim(0x4100, 2, 2, before, after));
 +  CHECK(table.shape(0).known_count == 2U);
 +  CHECK(table.Compare(0x4100, 2, before, 2) == ClaimMatch::kBefore);
@@ -958,7 +1022,7 @@
 +REX_TEST_CASE("the virtual readability of the source is recorded on both sides of the question",
 +              "[gpu]") {
 +  SourceClaimTable table;
-+  SourceClaim readable = Claim(0x4100, 2, 2, 11, 11);
++  SourceClaim readable = Claim(0x4100, 2, 2, Made(11, 2), Made(11, 2));
 +  readable.virtually_readable = true;
 +  readable.source_address = 0xC0001000U;
 +  table.Publish(readable);
@@ -966,7 +1030,7 @@
 +  CHECK_FALSE(table.shape(0).any_not_virtually_readable);
 +  CHECK(table.shape(0).first_source_address == 0xC0001000U);
 +  // An accessible physical address is not a valid allocation, so the two answers are kept apart.
-+  SourceClaim not_readable = Claim(0x4100, 2, 2, 22, 22);
++  SourceClaim not_readable = Claim(0x4100, 2, 2, Made(22, 2), Made(22, 2));
 +  not_readable.virtually_readable = false;
 +  table.Publish(not_readable);
 +  CHECK(table.shape(0).any_virtually_readable);
@@ -975,7 +1039,7 @@
 +
 +REX_TEST_CASE("a clipped read is flagged on its shape", "[gpu]") {
 +  SourceClaimTable table;
-+  SourceClaim clipped = Claim(0x4100, 16, 2, 11, 11);
++  SourceClaim clipped = Claim(0x4100, 16, 2, Made(11, 2), Made(11, 2));
 +  clipped.clipped = true;
 +  table.Publish(clipped);
 +  CHECK(table.shape(0).any_clipped);
@@ -986,20 +1050,20 @@
 +              "[gpu]") {
 +  SourceClaimTable table;
 +  for (u32 i = 0; i < SourceClaimTable::kShapes; ++i) {
-+    table.Publish(Claim(0x4000 + i, 4, 4, i, i));
++    table.Publish(Claim(0x4000 + i, 4, 4, Made(i, 4), Made(i, 4)));
 +  }
 +  CHECK(table.shapes() == SourceClaimTable::kShapes);
 +  CHECK(table.shapes_past_the_bound() == 0U);
-+  table.Publish(Claim(0x5000, 4, 4, 1, 1));
++  table.Publish(Claim(0x5000, 4, 4, Made(1, 4), Made(1, 4)));
 +  CHECK(table.shapes_past_the_bound() == 1U);
 +  CHECK(table.published() == SourceClaimTable::kShapes + 1U);
 +}
 +
 +REX_TEST_CASE("the same base with a different count is a different shape", "[gpu]") {
 +  SourceClaimTable table;
-+  table.Publish(Claim(0x4100, 4, 4, 111, 111));
-+  CHECK(table.Compare(0x4100, 8, 111, 4) == ClaimMatch::kNoClaim);
-+  CHECK(table.Compare(0x4100, 4, 111, 4) == ClaimMatch::kBoth);
++  table.Publish(Claim(0x4100, 4, 4, Made(111, 4), Made(111, 4)));
++  CHECK(table.Compare(0x4100, 8, Made(111, 4), 4) == ClaimMatch::kNoClaim);
++  CHECK(table.Compare(0x4100, 4, Made(111, 4), 4) == ClaimMatch::kBoth);
 +}
 +
 +// ---------------------------------------------------------------------------------------------
@@ -1009,8 +1073,8 @@
 +REX_TEST_CASE("each fingerprint carries the census of its own words, not the other state's",
 +              "[gpu]") {
 +  SourceClaimTable table;
-+  const u64 before = FingerprintOf({kQuietNaN, kQuietNaN, kQuietNaN});
-+  const u64 after = FingerprintOf({kOne, 0x40000000U, 0x40400000U});
++  const RunPrint before = FingerprintOf({kQuietNaN, kQuietNaN, kQuietNaN});
++  const RunPrint after = FingerprintOf({kOne, 0x40000000U, 0x40400000U});
 +  SourceClaim claim = Claim(0x4100, 3, 3, before, after);
 +  claim.census_before = Uniform(3, kQuietNaN);
 +  claim.census_after = Varied(3, 3, kOne);
@@ -1024,9 +1088,9 @@
 +    if (!known.live) {
 +      continue;
 +    }
-+    if (known.fingerprint == before) {
++    if (known.print == before) {
 +      before_run = &known;
-+    } else if (known.fingerprint == after) {
++    } else if (known.print == after) {
 +      after_run = &known;
 +    }
 +  }
@@ -1045,7 +1109,7 @@
 +
 +REX_TEST_CASE("a match on a uniform run is content agreement, not a causal attribution", "[gpu]") {
 +  SourceClaimTable table;
-+  const u64 uniform = FingerprintOf({kQuietNaN, kQuietNaN, kQuietNaN, kQuietNaN});
++  const RunPrint uniform = FingerprintOf({kQuietNaN, kQuietNaN, kQuietNaN, kQuietNaN});
 +  SourceClaim claim = Claim(0x4100, 4, 4, uniform, uniform);
 +  claim.census_before = Uniform(4, kQuietNaN);
 +  claim.census_after = claim.census_before;
@@ -1061,7 +1125,7 @@
 +
 +REX_TEST_CASE("a match on a varied run does discriminate between buffers", "[gpu]") {
 +  SourceClaimTable table;
-+  const u64 varied = FingerprintOf({kOne, kQuietNaN, 0x40000000U, kNegQuietNaN});
++  const RunPrint varied = FingerprintOf({kOne, kQuietNaN, 0x40000000U, kNegQuietNaN});
 +  SourceClaim claim = Claim(0x4100, 4, 4, varied, varied);
 +  claim.census_before = Varied(4, 4, kOne);
 +  claim.census_after = claim.census_before;
@@ -1077,8 +1141,8 @@
 +              "[gpu]") {
 +  SourceClaimTable table;
 +  // The GPU consumes two packets of this shape before the probe has published anything.
-+  CHECK(table.Compare(0x4130, 560, 111, 560) == ClaimMatch::kNoClaim);
-+  CHECK(table.Compare(0x4130, 560, 222, 560) == ClaimMatch::kNoClaim);
++  CHECK(table.Compare(0x4130, 560, Made(111, 560), 560) == ClaimMatch::kNoClaim);
++  CHECK(table.Compare(0x4130, 560, Made(222, 560), 560) == ClaimMatch::kNoClaim);
 +  // The shape exists now, with no claims and two comparisons recorded against it.
 +  REQUIRE(table.shapes() == 1U);
 +  CHECK(table.shape(0).base_index == 0x4130U);
@@ -1088,20 +1152,20 @@
 +  CHECK(table.mismatched() == 0U);  // not a mismatch: nothing was claimed to mismatch
 +
 +  // A claim arriving later does not erase the record of what preceded it.
-+  table.Publish(Claim(0x4130, 560, 560, 111, 111));
++  table.Publish(Claim(0x4130, 560, 560, Made(111, 560), Made(111, 560)));
 +  CHECK(table.compared_before_any_claim() == 2U);
-+  CHECK(table.Compare(0x4130, 560, 111, 560) == ClaimMatch::kBoth);
++  CHECK(table.Compare(0x4130, 560, Made(111, 560), 560) == ClaimMatch::kBoth);
 +  CHECK(table.shape(0).compared_with_no_claims == 2U);
 +}
 +
 +REX_TEST_CASE("a comparison made when the shape table is full is counted apart", "[gpu]") {
 +  SourceClaimTable table;
 +  for (u32 i = 0; i < SourceClaimTable::kShapes; ++i) {
-+    table.Publish(Claim(0x4000 + i, 4, 4, i + 1, i + 1));
++    table.Publish(Claim(0x4000 + i, 4, 4, Made(i + 1, 4), Made(i + 1, 4)));
 +  }
 +  CHECK(table.shapes() == SourceClaimTable::kShapes);
 +  // No slot can be opened for this one, so the comparison is not evidence about anything.
-+  CHECK(table.Compare(0x5000, 4, 777, 4) == ClaimMatch::kNoClaim);
++  CHECK(table.Compare(0x5000, 4, Made(777, 4), 4) == ClaimMatch::kNoClaim);
 +  CHECK(table.compared_without_a_slot() == 1U);
 +  CHECK(table.compared_before_any_claim() == 0U);
 +}
@@ -1110,17 +1174,82 @@
 +  SourceClaimTable table;
 +  // Fill one shape's runs past the bound.
 +  for (u32 i = 0; i < SourceClaimTable::kFingerprintsPerShape + 5U; ++i) {
-+    table.Publish(Claim(0x4100, 4, 4, 1000 + i, 1000 + i));
++    table.Publish(Claim(0x4100, 4, 4, Made(1000 + i, 4), Made(1000 + i, 4)));
 +  }
 +  CHECK(table.fingerprints_past_the_bound() == 5U);
 +  // And the shape table itself.
 +  for (u32 i = 1; i < SourceClaimTable::kShapes; ++i) {
-+    table.Publish(Claim(0x4200 + i, 4, 4, i, i));
++    table.Publish(Claim(0x4200 + i, 4, 4, Made(i, 4), Made(i, 4)));
 +  }
 +  CHECK(table.shapes() == SourceClaimTable::kShapes);
-+  table.Publish(Claim(0x6000, 4, 4, 1, 1));
++  table.Publish(Claim(0x6000, 4, 4, Made(1, 4), Made(1, 4)));
 +  CHECK(table.shapes_past_the_bound() == 1U);
 +  CHECK(table.fingerprints_past_the_bound() == 5U);
++}
++
++REX_TEST_CASE("a hash collision is caught by the witnesses that travel with it", "[gpu]") {
++  SourceClaimTable table;
++  const RunPrint real = FingerprintOf({kOne, kQuietNaN, 0x40000000U});
++  SourceClaim claim = Claim(0x4100, 3, 3, real, real);
++  claim.census_before = Varied(3, 3, kOne);
++  claim.census_after = claim.census_before;
++  table.Publish(claim);
++
++  // The genuine run matches.
++  CHECK(table.Compare(0x4100, 3, real, 3) == ClaimMatch::kBoth);
++
++  // Now the case a single hash could not survive: a different run whose first hash happens to
++  // equal the real one. Four other quantities disagree, so it is a mismatch.
++  RunPrint forged = real;
++  forged.second ^= 1ULL;
++  CHECK_FALSE(forged == real);
++  CHECK(table.Compare(0x4100, 3, forged, 3) == ClaimMatch::kMismatch);
++
++  RunPrint wrong_first = real;
++  wrong_first.first_word ^= 1U;
++  CHECK(table.Compare(0x4100, 3, wrong_first, 3) == ClaimMatch::kMismatch);
++
++  RunPrint wrong_last = real;
++  wrong_last.last_word ^= 1U;
++  CHECK(table.Compare(0x4100, 3, wrong_last, 3) == ClaimMatch::kMismatch);
++
++  RunPrint wrong_count = real;
++  wrong_count.words = 2;
++  CHECK(table.Compare(0x4100, 3, wrong_count, 2) == ClaimMatch::kMismatch);
++}
++
++REX_TEST_CASE("the two hashes of a run do not move together", "[gpu]") {
++  // Flipping one word must change both hashes, so one basis failing does not take the other with
++  // it. Checked over a run long enough to exercise the multiply chain.
++  Fingerprint a;
++  Fingerprint b;
++  for (u32 i = 0; i < 64; ++i) {
++    a.Add(0x3F800000U + i);
++    b.Add(0x3F800000U + i + (i == 31 ? 1U : 0U));
++  }
++  CHECK(a.value() != b.value());
++  CHECK(a.second() != b.second());
++  CHECK(a.words() == b.words());
++  CHECK(a.first_word() == b.first_word());
++  CHECK(a.last_word() == b.last_word());
++  // The two hashes differ from each other as well, so they are not one quantity under two names.
++  CHECK(a.value() != a.second());
++}
++
++REX_TEST_CASE("the witnesses are the values a report prints", "[gpu]") {
++  Fingerprint print;
++  print.Add(kNegQuietNaN);
++  print.Add(kOne);
++  print.Add(kQuietNaN);
++  CHECK(print.first_word() == kNegQuietNaN);
++  CHECK(print.last_word() == kQuietNaN);
++  CHECK(print.words() == 3U);
++  const RunPrint run = PrintOf(print);
++  CHECK(run.first_word == kNegQuietNaN);
++  CHECK(run.last_word == kQuietNaN);
++  CHECK(run.words == 3U);
++  CHECK_FALSE(run.empty());
++  CHECK(RunPrint{}.empty());
 +}
 --- a/tests/unit/CMakeLists.txt
 +++ b/tests/unit/CMakeLists.txt

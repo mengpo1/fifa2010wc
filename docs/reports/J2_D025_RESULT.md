@@ -5344,3 +5344,330 @@ Ce que la mesure n'établira pas : l'origine des valeurs. Même des tampons sour
 remplis de NaN canonique laisseraient ouvertes les quatre lectures du §65.2 — initialisation
 volontaire, propagation, réutilisation de données contaminées, erreur de recompilation. L'étape
 suivante, conditionnelle et bornée, est d'identifier les écritures **vers** ces tampons.
+
+## 67. Le mode `vector_math = fast` crée des NaN que la console n'avait pas — mesuré
+
+Mandat J4-20, point C. Investigation statique et tests synthétiques, **aucune exécution du titre**.
+
+### 67.1 Ce que le générateur de code offre, et ce que cette génération a pris
+
+`src/codegen/config.h` déclare neuf instructions à deux émissions possibles :
+
+```cpp
+enum class VectorMath : u8 {
+  kFast,  /**< Host SSE arithmetic, rounding and denormal results differ from the guest. */
+  kExact, /**< Bit exact guest results. */
+};
+```
+
+Les neuf sont exactement la liste du mandat : `vmaddfp` (fusionnée), `vnmsubfp`, `vmsum3fp128` et
+`vmsum4fp128` (produits scalaires), `vrefp` (division), `vrsqrtefp` (normalisation), `vexptefp`,
+`fres`, `frsqrte`. **Le défaut est `kFast` pour les neuf.**
+
+Et le code invité généré contient, compté :
+
+| Émission | Occurrences | Ce que c'est |
+|---|---|---|
+| `simde_mm_dp_ps` masque `0xEF` | **3 070** | `vmsum3fp128`, mode rapide |
+| `simde_mm_dp_ps` masque `0xFF` | **925** | `vmsum4fp128`, mode rapide |
+| `simde_mm_div_ps(1, simde_mm_sqrt_ps(..))` | **2 960** | `vrsqrtefp`, mode rapide |
+| `simde_mm_div_ps(1, ..)` | 1 683 | `vrefp`, mode rapide |
+| `DotProduct3`, `DotProduct4`, `MultiplyAdd`, `ReciprocalSqrtEstimate` | **0** | mode exact |
+
+Vérifié dans le générateur : `dp_ps` n'est émis qu'aux lignes 190 et 208 de
+`builder/vector.cpp` — les deux chemins rapides des `vmsum` — et `div_ps(1, sqrt_ps(..))` qu'à la
+ligne 141, le chemin rapide de `vrsqrtefp`. Les comptes ne sont donc pas ambigus.
+
+**Pas une seule instruction n'est émise en mode exact.**
+
+### 67.2 La divergence qui crée un NaN, isolée et mesurée
+
+Huit millions d'essais déterministes. La **seule** différence entre les deux côtés est l'émission du
+produit scalaire ; la soustraction qui suit est identique. La forme est celle d'une renormalisation
+ou d'une reconstruction de quaternion : `1 - produit_scalaire(v, v)` sur un vecteur unitaire.
+
+| | `vmsum3fp128` | `vmsum4fp128` |
+|---|---|---|
+| soustractions qui diffèrent | 3 440 766 | 3 791 843 |
+| négatif **des deux côtés** (un NaN de toute façon) | 114 | 709 375 |
+| **négatif du côté rapide seulement** | **209** (1 sur 38 277) | **1 136 006** (1 sur 7) |
+| négatif du côté Xenon seulement | **0** | 676 |
+
+Le premier cas rencontré, en entier :
+
+```
+v        = -0.000128026295  -0.0357716717  -0.999360025
+1 - rapide = b4000000  (-1.1920929e-07)
+1 - exact  = 00000000  (0)
+racine du premier -> ffc00000      racine du second -> 00000000
+```
+
+**`0xFFC00000` est l'une des deux seules valeurs que le §65 a trouvées dans les tampons de
+constantes.** L'autre est `0x7FC00000`.
+
+Le taux de 1 sur 7 pour `vmsum4fp128` porte sur cette famille d'entrées synthétiques et ne se
+généralise pas. Celui de `vmsum3fp128`, 1 sur 38 277, est le chiffre prudent.
+
+### 67.3 Le signe du NaN : la seconde divergence, mesurée
+
+Mot de contrôle de l'hôte réglé comme le code généré le règle (rinçage à zéro, VSCR NJ = 1) :
+
+| Entrée de `vrsqrtefp` | rapide | exact (Xenon) |
+|---|---|---|
+| `-1.0f` | `ffc00000` | `7fc00000` |
+| `-1e-20` | `ffc00000` | `7fc00000` |
+| plus petit négatif normal | `ffc00000` | `7fc00000` |
+| `-inf` | `ffc00000` | `7fc00000` |
+
+Quatre entrées sur quatorze diffèrent **par le seul bit de signe**. Et les valeurs mesurées sur
+l'hôte pour toute opération arithmétique invalide — `0/0`, `sqrt(-1)`, `inf-inf`, `inf*0`,
+`log(-1)` — sont **toutes** `0xFFC00000`, alors que le QNaN par défaut du PowerPC est `0x7FC00000`.
+
+**Rectification d'un premier jet.** Mon premier test rapportait aussi des divergences sur les
+dénormaux. C'était une faute de ma part : le code généré émet
+`ctx.fpscr.SetFlushMode(ctx.vscr.nj)` avant chaque instruction vectorielle, et mon test ne réglait
+pas le mot de contrôle de l'hôte. Avec le réglage correct, **ces divergences disparaissent**.
+
+### 67.4 Le canal qui canonise, lu dans le code du SDK
+
+`PackInteger`, dans `include/rex/ppc/vmx.h` :
+
+```cpp
+if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {   // un NaN, quel que soit son signe
+  return lane.nan_field;                     // 0x8000, 0x200 ou 0x80000
+}
+```
+
+et `vupkd3d128` rend `0x7FC00000` pour un champ à son minimum. Donc **tout NaN qui traverse un
+aller-retour `vpkd3d128`/`vupkd3d128` ressort exactement en `0x7FC00000`**, ayant perdu son signe
+et sa charge utile. Ce n'est pas une divergence : c'est le matériel Xenon, fidèlement reproduit, et
+les plages d'empaquetage (`kShortRange = {-32767, 32767}`) montrent que le sentinelle `-32768` est
+réservée au NaN et jamais atteinte par saturation.
+
+Et une négation ou une multiplication par un négatif échange les deux signes — mesuré.
+
+### 67.5 Ce que cela explique, et ce que cela n'explique pas
+
+**Les deux valeurs, et leur exclusivité, sont expliquées** sans aucune hypothèse sur ce que les
+données signifient :
+
+- `0xFFC00000` : ce que l'hôte produit pour une opération invalide, et ce que `vrsqrtefp` rapide
+  rend pour un négatif.
+- `0x7FC00000` : ce que le Xenon aurait rendu, ce qu'un aller-retour d'empaquetage canonise, et ce
+  qu'une négation de `0xFFC00000` donne.
+
+**Et un argument de cohérence, qui n'est pas une mesure** : un taux de 1 sur 38 000 ne peut pas à
+lui seul rendre 100,000 % d'une bande non numérique. Mais un NaN se **propage** : un seul mauvais
+produit scalaire contamine toute une matrice, et des matrices chaînées contaminent toute la suite.
+La bande c96–c191 entièrement non numérique est compatible avec cela. Compatible n'est pas démontré.
+
+**Ce qui n'est pas démontré, et il faut le dire net :**
+
+1. Qu'un seul des 3 995 `vmsum*fp128` ou des 2 960 `vrsqrtefp` se trouve dans le chemin qui remplit
+   les constantes c64–c223. C'est le maillon manquant, et aucune analyse statique ne l'établira
+   seule : il faut la mesure.
+2. Que les NaN mesurés viennent de là plutôt que des trois autres origines du §65.2.
+3. Que corriger le mode ferait apparaître les joueurs.
+
+### 67.6 Deux résultats négatifs, à conserver
+
+- **Les opérations fusionnées ne retournent pas de signe sur la forme `1 - x*x`.** Douze millions
+  six cent mille flottants balayés dans `[0.5, 1.5)` : 6 800 356 résultats diffèrent entre `vmaddfp`
+  et `vnmsubfp` rapides et exacts, et **aucun** ne diffère de signe. La raison est connue : pour
+  `x²` dans `[0.5, 2]` la soustraction `1 - fl(x²)` est exacte, donc la double arrondi ne peut pas
+  franchir zéro. La divergence des opérations fusionnées n'est **pas** le mécanisme.
+- **`0x7FC00000` n'apparaît nulle part comme immédiat** dans le code invité généré. L'hypothèse
+  d'une initialisation volontaire écrite en dur dans le code n'est pas soutenue — ce qui ne dit rien
+  d'une initialisation par des données.
+
+### 67.7 L'arbitrage que cela demande
+
+Le mandat J4-20 interdit explicitement l'activation de `vector_math = exact` pour une nouvelle
+génération. Je ne l'ai donc pas faite et je ne la prépare pas. Mais c'est désormais l'arbitrage
+le plus chargé de conséquences du dossier, et il appartient au porteur.
+
+## 68. Les quatre protocoles du prochain essai, et l'inventaire des instruments
+
+Mandat J4-20, points D et E. Écrits avant l'essai, pour que le résultat ne choisisse pas sa propre
+interprétation.
+
+### 68.1 Le coût des instruments, mesuré
+
+Aux débits que l'essai du §65 a mesurés — 16 808 enregistrements de descripteur par seconde de 16 à
+64 registres, environ 39 000 paquets de type 0 par seconde portant 3 628 426 mots — et avec le code
+tel qu'il est compilé :
+
+| Travail | Débit | Coût par seconde de charge |
+|---|---|---|
+| sonde : lectures des sources (avant et après) | 33 616 lectures de 32 mots | 1,734 ms |
+| sonde : publications sous le verrou | 16 808 | 0,270 ms |
+| processeur : empreinte des charges utiles | 3 628 426 mots | 3,631 ms |
+| processeur : comparaisons contre une table pleine | 39 000 | 0,750 ms |
+
+**6,385 ms par seconde, soit 0,64 %**, et réparti sur deux fils : 2,0 ms du côté du titre, 4,4 ms du
+côté GPU. À dix images par seconde, c'est en dessous du bruit. Ce n'est pas une estimation : c'est
+le même code, appelé au même débit, chronométré.
+
+### 68.2 Protocole 1 — tampons sources contaminés **et** correspondance démontrée
+
+La correspondance est démontrée quand `matched_discriminating` est non nul : la concordance porte
+sur une suite de mots contenant plus d'une valeur distincte. Une concordance sur un bloc uniforme ne
+compte pas, le §64.3 l'ayant établi.
+
+Alors : les NaN sont déjà dans le tampon avant l'émission, et `sub_827399C0` les transporte.
+
+**Investigation suivante** : identifier les écritures vers ce tampon. Le pointeur source est
+`*(objet + 32)` ou `*(objet + 24)`, lu dans les trois sites d'appel (§69.1). Instrument : une
+surveillance **bornée** des écritures sur les pages de ce seul tampon, par
+`IPhysicalWriteListener::OnPhysicalWrite`, armée uniquement sur les adresses que la mesure aura
+nommées — jamais sur la mémoire entière.
+
+**Coût** : une faute de page par page écrite et par réarmement. Inconnu avant mesure, donc à borner
+par un compteur et un désarmement automatique au-delà d'un seuil.
+
+**Condition de validation** : la première écriture d'un motif invalide dans le tampon est attribuée
+à un site invité, et ce site est lisible dans le code généré.
+
+### 68.3 Protocole 2 — tampons sources **valides** mais paquets contaminés
+
+Les tampons ne contiennent que des nombres, et les paquets émis contiennent des NaN. La
+contamination naît alors **entre** la lecture du tampon et l'écriture du paquet, donc dans
+`sub_827399C0` lui-même ou dans le chemin GPU.
+
+**Investigation suivante** : comparer mot à mot, et non par empreinte, sur un seul descripteur et
+une seule occurrence — la première divergence donne la position exacte. Puis relire le corps de
+`sub_827399C0` sur cette position.
+
+**Coût** : négligeable, un seul enregistrement suivi.
+
+**Condition de validation** : l'indice du premier mot qui diffère est stable d'une occurrence à
+l'autre.
+
+### 68.4 Protocole 3 — aucune correspondance malgré une couverture suffisante
+
+La couverture est suffisante quand `sources: ... calls` et `measured` sont égaux, que
+`compared_before_any_claim` est petit devant `compared`, et que `fingerprints_past_the_bound` et
+`shapes_past_the_bound` sont nuls. **Si l'un de ces trois compteurs n'est pas nul, ce protocole ne
+s'applique pas** — c'est le protocole 4.
+
+Alors : `sub_827399C0` n'alimente pas les paquets contaminés, et il faut le dire. Le §65.5 avait
+déjà retiré au §63 le droit de conclure dans l'autre sens.
+
+**Investigation suivante** : le candidat restant est `sub_8273AB70` (§64.5), dont les sept sites
+directs emploient des immédiats qui ne produisent pas c64 — donc, soit un huitième chemin, soit un
+appel indirect, soit un émetteur que les trois recherches statiques ont manqué. L'instrument qui
+tranche est l'adresse invitée du paquet, déjà en place et déjà exacte (§65.1) : il suffit de la
+joindre à l'allocateur **réel** du flux, que le §65.1 a montré n'être pas `sub_827337C8`.
+
+**Coût** : une nouvelle recherche d'allocateur, comparable à la nuit de J4-17.
+
+**Condition de validation** : un réservataire dont les plages couvrent les adresses des paquets
+contaminés, avec la couverture et l'ambiguïté rapportées comme au §64.3.
+
+### 68.5 Protocole 4 — mesures insuffisantes ou saturées
+
+Déclenché par `shapes_past_the_bound > 0`, `fingerprints_past_the_bound > 0`,
+`compared_before_any_claim` comparable à `compared`, ou `calls != measured`.
+
+**Rien n'est conclu.** Ni dans un sens ni dans l'autre : votre sixième contrôle l'exige et le §65.1
+montre ce que coûte de l'oublier.
+
+**Investigation suivante** : relever les bornes atteintes, augmenter **celles-là seulement**, et
+relancer. Les bornes sont `kShapes = 64` et `kFingerprintsPerShape = 24`, tous deux des tableaux
+fixes ; les porter à 128 et 64 coûte 4 fois la mémoire de la table, qui est aujourd'hui de l'ordre
+de quelques dizaines de kilo-octets.
+
+**Condition de validation** : les quatre compteurs de saturation à zéro sur un essai complet.
+
+### 68.6 Inventaire des instruments encore actifs
+
+| Instrument | Patch | État | Coût | Décision proposée |
+|---|---|---|---|---|
+| recensement des écritures de constantes par région | 0029–0034 | **actif, porteur** | un test de forme par mot | conserver : c'est la source du §65.2 |
+| formes des paquets de type 0 et position des non-nombres | 0039, 0040 | **actif, porteur** | une table par paquet | conserver : c'est la source du §65.3 |
+| route B au recouvrement Vulkan | 0037 | **actif** | un compteur par appel | conserver : c'est ce qui a répondu au §65.5 |
+| marche des descripteurs | 0044–0046 | **actif, porteur** | un parcours par appel | conserver |
+| journal des réservations | 0047, 0048 | **actif, sans résultat** | 0,8 ms/s | **désactiver** : le §65.1 a montré que la fonction instrumentée n'est pas l'allocateur du flux. Conserver le code et les tests, ne plus publier |
+| lecture physique et comparaison de contenu | 0049, 0050 | **actif, à l'essai** | 6,4 ms/s | conserver : c'est l'instrument du prochain essai |
+| pilote privé O-3 | 0041–0043 | **inactif** par retrait des clés | nul quand désactivé | conserver tel quel, perfectionnement reporté |
+| sondes de la chaîne de chargement | passes 1 à 8 | **actives** | faible | conserver : les jalons y renvoient |
+
+**Désactivation sélective proposée, et rien de plus** : ne plus appeler
+`EmitterJoin::NoteReservation` depuis la sonde ni `EmitterJoin::Attribute` depuis le processeur,
+en gardant le journal, ses vingt cas et le rapport. Cela rend 0,8 ms par seconde et supprime
+2,6 millions de prises de verrou par essai, sans perdre une capacité : si le vrai allocateur est
+trouvé, deux lignes le réarment.
+
+Aucun jalon n'est touché. Aucun instrument n'est supprimé. Aucune refonte.
+
+## 69. En amont de `sub_827399C0` : la chaîne d'appel et la provenance des pointeurs
+
+Mandat J4-20, point B. Lecture du code généré existant, aucune exécution.
+
+### 69.1 La chaîne, complète et sans embranchement
+
+```
+sub_82733D58 ─┐
+sub_82734238 ─┼─> sub_82739C48 ──> sub_827399C0 ──> le paquet de type 0
+sub_82734628 ─┘      (1 400 lignes)     (191 lignes)
+```
+
+`sub_827399C0` a **un seul appelant direct**, `sub_82739C48`, depuis trois sites, et **aucun appel
+indirect** : les seules autres occurrences de son adresse sont son enregistrement dans la table de
+fonctions. C'est une chaîne étroite, ce qui est une bonne nouvelle pour la suite.
+
+### 69.2 La provenance des pointeurs, lue aux trois sites
+
+| Site | table (`r4`) | base source (`r5`) |
+|---|---|---|
+| `0x82739E1C` | `r29 + 40` | `*(r29 + 24)` |
+| `0x8273A068` | `r30 + 872` | `*(r30 + 32)` |
+| `0x8273A174` | `r30 + 872` | `*(r30 + 32)` |
+
+La base source est donc un **champ pointeur de l'objet**, et non une allocation locale. Deux
+dispositions d'objet apparaissent : l'une avec la table à `+40` et le pointeur à `+24`, l'autre avec
+la table à `+872` et le pointeur à `+32`.
+
+Pour la seconde, `+872` voisine `+876`, que `sub_82739870` lit comme la taille de la mémoire
+d'instructions avant de l'émettre en `PM4_IM_LOAD_IMMEDIATE` (§65.1). La lecture cohérente est donc
+que cet objet est un **shader** : `+32` le pointeur de ses valeurs de constantes, `+872` sa table de
+descripteurs d'envoi, `+876` la taille de ses instructions. C'est une lecture, pas une
+démonstration.
+
+### 69.3 Ce module ne calcule pas
+
+Les vingt-huit fonctions définies entre `0x82739000` et `0x8273B000` forment le module d'état GPU.
+Comptées, les opérations flottantes ou vectorielles qu'elles contiennent :
+
+| Fonction | lignes | opérations flottantes ou vectorielles |
+|---|---|---|
+| `sub_82739C48` | 1 400 | **0** |
+| `sub_827399C0` | 191 | **0** |
+| `sub_8273AB70` | 125 | **0** |
+| `sub_82739870` | 158 | **0** |
+| `sub_8273A760` | 174 | 20 |
+| `sub_8273A890` | 69 | 7 |
+| les vingt-deux autres | — | **0** |
+
+**Le module transporte, il ne calcule pas.** Les 1 400 lignes de `sub_82739C48` ne contiennent pas
+une seule opération flottante. Le producteur des valeurs est donc ailleurs, et il n'est pas atteint
+par cette chaîne d'appel — ce qui ferme une direction de recherche et en ouvre une autre : le
+producteur écrit dans le tampon que `*(objet + 32)` désigne, et c'est cette écriture qu'il faut
+attraper (protocole 1, §68.2).
+
+### 69.4 Les autres réservataires, pour mémoire
+
+L'essai du §65 a nommé les cinq sites qui réservent de la place dans le flux de commandes, et aucun
+n'est dans cette chaîne :
+
+| Réservataire | Appels en 306 s | Taille | Ce que c'est |
+|---|---|---|---|
+| `0x827398bc` (`sub_82739870`) | 2 565 793 | 38 à 197 dwords | `PM4_INVALIDATE_STATE` puis `PM4_IM_LOAD_IMMEDIATE` : un shader par dessin |
+| `0x8272f604` (`sub_8272F398`) | 15 702 | 64 dwords | — |
+| `0x8273beac` (`sub_8273BE90`) | 11 279 | 70 dwords | — |
+| `0x8273f75c` (`sub_8273F640`) | 1 | 220 dwords | — |
+| `0x82734eec` (`sub_82734EC8`) | 1 | 2 309 dwords | — |
+
+`0x82739A38`, l'intérieur de `sub_827399C0`, **n'apparaît pas** : cet émetteur ne réserve pas par
+`sub_827337C8`. C'est une donnée pour le protocole 3 et une limite du journal des réservations, déjà
+consignée au §68.6.
