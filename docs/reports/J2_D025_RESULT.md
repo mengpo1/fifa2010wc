@@ -5072,3 +5072,147 @@ le **dernier dword écrit**, pas le premier libre. L'en-tête d'un paquet se tro
 `réservation + 4`, et la position relevée pour un paquet seul dans sa réservation vaut 1 et non 0.
 C'est consigné ici pour que la lecture du rapport ne prenne pas cette unité pour un empilement de
 plusieurs paquets.
+
+## 65. L'essai de jointure : la jointure échoue, et la mesure donne pourtant la réponse
+
+Essai du 2026-12-05 21:37:10 à 21:42:16. Un seul lancement, 306 s sur les 600 s autorisées, cgroup
+dédié, pilote O-3 désactivé par retrait de ses clés, navigation personnelle du porteur. Quinze
+contrôles passés, aucun échec. Le marqueur de géométrie articulée s'est déclenché à 100 s et **n'a
+rien déclenché** ; le porteur a signalé le coup d'envoi à 184 s et 121 s de match ont été collectées.
+Aucune signature de plantage, aucun rapport de plantage, aucune ressource résiduelle.
+
+### 65.1 Ce que la jointure a produit : rien, et pourquoi
+
+```
+reservation lookups: 45708 attempts, 0 attributed, 1293 ambiguous,
+                     12716 across the address spaces, 31699 unattributed
+reservation journal: 2588956 noted, 2586908 evictions, full: yes
+```
+
+**Zéro attribution.** Conformément à la discipline, aucune conclusion sur les émetteurs n'est tirée
+de cette jointure. Trois causes, toutes mesurées :
+
+1. **Le journal a été submergé.** Le titre prend **2 592 776 réservations** en 306 s, soit environ
+   8 500 par seconde. Le journal en garde 2 048 : **0,24 seconde d'historique**. 2 586 908 entrées ont
+   été évincées. L'instrument a signalé sa propre borne (`full: yes`, évictions comptées) au lieu de
+   présenter des zéros comme un résultat — mais la borne était hors d'échelle d'un facteur mille.
+
+2. **La fonction instrumentée n'est pas l'allocateur du flux de constantes.** Cinq sites seulement
+   appellent `sub_827337C8`, et **99,0 %** du trafic vient d'un seul :
+
+   | Réservataire | Appelé depuis | Appels | Taille |
+   |---|---|---|---|
+   | `0x827398bc` dans `sub_82739870` | `0x8273a0e4` | **2 565 793** | 38 à 197 dwords |
+   | `0x8272f604` dans `sub_8272F398` | `0x826f8c1c` | 15 702 | 64 dwords |
+   | `0x8273beac` dans `sub_8273BE90` | `0x82730418` | 11 279 | 70 dwords |
+   | `0x8273f75c` dans `sub_8273F640` | `0x8272f2bc` | 1 | 220 dwords |
+   | `0x82734eec` dans `sub_82734EC8` | `0x8272ebf0` | 1 | 2 309 dwords |
+
+   Et `sub_82739870`, lu dans le code généré, n'émet pas de constantes : il écrit
+   `0xC0003B00` = `PM4_INVALIDATE_STATE` puis `0xC0002B00 | ((n+1) << 16)` =
+   **`PM4_IM_LOAD_IMMEDIATE`**, un chargement de mémoire d'instructions. Les opcodes sont ceux de
+   `include/rex/xenos/packet.h`, pas une lecture de ma part. À 8 500 par seconde pour environ 8 660
+   dessins par seconde, **le titre charge un shader par dessin** — un fait de performance, pas de
+   constantes. `sub_8273AB70`, mon candidat du §64.5, **ne réserve jamais**.
+
+3. **Les 12 716 correspondances « across the address spaces » ne valent rien.** Avec 0,24 s
+   d'historique et un arène réutilisée 8 500 fois par seconde, un recouvrement d'adresse est
+   fortuit. Deux d'entre elles sont même impossibles : une réservation de 70 dwords ne peut pas
+   contenir un paquet de 1 009.
+
+**Défaut de mon instrument, à corriger** : la règle virtuel/physique est un prédicat sur une adresse
+**invitée**. L'adresse que le processeur de commandes présente vient de `primary_buffer_ptr_` ou du
+`ptr` d'un tampon indirect, que le SDK documente comme déjà physique ; la fenêtre 0 y est donc
+physique et non virtuelle. Le prédicat l'a classée virtuelle et a rangé en `across_spaces` ce qu'il
+aurait dû trancher autrement. Les compteurs étant séparés, rien n'est perdu — mais la règle est
+fausse côté hôte et la correction est de porter l'information « cette adresse est physique par
+construction » avec la recherche, au lieu de la deviner.
+
+### 65.2 Ce que la mesure a donné quand même : deux valeurs, et une frontière
+
+Sur **109 formes de paquets** relevées, le premier mot non numérique de chacune vaut :
+
+```
+0x7FC00000  ou  0xFFC00000
+```
+
+**Et rien d'autre.** Deux valeurs sur 109 formes.
+
+C'est le NaN silencieux canonique, dans ses deux signes. Ce n'est pas de la mémoire non initialisée,
+qui donnerait des motifs variés ; ce n'est pas de la donnée entière empaquetée, qui donnerait des
+mantisses variées ; ce n'est pas un échange d'octets, qui donnerait des exposants variés. C'est ce
+qu'une opération flottante indéfinie produit — 0/0, ∞−∞, racine d'un négatif — et ce qu'une
+multiplication ou une négation propage ensuite en conservant le signe.
+
+**Cela répond à votre consigne.** Vous interdisiez d'assimiler un motif binaire à un flottant sans
+preuve de son interprétation. L'exclusivité du NaN canonique **est** cette preuve : les valeurs sont
+des flottants, et elles sont le résultat d'un calcul flottant devenu indéfini. Les constats sur les
+NaN passent du niveau 1 — un motif compatible — au niveau 2.
+
+Et la frontière, lue sur les compteurs par région de 32 constantes, en une seconde de match :
+
+| Région | Mots écrits | Non numériques | Part |
+|---|---|---|---|
+| c0–c31 | 323 168 | 7 980 | 2,5 % |
+| c32–c63 | 77 760 | 5 760 | 7,4 % |
+| c64–c95 | 3 065 536 | 2 911 540 | 95,0 % |
+| **c96–c127** | 1 911 104 | 1 911 104 | **100,000 %** |
+| **c128–c159** | 1 640 704 | 1 640 704 | **100,000 %** |
+| **c160–c191** | 961 024 | 961 024 | **100,000 %** |
+| c192–c223 | 470 400 | 468 720 | 99,6 % |
+| c224–c255 | 169 536 | 8 640 | 5,1 % |
+
+Trois régions à l'égalité exacte : **pas un seul mot numérique n'est écrit dans c96 à c191.**
+
+### 65.3 La structure de la contamination est indexée par la destination, non par le paquet
+
+Le §59 lisait une contamination « en queue de paquet ». La mesure le réfute : en traduisant la bande
+de chaque forme en indices **absolus** de constantes, les mêmes intervalles reviennent sous des
+géométries de paquet entièrement différentes.
+
+| Intervalle absolu | Nombre de formes distinctes qui le portent | Bases de ces paquets |
+|---|---|---|
+| **c121–c123** | **9** | c0, c72, c80, c84, c88, c92, c96, c100, c120 |
+| **c45–c56** | **6** | c8, c12, c20, c24, c36, c40 |
+| c229–c232 | 4 | c76, c164, c212, c228 |
+| c33–c35 | 3 | c16, c24, c28 |
+| c248–c254 | 2 | c244, c248 |
+| c4–c7 | 2 | c0 (deux longueurs) |
+
+Neuf formes de paquet, de 16 à 496 registres, basées sur neuf constantes différentes, produisent
+toutes exactement `c121 .. c123`. Une queue de paquet ne peut pas faire cela. **La contamination est
+une propriété de la constante de destination, pas de la position dans le paquet.** Les « queues »
+du §59 étaient l'artefact de paquets qui se terminent à c123.
+
+Et au-dessus de c64, le régime change : la bande part de la base du paquet et court jusqu'à sa fin,
+avec 98 % des paquets et 98 % des mots touchés. Treize longueurs différentes depuis c64 — 32, 48,
+64, 80, 96, 112, 144, 160, 176, 224, 240, 304, 432, 608 registres — toutes intégralement non
+numériques dès le premier mot.
+
+### 65.4 Ce que cela fait à l'hypothèse du dépassement de tampon
+
+Elle s'affaiblit nettement, sans être réfutée. Une lecture au-delà de la fin des données
+initialisées rapporte ce qui se trouve là : des motifs variés. Ici il n'y a **que** le NaN canonique,
+dans ses deux signes. Pour survivre, l'hypothèse doit désormais affirmer que la zone dépassée ne
+contient elle-même que du NaN canonique — une affirmation bien plus forte et plus spécifique que
+« au-delà des données ».
+
+La lecture que la mesure soutient est l'autre : **un calcul flottant en amont produit du NaN, et le
+téléversement des constantes le transporte fidèlement.** Les 160 constantes c64 à c223 ne sont pas
+« déclarées plus longues que disponibles » : tout ce qui y est écrit est déjà indéfini.
+
+Je ne nomme pas ce calcul. Rien dans cet essai ne l'observe, et le §64.2 l'avait annoncé : le
+producteur des données n'est pas instrumenté.
+
+### 65.5 Une correction au §63
+
+Dans cet essai, **la route B a porté zéro écriture** — `0 writes, 0 dwords, 0 destination ranges` —
+alors que la sonde des descripteurs a compté 6 783 756 appels de `sub_827399C0` et 5 143 295
+enregistrements parcourus. Cet émetteur tourne donc à plein régime et sa sortie n'est pas passée par
+la route B.
+
+La correspondance du §63 entre les cinq intervalles de la route B et les descripteurs tenait pour
+l'exécution mesurée ce jour-là ; elle ne permet pas de conclure que `sub_827399C0` alimente *toujours*
+la route propre. Le §63 disait « dans les conditions mesurées » : cette réserve était nécessaire et
+elle vient de servir. `sub_827399C0` redevient un candidat pour la route A, et il fait partie des
+quatorze sites de réservation sans avoir réservé une seule fois ici — ce qui est en soi à expliquer.
