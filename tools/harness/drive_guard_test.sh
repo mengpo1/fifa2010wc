@@ -52,7 +52,8 @@ if [ -e "$MOCKDIR/refuse" ]; then
   exit 1
 fi
 for a in "$@"; do case "$a" in --unit=*) echo "${a#--unit=}" >> "$MOCKDIR/units" ;; esac; done
-for a in "$@"; do case "$a" in --property=RuntimeMaxSec=*) echo "${a#--property=RuntimeMaxSec=}" >> "$MOCKDIR/maxsec" ;; esac; done
+for a in "$@"; do case "$a" in --property=RuntimeMaxSec=*) echo "${a#--property=RuntimeMaxSec=}" >> "$MOCKDIR/maxsec"; echo "${a#--property=RuntimeMaxSec=}" > "$MOCKDIR/asked" ;; esac; done
+for a in "$@"; do case "$a" in --property=TimeoutStopSec=*) echo "${a#--property=TimeoutStopSec=}" >> "$MOCKDIR/stopsec" ;; esac; done
 while [ "${1:-}" != "--" ] && [ "$#" -gt 0 ]; do shift; done
 shift || true
 exec "$@"
@@ -85,7 +86,23 @@ if [ "${2:-}" = "show" ]; then
       [ -e "$MOCKDIR/no-manager" ] && exit 1
       echo "260.5" ;;
     *RuntimeMaxUSec*)
-      if [ -e "$MOCKDIR/no-deadline" ]; then echo infinity; else echo "5min"; fi ;;
+      if [ -e "$MOCKDIR/no-deadline" ]; then
+        echo infinity
+      elif [ -e "$MOCKDIR/wrong-deadline" ]; then
+        echo "9s"
+      else
+        # Humanised exactly as systemd does, read back from the requested seconds.
+        asked=$(cat "$MOCKDIR/asked" 2>/dev/null || echo 300)
+        if [ "$(( asked % 60 ))" = "0" ]; then echo "$(( asked / 60 ))min"
+        elif [ "$asked" -gt 60 ]; then echo "$(( asked / 60 ))min $(( asked % 60 ))s"
+        else echo "${asked}s"; fi
+      fi ;;
+    *TimeoutStopUSec*)
+      if [ -e "$MOCKDIR/wrong-stop" ]; then echo "1min 30s"; else echo "20s"; fi ;;
+    *KillMode*)
+      if [ -e "$MOCKDIR/wrong-killmode" ]; then echo mixed; else echo control-group; fi ;;
+    *SendSIGKILL*)
+      if [ -e "$MOCKDIR/no-sigkill" ]; then echo no; else echo yes; fi ;;
     *TasksCurrent*)
       case "$state" in
         stopped) echo "${tasks:-[not set]}" ;;
@@ -489,7 +506,7 @@ run "a scope systemd gave no deadline is a finding, not a launch" '
   touch "$MOCKDIR/no-deadline"
   guard_begin "'"$WORK"'/sent4" >/dev/null
   guard_launch game - 300 sleep 60 >/dev/null 2>&1 && exit 1
-  grep -q "carries no runtime deadline" "$GUARD_UNRESOLVED" || exit 1
+  grep -q "not the 300s asked for" "$GUARD_UNRESOLVED" || exit 1
   touch "$MOCKDIR/stop-works"
   guard_close >/dev/null 2>&1
   guard_resolve >/dev/null'
@@ -550,6 +567,75 @@ run "a shared memory object of the title is a finding" '
   guard_observe 2>/dev/null | grep -q "shared memory object" || { rm -f "$shm"; exit 1; }
   rm -f "$shm"
   guard_observe >/dev/null'
+
+# --- the targeted pre-flight checks of the authorised trial ------------------------------------
+run "A3 a deadline that does not match exactly is refused, not merely noted" '
+  mock_session "'"$WORK"'/a3" active
+  touch "$MOCKDIR/wrong-deadline"
+  guard_begin "'"$WORK"'/a3" >/dev/null
+  # systemd reports 9s for a 300s request. The old check asked only that it was not empty and not
+  # infinity, which cannot tell five minutes from five seconds.
+  guard_launch game - 300 sleep 60 >/dev/null 2>&1 && exit 1
+  grep -q "not the 300s asked for" "$GUARD_UNRESOLVED" || exit 1
+  touch "$MOCKDIR/stop-works"; guard_close >/dev/null 2>&1; guard_resolve >/dev/null'
+
+run "A3 the humanised forms systemd uses are compared exactly" '
+  guard_begin "'"$WORK"'/a3b" >/dev/null
+  [ "$(guard__timespan_seconds "5min")" = "300" ] || exit 1
+  [ "$(guard__timespan_seconds "3min 30s")" = "210" ] || exit 1
+  [ "$(guard__timespan_seconds "1min")" = "60" ] || exit 1
+  [ "$(guard__timespan_seconds "9s")" = "9" ] || exit 1
+  [ "$(guard__timespan_seconds "2h")" = "7200" ] || exit 1
+  # Anything that cannot be read exactly is refused rather than approximated.
+  guard__timespan_seconds "500ms" && exit 1
+  guard__timespan_seconds "infinity" && exit 1
+  guard__timespan_seconds "garbage" && exit 1
+  guard__timespan_seconds "" && exit 1
+  true'
+
+run "A4 a stop phase that is not the one asked for is refused" '
+  mock_session "'"$WORK"'/a4" active
+  touch "$MOCKDIR/wrong-stop"
+  guard_begin "'"$WORK"'/a4" >/dev/null
+  # Default on this machine is 1min 30s, measured, which would put a stop outside a five-minute
+  # budget on its own.
+  guard_launch game - 300 sleep 60 >/dev/null 2>&1 && exit 1
+  grep -q "stop parameters are not the ones asked for" "$GUARD_UNRESOLVED" || exit 1
+  grep -q "TimeoutStopSec=" "$MOCKDIR/stopsec" 2>/dev/null || [ -s "$MOCKDIR/stopsec" ] || exit 1
+  touch "$MOCKDIR/stop-works"; guard_close >/dev/null 2>&1; guard_resolve >/dev/null'
+
+run "A4 a scope systemd would never kill is refused" '
+  mock_session "'"$WORK"'/a4b" active
+  guard_begin "'"$WORK"'/a4b" >/dev/null
+  touch "$MOCKDIR/no-sigkill"
+  # Without a final SIGKILL a title that ignores SIGTERM is ended by nothing at all.
+  guard_launch game - 300 sleep 60 >/dev/null 2>&1 && exit 1
+  rm -f "$MOCKDIR/no-sigkill"; touch "$MOCKDIR/wrong-killmode"
+  guard_launch game - 300 sleep 60 >/dev/null 2>&1 && exit 1
+  touch "$MOCKDIR/stop-works"; guard_close >/dev/null 2>&1; guard_resolve >/dev/null'
+
+run "A5 a stop can only ever target a unit of this session" '
+  mock_session "'"$WORK"'/a5" active
+  guard_begin "'"$WORK"'/a5" >/dev/null
+  # Someone else'"'"'s unit, a plausible-looking one, and a corrupted line: none may be stopped.
+  [ "$(guard_stop "some-other.scope")" = "unknown" ] || exit 1
+  [ "$(guard_stop "wc2010-drive-another-session-game-1-2.scope")" = "unknown" ] || exit 1
+  [ "$(guard_stop "garbage")" = "unknown" ] || exit 1
+  grep -q "stop some-other.scope" "$MOCKDIR/systemctl" 2>/dev/null && exit 1
+  # And its own it does stop.
+  guard__unit_is_ours "wc2010-drive-${GUARD_SESSION_ID}-game-1-2.scope" || exit 1
+  true'
+
+run "A6 a failed write or replacement in the close is a failure, never a silent loss" '
+  mock_session "'"$WORK"'/a6" active
+  guard_begin "'"$WORK"'/a6" >/dev/null
+  guard_launch game - 300 sleep 60 >/dev/null || exit 1
+  # The survivor list cannot be written: the close must say so rather than lose what survived.
+  mkdir -p "$GUARD_STATE_DIR/guard.units.kept"
+  guard_close && exit 1
+  guard_broken || exit 1
+  rmdir "$GUARD_STATE_DIR/guard.units.kept" 2>/dev/null
+  touch "$MOCKDIR/stop-works"; guard_close >/dev/null 2>&1; guard_resolve >/dev/null'
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

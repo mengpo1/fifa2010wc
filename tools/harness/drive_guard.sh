@@ -43,9 +43,15 @@
 # How long to wait for a stop to finish before reporting the state as it stands. A scope's own
 # TimeoutStopSec is typically 90s; this is the harness's patience, not a second deadline.
 GUARD_STOP_WAIT="${GUARD_STOP_WAIT:-100}"
+# How long to let the stop request itself take. Separate from the patience above, and bounded,
+# because the stop phase counts against the trial's total.
+GUARD_STOP_ASK_TIMEOUT="${GUARD_STOP_ASK_TIMEOUT:-20}"
 GUARD_POLL="${GUARD_POLL:-1}"
 # A deadline above this is almost certainly a mistake, and one below five seconds cannot be a run.
 GUARD_MAX_SECONDS_CEILING="${GUARD_MAX_SECONDS_CEILING:-3600}"
+# systemd's own stop phase, asked for explicitly. Its default on this machine is 1min 30s, measured,
+# which would put a stop outside a five-minute budget on its own. Check (4) of the pre-flight.
+GUARD_UNIT_STOP_TIMEOUT="${GUARD_UNIT_STOP_TIMEOUT:-20}"
 GUARD_ASK_TIMEOUT="${GUARD_ASK_TIMEOUT:-10}"
 
 guard__now() { date +%s; }
@@ -70,6 +76,20 @@ guard__append() {
   # Read back: a write that returns success on a full filesystem is not unheard of.
   if ! grep -qxF "$line" "$file" 2>/dev/null; then
     GUARD_BROKEN="wrote to $file and could not read it back"
+    guard__log "$GUARD_BROKEN"
+    return 1
+  fi
+  return 0
+}
+
+# guard__replace <from> <to> — moves a rewritten registry file into place, checked.
+#
+# Check (6) of the pre-flight: guard_close's own writes and replacements were not checked, so a
+# failure there lost the very list of what had survived.
+guard__replace() {
+  local from="${1:?}" to="${2:?}"
+  if ! mv -f "$from" "$to" 2>/dev/null; then
+    GUARD_BROKEN="cannot replace $to"
     guard__log "$GUARD_BROKEN"
     return 1
   fi
@@ -112,6 +132,44 @@ guard__ask() {
   local rc=${PIPESTATUS[0]}
   printf '\n'
   return "$rc"
+}
+
+# guard__timespan_seconds <systemd timespan> — prints the number of whole seconds, or nothing.
+#
+# systemd humanises its times: 9s, 1min, 1min 30s, 3min 30s, 5min -- measured on this machine. So a
+# deadline read back cannot be compared to the requested number without parsing it, and the harness
+# used to settle for "not empty and not infinity", which cannot tell 5 minutes from 5 seconds.
+#
+# Anything with a sub-second component, or a token this does not know, prints nothing: an answer
+# that cannot be read exactly is not an answer.
+guard__timespan_seconds() {
+  local span="${1:-}" total=0 token value
+  case "$span" in '' | infinity | '[not set]') return 1 ;; esac
+  for token in $span; do
+    case "$token" in
+      *h)   value=${token%h};    case "$value" in ''|*[!0-9]*) return 1 ;; esac; total=$(( total + value * 3600 )) ;;
+      *min) value=${token%min};  case "$value" in ''|*[!0-9]*) return 1 ;; esac; total=$(( total + value * 60 )) ;;
+      *ms)  return 1 ;;
+      *us)  return 1 ;;
+      *s)   value=${token%s};    case "$value" in ''|*[!0-9]*) return 1 ;; esac; total=$(( total + value )) ;;
+      *)    return 1 ;;
+    esac
+  done
+  printf '%s\n' "$total"
+  return 0
+}
+
+# guard__unit_is_ours <unit> — true only for a unit this session named.
+#
+# Check (5) of the pre-flight: a stop may only ever target a unit belonging to this session. Without
+# it, a corrupted registry line or a mistaken argument could stop something of the owner's.
+guard__unit_is_ours() {
+  local unit="${1:-}"
+  [ -n "${GUARD_SESSION_ID:-}" ] || return 1
+  case "$unit" in
+    "wc2010-drive-${GUARD_SESSION_ID}-"*.scope) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 # guard_manager_ready — whether this user's manager can be asked to create a scope.
@@ -260,16 +318,20 @@ guard_launch() {
     return 3
   fi
   local unit="wc2010-drive-${GUARD_SESSION_ID}-${label}-$(guard__now)-$RANDOM.scope"
+  # Check (2): the name carries this session, and guard__unit_is_ours is what every stop consults.
+  guard__unit_is_ours "$unit" || { guard__log "the unit name is not this session's: $unit"; return 1; }
   # Written first, and never removed by a failure path: a recorded intention with no unit is a
   # finding for a person to settle, not something to tidy away.
   guard__append "$GUARD_INTENTS" "$label $unit" || return 1
   local rc=0
   if [ "$log" = "-" ]; then
     systemd-run --user --scope --quiet --collect --unit="$unit" \
-      --property=RuntimeMaxSec="$max" -- "$@" </dev/null >/dev/null 2>&1 &
+      --property=RuntimeMaxSec="$max" --property=TimeoutStopSec="$GUARD_UNIT_STOP_TIMEOUT" \
+      -- "$@" </dev/null >/dev/null 2>&1 &
   else
     systemd-run --user --scope --quiet --collect --unit="$unit" \
-      --property=RuntimeMaxSec="$max" -- "$@" </dev/null >>"$log" 2>&1 &
+      --property=RuntimeMaxSec="$max" --property=TimeoutStopSec="$GUARD_UNIT_STOP_TIMEOUT" \
+      -- "$@" </dev/null >>"$log" 2>&1 &
   fi
   # Wait, bounded, for systemd to report the scope as existing. Not for a pid: this harness never
   # learns one.
@@ -288,19 +350,35 @@ guard_launch() {
   # The deadline is read back from systemd. The harness could not otherwise tell a deadline in
   # force from one systemd had rejected, and it is the only thing that ends the run if this script
   # dies.
-  local in_force
+  local in_force in_force_seconds stop_in_force stop_seconds kill_mode send_kill
   in_force=$(guard__ask "$GUARD_ASK_TIMEOUT" systemctl --user show -p RuntimeMaxUSec --value "$unit")
-  case "$in_force" in
-    '' | 'infinity' | '[not set]')
-      guard__log "$label: systemd reports no runtime deadline on $unit (got '$in_force')"
-      guard__append "$GUARD_UNRESOLVED" \
-        "launch $label: the scope $unit carries no runtime deadline" || true
-      guard__append "$GUARD_UNITS" "$label $unit" || return 1
-      return 1
-      ;;
-  esac
+  in_force_seconds=$(guard__timespan_seconds "$in_force") || in_force_seconds=""
+  if [ "$in_force_seconds" != "$max" ]; then
+    # Check (3): exact, not merely present. "not empty and not infinity" cannot tell five minutes
+    # from five seconds.
+    guard__log "$label: asked for ${max}s and systemd reports '$in_force' on $unit"
+    guard__append "$GUARD_UNRESOLVED" \
+      "launch $label: scope $unit carries '$in_force', not the ${max}s asked for" || true
+    guard__append "$GUARD_UNITS" "$label $unit" || return 1
+    return 1
+  fi
+  # Check (4): the stop phase is bounded too, and systemd must be willing to kill in the end --
+  # otherwise a title that ignores SIGTERM is never ended by anything.
+  stop_in_force=$(guard__ask "$GUARD_ASK_TIMEOUT" systemctl --user show -p TimeoutStopUSec --value "$unit")
+  stop_seconds=$(guard__timespan_seconds "$stop_in_force") || stop_seconds=""
+  kill_mode=$(guard__ask "$GUARD_ASK_TIMEOUT" systemctl --user show -p KillMode --value "$unit")
+  send_kill=$(guard__ask "$GUARD_ASK_TIMEOUT" systemctl --user show -p SendSIGKILL --value "$unit")
+  if [ "$stop_seconds" != "$GUARD_UNIT_STOP_TIMEOUT" ] || [ "$kill_mode" != "control-group" ] ||
+     [ "$send_kill" != "yes" ]; then
+    guard__log "$label: stop parameters on $unit are '$stop_in_force', $kill_mode, SIGKILL=$send_kill"
+    guard__append "$GUARD_UNRESOLVED" \
+      "launch $label: scope $unit stop parameters are not the ones asked for" || true
+    guard__append "$GUARD_UNITS" "$label $unit" || return 1
+    return 1
+  fi
   guard__append "$GUARD_UNITS" "$label $unit" || return 1
-  guard__log "$label: $unit, deadline $in_force as systemd records it"
+  guard__log "$label: $unit, deadline $in_force (${max}s asked), stop within $stop_in_force,"
+  guard__log "  mode $kill_mode, final signal sent in the end: $send_kill"
   printf '%s\n' "$unit"
   return 0
 }
@@ -375,7 +453,12 @@ guard_wait_stopped() {
 # guard_stop <unit> — asks systemd to stop a scope, waits, and prints the resulting state.
 guard_stop() {
   local unit="${1:?}" state
-  guard__ask 20 systemctl --user stop "$unit" >/dev/null 2>&1 || true
+  if ! guard__unit_is_ours "$unit"; then
+    guard__log "refusing to stop $unit: it does not belong to this session"
+    printf 'unknown\n'
+    return 0
+  fi
+  guard__ask "$GUARD_STOP_ASK_TIMEOUT" systemctl --user stop "$unit" >/dev/null 2>&1 || true
   local deadline=$(( $(guard__now) + GUARD_STOP_WAIT ))
   while :; do
     state=$(guard_scope_state "$unit")
@@ -463,12 +546,12 @@ guard_close() {
     failures=$((failures + 1))
   fi
   local kept="$GUARD_STATE_DIR/guard.units.kept"
-  : > "$kept"
+  guard__truncate "$kept" || failures=$((failures + 1))
   if [ -s "$GUARD_UNITS" ]; then
     while read -r label unit rest; do
       if [ -z "${unit:-}" ]; then
         [ -n "${label:-}" ] && {
-          printf '%s unparsable-line\n' "$label" >> "$kept"
+          guard__append "$kept" "$label unparsable-line" || failures=$((failures + 1))
           guard__append "$GUARD_UNRESOLVED" "a units line could not be parsed: $label" || true
           failures=$((failures + 1))
         }
@@ -480,26 +563,31 @@ guard_close() {
           # Positive evidence: this unit was recorded as created and is now demonstrably stopped, so
           # its intention is settled with it.
           if [ -s "$GUARD_INTENTS" ]; then
-            grep -vxF "$label $unit" "$GUARD_INTENTS" > "$GUARD_INTENTS.tmp" 2>/dev/null
-            mv -f "$GUARD_INTENTS.tmp" "$GUARD_INTENTS" 2>/dev/null || true
+            if grep -vxF "$label $unit" "$GUARD_INTENTS" > "$GUARD_INTENTS.tmp" 2>/dev/null ||
+               [ -f "$GUARD_INTENTS.tmp" ]; then
+              guard__replace "$GUARD_INTENTS.tmp" "$GUARD_INTENTS" || failures=$((failures + 1))
+            else
+              GUARD_BROKEN="cannot rewrite $GUARD_INTENTS"
+              failures=$((failures + 1))
+            fi
           fi
           ;;
         active)
           guard__log "scope $unit is still active after a stop"
-          printf 'scope %s still ACTIVE after a stop\n' "$unit" >> "$GUARD_UNRESOLVED"
-          printf '%s %s\n' "$label" "$unit" >> "$kept"
+          guard__append "$GUARD_UNRESOLVED" "scope $unit still ACTIVE after a stop" || failures=$((failures + 1))
+          guard__append "$kept" "$label $unit" || failures=$((failures + 1))
           failures=$((failures + 1))
           ;;
         *)
           guard__log "scope $unit state could not be established"
-          printf 'scope %s state UNKNOWN; its cleanup is not demonstrated\n' "$unit" >> "$GUARD_UNRESOLVED"
-          printf '%s %s\n' "$label" "$unit" >> "$kept"
+          guard__append "$GUARD_UNRESOLVED" "scope $unit state UNKNOWN; its cleanup is not demonstrated" || failures=$((failures + 1))
+          guard__append "$kept" "$label $unit" || failures=$((failures + 1))
           failures=$((failures + 1))
           ;;
       esac
     done < "$GUARD_UNITS"
   fi
-  mv -f "$kept" "$GUARD_UNITS"
+  guard__replace "$kept" "$GUARD_UNITS" || failures=$((failures + 1))
   # B3 of the fourth review. An intention is cleared only when its unit line exists *and* that unit
   # is demonstrably stopped. `stopped` on its own cannot tell "gone" from "never created": systemd
   # answers `inactive` with no tasks for a unit that never existed, and systemd-run is backgrounded,
@@ -507,12 +595,12 @@ guard_close() {
   # `stopped` alone deleted the only line naming it.
   if [ -s "$GUARD_INTENTS" ]; then
     local intents_kept="$GUARD_STATE_DIR/guard.intents.kept"
-    : > "$intents_kept" 2>/dev/null || { GUARD_BROKEN="cannot write $intents_kept"; failures=$((failures + 1)); }
+    guard__truncate "$intents_kept" || failures=$((failures + 1))
     while read -r label unit rest; do
       [ -n "${unit:-}" ] || {
         # A truncated line is not nothing: it is kept and reported rather than dropped in silence.
         [ -n "${label:-}" ] && {
-          printf '%s unparsable-line\n' "$label" >> "$intents_kept"
+          guard__append "$intents_kept" "$label unparsable-line" || failures=$((failures + 1))
           guard__append "$GUARD_UNRESOLVED" "an intents line could not be parsed: $label" || true
           failures=$((failures + 1))
         }
@@ -528,27 +616,26 @@ guard_close() {
       guard__log "an intended scope $unit has no unit record; its state reads $state"
       guard__append "$GUARD_UNRESOLVED" \
         "intended scope $unit was never recorded as created; state reads $state" || true
-      printf '%s %s\n' "$label" "$unit" >> "$intents_kept"
+      guard__append "$intents_kept" "$label $unit" || failures=$((failures + 1))
       failures=$((failures + 1))
     done < "$GUARD_INTENTS"
-    mv -f "$intents_kept" "$GUARD_INTENTS" 2>/dev/null || {
-      GUARD_BROKEN="cannot replace $GUARD_INTENTS"; failures=$((failures + 1)); }
+    guard__replace "$intents_kept" "$GUARD_INTENTS" || failures=$((failures + 1))
   fi
 
   # Watched resources are never removed, only reported.
   if [ -s "$GUARD_WATCH" ]; then
     local watch_kept="$GUARD_STATE_DIR/guard.watch.kept" path
-    : > "$watch_kept"
+    guard__truncate "$watch_kept" || failures=$((failures + 1))
     while read -r label path; do
       [ -n "${path:-}" ] || continue
       if [ -e "$path" ] || [ -h "$path" ]; then
         guard__log "$path still exists; this harness does not remove it"
-        printf '%s still exists and was not removed by this harness\n' "$path" >> "$GUARD_UNRESOLVED"
-        printf '%s %s\n' "$label" "$path" >> "$watch_kept"
+        guard__append "$GUARD_UNRESOLVED" "$path still exists and was not removed by this harness" || failures=$((failures + 1))
+        guard__append "$watch_kept" "$label $path" || failures=$((failures + 1))
         failures=$((failures + 1))
       fi
     done < "$GUARD_WATCH"
-    mv -f "$watch_kept" "$GUARD_WATCH"
+    guard__replace "$watch_kept" "$GUARD_WATCH" || failures=$((failures + 1))
   fi
   # The unresolved file is read here too, so a close cannot succeed over a finding already written.
   if [ -s "${GUARD_UNRESOLVED:-/dev/null}" ]; then

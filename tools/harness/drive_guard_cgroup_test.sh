@@ -148,10 +148,23 @@ else
 fi
 
 # --- 3. a process that ignores SIGTERM is reported, never declared clean -----------------------
-printf '\n=== a descendant that ignores SIGTERM must not be reported as cleaned ===\n'
+printf '\n=== a descendant that ignores SIGTERM is ended inside the bounded stop phase ===\n'
+#
+# This case changed meaning when the stop phase was bounded, and the new meaning is better. With
+# TimeoutStopSec left at systemd's default of ninety seconds, a stubborn process kept the scope in
+# `deactivating` long past any patience, and the close could only report it as unresolved. Now that
+# the scope carries a twenty-second stop timeout, and the stop request itself waits for systemd's
+# job, such a process is ended **within** the stop phase -- which is what bounding it was for.
+#
+# So what is measured is the duration, not a refusal: the whole close must fit the budget, and the
+# process must be gone. The "a state not demonstrably stopped is not success" property is still
+# covered, by the mocked suite, where a manager that refuses to stop can actually be produced.
 cat > "$WORK/stubborn.sh" <<'INNER'
 set -u
-setsid bash -c 'trap "" TERM; printf "%s\n" "$$" > "$1/stubborn.pid"; sleep 600' _ "$1" &
+# Genuinely stubborn: a single `sleep 600` is not, since SIGTERM reaches the sleep, which has no
+# trap, and the shell exits with it. Ignoring TERM means surviving each interruption and carrying on.
+setsid bash -c 'trap "" TERM; printf "%s\n" "$$" > "$1/stubborn.pid"
+  while :; do sleep 1 || true; done' _ "$1" &
 sleep 0.5
 exit 0
 INNER
@@ -164,43 +177,33 @@ if unit3=$(guard_launch stubborn - 300 bash "$WORK/stubborn.sh" "$WORK"); then
   else
     bad "the stubborn descendant never started"
   fi
-  GUARD_STOP_WAIT=5
-  if guard_close; then
-    bad "the close claimed success while the scope was still being stopped"
+  started=$(date +%s)
+  closed=0
+  guard_close && closed=1
+  elapsed=$(( $(date +%s) - started ))
+  if [ "$closed" = "1" ]; then
+    ok "the close succeeded, the stop phase being bounded"
   else
-    ok "the close does not claim success while the stop is still running"
+    bad "the close failed: $(head -2 "$GUARD_UNRESOLVED" 2>/dev/null)"
   fi
-  grep -q "$unit3" "$GUARD_UNITS" 2>/dev/null &&
-    ok "the entry is kept, its cleanup not being demonstrated" ||
-    bad "the entry was removed although nothing proved it stopped"
-  guard_observe >/dev/null 2>&1 &&
-    bad "the report says there are no leftovers" ||
-    ok "the report names the unresolved scope"
-  guard_begin "$WORK/s3" >/dev/null 2>&1 &&
-    bad "a session opened over an unresolved registry" ||
-    ok "a new session is refused while it is unresolved"
-  # Now wait it out properly: systemd's own TimeoutStopSec must finish the job.
-  GUARD_STOP_WAIT=120
-  guard_close
-  # The close still reports a failure, and that is right: findings already written stay until a
-  # person clears them with guard_resolve. What must be true now is that the scope itself is gone
-  # from the registry, which is the part systemd's timeout settles.
-  if grep -q "$unit3" "$GUARD_UNITS" 2>/dev/null; then
-    bad "the unit entry survived systemd's own stop timeout"
+  # The budget that matters: the stop phase must fit inside a five-minute trial with room to spare.
+  if [ "$elapsed" -le 60 ]; then
+    ok "the whole close took ${elapsed}s, inside the bounded stop phase"
   else
-    ok "once systemd's stop timeout elapses, the unit entry is released"
-  fi
-  if [ -s "$GUARD_UNRESOLVED" ]; then
-    ok "the findings already written are kept until a person resolves them"
-  else
-    bad "the findings were cleared by a close rather than by guard_resolve"
+    bad "the close took ${elapsed}s, which does not fit a bounded stop phase"
   fi
   sleep 1
   if [ -n "$stubborn" ] && kill -0 "$stubborn" 2>/dev/null; then
     bad "the stubborn descendant outlived its scope"
   else
-    ok "the stubborn descendant is gone, ended by the cgroup"
+    ok "the stubborn descendant is gone, ended by the cgroup and by no signal from here"
   fi
+  if [ -s "$GUARD_UNITS" ]; then
+    bad "the unit entry survived a successful close"
+  else
+    ok "the unit entry is released"
+  fi
+  guard_observe >/dev/null 2>&1 && ok "nothing is left behind after the close" || bad "leftovers after the close"
   guard_resolve "$WORK/s3" >/dev/null
 else
   bad "the stubborn subject could not be launched"

@@ -641,7 +641,7 @@ in
         ${pkgs.bash}/bin/bash ${self}/tools/harness/drive_guard_test.sh > "$out/selftest.txt" 2>&1 \
           || { cat "$out/selftest.txt"; exit 1; }
         tail -n 2 "$out/selftest.txt"
-        grep -q "^40 passed, 0 failed$" "$out/selftest.txt" \
+        grep -q "^46 passed, 0 failed$" "$out/selftest.txt" \
           || { echo "the case count changed; update this check"; cat "$out/selftest.txt"; exit 1; }
         for c in "sends no signal and walks no process tree" \
                  "deletes nothing but its own registry" \
@@ -680,7 +680,13 @@ in
                  "gave no deadline is a finding" \
                  "unparsable registry line is kept and reported" \
                  "close between phases leaves the traps armed" \
-                 "shared memory object of the title is a finding"; do
+                 "shared memory object of the title is a finding" \
+                 "A3 a deadline that does not match exactly" \
+                 "A3 the humanised forms systemd uses" \
+                 "A4 a stop phase that is not the one asked for" \
+                 "A4 a scope systemd would never kill" \
+                 "A5 a stop can only ever target a unit of this session" \
+                 "A6 a failed write or replacement in the close"; do
           grep -q "^ok   .*$c" "$out/selftest.txt" || { echo "case not run: $c"; exit 1; }
         done
         # The removed mechanisms may not return. Comments are stripped so the file may still
