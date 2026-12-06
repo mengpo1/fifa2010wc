@@ -1,0 +1,1263 @@
+--- a/include/rex/gpu/physical_read.h
++++ b/include/rex/gpu/physical_read.h
+@@ -0,0 +1,539 @@
++/**
++ * @file        include/rex/gpu/physical_read.h
++ *
++ * @brief       Reading guest physical memory within its bounds, and comparing data rather than shape.
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#pragma once
++
++#include <array>
++#include <cstring>
++
++#include <rex/types.h>
++
++#include <rex/gpu/emitter_join.h>
++#include <rex/gpu/float_shape.h>
++
++/**
++ * The source buffers of sub_827399C0 lie in the physical window, which the virtual translation
++ * refuses (report section 62). This header holds what is needed to read them within their bounds
++ * and to compare what was read against what the GPU actually consumed. It performs no I/O: it is
++ * given host pointers and lengths, so it reads no guest memory itself and cannot be the thing that
++ * faults.
++ *
++ * The addressing convention, read from the SDK rather than assumed:
++ *
++ *   - `GuestAddressSpace::TranslatePhysical` (include/rex/kernel/heap.h) returns
++ *     `physical_membase_ + (guest_address & 0x1FFFFFFF)`. The mask is applied by the translation
++ *     itself, so the four mirrors at 0x80000000, 0xA0000000, 0xC0000000 and 0xE0000000 and the
++ *     region below them all resolve to the same byte. kEmitterPhysicalMask is that mask.
++ *
++ *   - Physical memory is **512 MiB, flat and contiguous** in one host mapping. A read that spans
++ *     several guest pages is therefore contiguous host memory, unlike the virtual path, which
++ *     answers a page at a time. That makes a multi-page read safe to perform -- and says nothing
++ *     about whether those pages belong to one allocation.
++ *
++ *   - `TitleContext::GetReadOnlyPhysicalSpan` refuses a range **as a whole** when
++ *     `address + length > 0x20000000`, so a buffer near the top of memory reads as unavailable
++ *     rather than partially available unless the caller clips first. ClipPhysicalWords is that clip.
++ *
++ *   - The bound check is `InPhysical(u64 address, u64 length)`, whose parameters are 64 bit, so the
++ *     sum cannot wrap. ClipPhysicalWords computes in 64 bits for the same reason, and that is a
++ *     property of the arithmetic rather than of the values it happens to be given.
++ *
++ *   - The contents are **big endian**, as TranslatePhysical's own documentation states. ReadWord is
++ *     where the swap lives, so the swap is testable instead of being spelled out at each use.
++ *
++ * And the limit the owner named, which no amount of clipping removes: **an accessible address is
++ * not a valid allocation.** IPhysicalMemory says so itself -- "it does not check mapping or
++ * protection". Every bound this header computes is the bound of physical memory, never the bound of
++ * an allocation, and the probe reports separately whether the same address is readable through the
++ * virtual path, so that the two are never conflated into one claim.
++ */
++namespace rex::gpu {
++
++/** Guest physical memory is 512 MiB (kPhysicalSize, src/kernel/title_context.cpp). */
++inline constexpr u32 kPhysicalMemoryBytes = 0x20000000U;
++
++/**
++ * How many whole words of `wanted` are inside physical memory from `address`.
++ *
++ * Computed in 64 bits, so no sum can wrap, whatever the address and the count. A misaligned
++ * address yields the words that start at or after it, and never a word that would run past the end.
++ */
++[[nodiscard]] constexpr u32 ClipPhysicalWords(u32 address, u32 wanted) noexcept {
++  const u64 start = CanonicalPhysical(address);
++  if (start >= kPhysicalMemoryBytes) {
++    return 0;
++  }
++  const u64 room_words = (static_cast<u64>(kPhysicalMemoryBytes) - start) / 4U;
++  return static_cast<u32>(wanted < room_words ? wanted : room_words);
++}
++
++/** Whether the whole of `wanted` words fits, so a clip tells a short read from a complete one. */
++[[nodiscard]] constexpr bool PhysicalRangeFits(u32 address, u32 wanted) noexcept {
++  return ClipPhysicalWords(address, wanted) == wanted;
++}
++
++/** One big endian word from a host pointer into physical memory. */
++[[nodiscard]] inline u32 ReadWord(const u8* at) noexcept {
++  u32 raw = 0;
++  std::memcpy(&raw, at, sizeof(raw));
++  return __builtin_bswap32(raw);
++}
++
++/**
++ * What the words are, counted by shape. The canonical quiet NaN is counted apart from every other
++ * pattern that is not finite, because the owner's reserve turns on exactly that distinction: a
++ * census that lumped them together could not tell a single repeated value from a spread.
++ */
++struct WordCensus final {
++  u64 words = 0;
++  u64 canonical_nan = 0; /**< 0x7FC00000 or 0xFFC00000 only. */
++  u64 other_nan = 0;
++  u64 infinity = 0;
++  u64 finite = 0;
++  u64 zero = 0;
++  u32 first_value = 0;
++  u32 first_non_finite_word = 0;
++  bool any_non_finite = false;
++  /** How many distinct values were seen, up to the bound below; past it, the count saturates. */
++  u32 distinct_values = 0;
++  bool distinct_past_the_bound = false;
++
++  /** True when every word that is not finite is the canonical quiet NaN. */
++  [[nodiscard]] constexpr bool only_canonical_nan() const noexcept {
++    return canonical_nan != 0 && other_nan == 0 && infinity == 0;
++  }
++};
++
++/** Whether a pattern is the canonical quiet NaN, either sign. */
++[[nodiscard]] constexpr bool IsCanonicalQuietNaN(u32 bits) noexcept {
++  return (bits & 0x7FFFFFFFU) == 0x7FC00000U;
++}
++
++/**
++ * Counts what a run of words is, and how many distinct values it holds.
++ *
++ * The distinct count is the measurement the owner's reserve turns on. A buffer that holds one value
++ * repeated is an initialisation or a propagation; a buffer that holds many is something else. A
++ * census that only counted "not finite" could not tell those apart, and the §65.2 claim that had to
++ * be withdrawn was exactly that confusion.
++ *
++ * @param at The host pointer into physical memory. The caller clips the length first.
++ */
++[[nodiscard]] inline WordCensus CensusOfWords(const u8* at, u32 words) noexcept {
++  // Bounded: enough to tell "one value" and "a handful" from "a spread", and no more.
++  constexpr u32 kDistinctKept = 16;
++  u32 seen[kDistinctKept] = {};
++  u32 seen_count = 0;
++  WordCensus out{};
++  for (u32 i = 0; i < words; ++i) {
++    const u32 value = ReadWord(at + i * 4);
++    if (i == 0) {
++      out.first_value = value;
++    }
++    ++out.words;
++    switch (ShapeOf(value)) {
++      case FloatShape::kZero:
++        ++out.zero;
++        break;
++      case FloatShape::kFinite:
++        ++out.finite;
++        break;
++      case FloatShape::kInfinity:
++        ++out.infinity;
++        break;
++      case FloatShape::kNaN:
++        if (IsCanonicalQuietNaN(value)) {
++          ++out.canonical_nan;
++        } else {
++          ++out.other_nan;
++        }
++        break;
++    }
++    if (ShapeOf(value) != FloatShape::kFinite && ShapeOf(value) != FloatShape::kZero &&
++        !out.any_non_finite) {
++      out.any_non_finite = true;
++      out.first_non_finite_word = i;
++    }
++    bool known = false;
++    for (u32 k = 0; k < seen_count; ++k) {
++      if (seen[k] == value) {
++        known = true;
++        break;
++      }
++    }
++    if (!known) {
++      if (seen_count < kDistinctKept) {
++        seen[seen_count++] = value;
++      } else {
++        out.distinct_past_the_bound = true;
++      }
++    }
++  }
++  out.distinct_values = seen_count;
++  return out;
++}
++
++/**
++ * The order-sensitive fingerprint of a run of words, and the independent witnesses a hash alone
++ * cannot give.
++ *
++ * FNV-1a over 64 bits collides. With a few thousand distinct runs the chance is of the order of
++ * 10^-13, which is small but is not a reason to present a match as a fact when the whole point of
++ * the instrument is to stop doing that. So three more quantities travel with the hash -- the word
++ * count, the first word and the last word -- and a second hash is accumulated with a different
++ * basis and a different multiplier. A false match then needs five quantities to agree at once,
++ * which is a different kind of claim from one hash agreeing.
++ *
++ * The witnesses are also what makes a match readable: a run's first word is the value a report
++ * prints, so it is the same number on both sides of the comparison.
++ */
++class Fingerprint final {
++ public:
++  constexpr void Add(u32 word) noexcept {
++    hash_ ^= word;
++    hash_ *= 0x100000001B3ULL;
++    // A second basis and a second multiplier, so the two hashes do not fail together.
++    second_ = (second_ ^ word) * 0x9E3779B97F4A7C15ULL;
++    second_ += word;
++    if (words_ == 0) {
++      first_word_ = word;
++    }
++    last_word_ = word;
++    ++words_;
++  }
++  [[nodiscard]] constexpr u64 value() const noexcept { return hash_; }
++  [[nodiscard]] constexpr u64 second() const noexcept { return second_; }
++  [[nodiscard]] constexpr u32 words() const noexcept { return words_; }
++  [[nodiscard]] constexpr u32 first_word() const noexcept { return first_word_; }
++  [[nodiscard]] constexpr u32 last_word() const noexcept { return last_word_; }
++  [[nodiscard]] constexpr bool empty() const noexcept { return words_ == 0; }
++
++ private:
++  u64 hash_ = 0xCBF29CE484222325ULL;
++  u64 second_ = 0x84222325CBF29CE4ULL;
++  u32 words_ = 0;
++  u32 first_word_ = 0;
++  u32 last_word_ = 0;
++};
++
++/** Everything that must agree for a run to be the same run. */
++struct RunPrint final {
++  u64 hash = 0;
++  u64 second = 0;
++  u32 words = 0;
++  u32 first_word = 0;
++  u32 last_word = 0;
++
++  [[nodiscard]] constexpr bool operator==(const RunPrint& other) const noexcept {
++    return hash == other.hash && second == other.second && words == other.words &&
++           first_word == other.first_word && last_word == other.last_word;
++  }
++
++  [[nodiscard]] constexpr bool empty() const noexcept { return words == 0; }
++};
++
++[[nodiscard]] constexpr RunPrint PrintOf(const Fingerprint& print) noexcept {
++  return RunPrint{print.value(), print.second(), print.words(), print.first_word(),
++                  print.last_word()};
++}
++
++/**
++ * What the probe says about one shape's source: the fingerprint of the words it read and what they
++ * were. Several are kept per shape, because the GPU runs behind the thread that writes.
++ */
++struct SourceClaim final {
++  u32 base_index = 0;    /**< The register index the packet writes from. */
++  u32 registers = 0;     /**< The declared count, in registers. */
++  u32 words_hashed = 0;  /**< May be fewer than `registers` when the read was clipped. */
++  u32 source_address = 0;
++  RunPrint before{};     /**< The run read before the function ran. */
++  RunPrint after{};      /**< And after it ran, so a copy that rewrites its source is visible. */
++  bool clipped = false;        /**< The read stopped at the end of physical memory. */
++  bool virtually_readable = false; /**< The same address through the virtual path. Reported, never assumed. */
++  /**
++   * One census per state. A single census shared between the two fingerprints was a defect the
++   * owner caught before the run: the "after" entry carried the counts of the words read **before**
++   * the call, so a report could have described one run of words with another run's census.
++   */
++  WordCensus census_before{};
++  WordCensus census_after{};
++};
++
++/** Which state of the source a payload matched. */
++enum class ClaimMatch : u8 {
++  kNoClaim = 0,  /**< Nothing was published for this shape. */
++  kBefore,       /**< The payload is the source as it stood before the call. */
++  kAfter,        /**< And after it. */
++  kBoth,         /**< The source did not change, so the two are the same fingerprint. */
++  kMismatch,     /**< A claim exists for this shape and no fingerprint matches. */
++};
++
++/**
++ * The claims, keyed by shape and looked up **by content**.
++ *
++ * The first design kept the last eight claims per shape and matched the newest. That would have
++ * failed exactly as the reservation journal failed (report section 65.1): the probe publishes about
++ * seventeen thousand times a second, so eight entries are a fraction of a millisecond of history
++ * and the GPU runs behind. Keeping recent things and hoping the consumer is not far behind is the
++ * mistake, not the depth.
++ *
++ * So this keeps, per shape, a bounded set of the **distinct** fingerprints ever read from the
++ * source, and the command processor asks whether a payload's fingerprint is one of them. Timing
++ * stops mattering: the data the title uploads repeats frame after frame, so the set is small and
++ * stable, and a match means this exact run of words was read from that source buffer -- which is
++ * the correspondence of data the mandate asks for, not a correspondence of shape or of address.
++ *
++ * No locking: the singleton that owns one holds the lock.
++ */
++class SourceClaimTable final {
++ public:
++  static constexpr u32 kShapes = 64;
++  /** Distinct fingerprints kept per shape. Saturation is counted, never silent. */
++  static constexpr u32 kFingerprintsPerShape = 24;
++  static constexpr u32 kNoSlot = ~0U;
++
++  struct Known final {
++    RunPrint print{};
++    u32 words = 0;
++    u64 times_published = 0;
++    u64 times_matched = 0;
++    bool from_before = false; /**< Read before the function ran. */
++    bool from_after = false;  /**< Read after it ran. */
++    bool live = false;
++    WordCensus census{};
++
++    /**
++     * Whether a match on this run is evidence about **which** buffer a payload came from.
++     *
++     * A run of N copies of one value has the same fingerprint wherever it is read, so a match on it
++     * shows that the words agree and nothing more. That is a correspondence of content, not a
++     * causal attribution, and the distinction belongs in the data rather than in a caveat at the
++     * foot of a report.
++     */
++    [[nodiscard]] constexpr bool discriminating() const noexcept {
++      return census.distinct_values > 1;
++    }
++  };
++
++  struct Shape final {
++    u32 base_index = 0;
++    u32 registers = 0;
++    u32 known_count = 0;
++    u64 published = 0;
++    u64 matched = 0;
++    u64 mismatched = 0;
++    /**
++     * Payloads compared while this shape had no claim at all -- consumed before the probe had
++     * published anything for it. Without this they would be indistinguishable from payloads that
++     * came from somewhere else, and "no claim" would read as "not from this source".
++     */
++    u64 compared_with_no_claims = 0;
++    u64 fingerprints_past_the_bound = 0;
++    u32 first_source_address = 0;
++    bool any_clipped = false;
++    bool any_virtually_readable = false;
++    bool any_not_virtually_readable = false;
++    std::array<Known, kFingerprintsPerShape> known{};
++  };
++
++  /** Records what the probe read. Publishing the same words again only bumps a counter. */
++  void Publish(const SourceClaim& claim) noexcept {
++    ++published_;
++    const u32 slot = SlotFor(claim.base_index, claim.registers);
++    if (slot == kNoSlot) {
++      ++shapes_past_the_bound_;
++      return;
++    }
++    Shape& shape = shapes_[slot];
++    ++shape.published;
++    if (shape.first_source_address == 0) {
++      shape.first_source_address = claim.source_address;
++    }
++    shape.any_clipped = shape.any_clipped || claim.clipped;
++    if (claim.virtually_readable) {
++      shape.any_virtually_readable = true;
++    } else {
++      shape.any_not_virtually_readable = true;
++    }
++    Remember(shape, claim.before, claim.words_hashed, claim.census_before, true, false);
++    if (!(claim.after == claim.before)) {
++      Remember(shape, claim.after, claim.words_hashed, claim.census_after, false, true);
++    } else {
++      // The same words: mark the one entry as both states rather than inventing a second.
++      MarkAfter(shape, claim.before, claim.words_hashed);
++    }
++  }
++
++  /** Whether this payload is a run of words the probe read from this shape's source. */
++  [[nodiscard]] ClaimMatch Compare(u32 base_index, u32 registers, const RunPrint& print,
++                                   u32 words) noexcept {
++    ++compared_;
++    // The slot is opened on demand, so a payload consumed before the probe published anything for
++    // its shape is counted against that shape instead of vanishing into a global total.
++    const u32 slot = SlotFor(base_index, registers);
++    if (slot == kNoSlot) {
++      ++no_claim_;
++      ++compared_without_a_slot_;
++      return ClaimMatch::kNoClaim;
++    }
++    Shape& shape = shapes_[slot];
++    if (shape.known_count == 0) {
++      ++no_claim_;
++      ++shape.compared_with_no_claims;
++      return ClaimMatch::kNoClaim;
++    }
++    for (Known& known : shape.known) {
++      // All five quantities, not the hash alone. A collision would have to carry the word count,
++      // the first word, the last word and a second hash with it.
++      if (!known.live || known.words != words || !(known.print == print)) {
++        continue;
++      }
++      ++known.times_matched;
++      ++shape.matched;
++      ++matched_;
++      if (known.discriminating()) {
++        ++matched_discriminating_;
++      } else {
++        ++matched_uniform_;
++      }
++      if (known.from_before && known.from_after) {
++        return ClaimMatch::kBoth;
++      }
++      return known.from_before ? ClaimMatch::kBefore : ClaimMatch::kAfter;
++    }
++    ++shape.mismatched;
++    ++mismatched_;
++    return ClaimMatch::kMismatch;
++  }
++
++  /** How many words this shape's claims were hashed over, or zero when there are none. */
++  [[nodiscard]] u32 words_needed(u32 base_index, u32 registers) const noexcept {
++    const u32 slot = FindSlot(base_index, registers);
++    if (slot == kNoSlot) {
++      return 0;
++    }
++    for (const Known& known : shapes_[slot].known) {
++      if (known.live) {
++        return known.words;
++      }
++    }
++    return 0;
++  }
++
++  [[nodiscard]] constexpr u32 shapes() const noexcept { return shapes_seen_; }
++  [[nodiscard]] constexpr const Shape& shape(u32 slot) const noexcept { return shapes_[slot]; }
++  [[nodiscard]] constexpr u64 published() const noexcept { return published_; }
++  [[nodiscard]] constexpr u64 compared() const noexcept { return compared_; }
++  [[nodiscard]] constexpr u64 matched() const noexcept { return matched_; }
++  [[nodiscard]] constexpr u64 mismatched() const noexcept { return mismatched_; }
++  [[nodiscard]] constexpr u64 no_claim() const noexcept { return no_claim_; }
++  [[nodiscard]] constexpr u64 shapes_past_the_bound() const noexcept {
++    return shapes_past_the_bound_;
++  }
++  /** Matches on a run holding more than one distinct value: the only ones that discriminate. */
++  [[nodiscard]] constexpr u64 matched_discriminating() const noexcept {
++    return matched_discriminating_;
++  }
++  /** Matches on a run of one repeated value, which shows agreement and not provenance. */
++  [[nodiscard]] constexpr u64 matched_uniform() const noexcept { return matched_uniform_; }
++  /** Comparisons made when the shape table was already full, so no shape could be opened. */
++  [[nodiscard]] constexpr u64 compared_without_a_slot() const noexcept {
++    return compared_without_a_slot_;
++  }
++  /** Every shape's count of fingerprints that did not fit, summed. */
++  [[nodiscard]] constexpr u64 fingerprints_past_the_bound() const noexcept {
++    u64 total = 0;
++    for (u32 slot = 0; slot < shapes_seen_; ++slot) {
++      total += shapes_[slot].fingerprints_past_the_bound;
++    }
++    return total;
++  }
++  /** Payloads consumed before their shape had any claim, summed. */
++  [[nodiscard]] constexpr u64 compared_before_any_claim() const noexcept {
++    u64 total = 0;
++    for (u32 slot = 0; slot < shapes_seen_; ++slot) {
++      total += shapes_[slot].compared_with_no_claims;
++    }
++    return total;
++  }
++
++ private:
++  void Remember(Shape& shape, const RunPrint& print, u32 words, const WordCensus& census,
++                bool before, bool after) noexcept {
++    for (Known& known : shape.known) {
++      if (known.live && known.words == words && known.print == print) {
++        ++known.times_published;
++        known.from_before = known.from_before || before;
++        known.from_after = known.from_after || after;
++        return;
++      }
++    }
++    if (shape.known_count >= kFingerprintsPerShape) {
++      ++shape.fingerprints_past_the_bound;
++      return;
++    }
++    Known& fresh = shape.known[shape.known_count++];
++    fresh.print = print;
++    fresh.words = words;
++    fresh.times_published = 1;
++    fresh.times_matched = 0;
++    fresh.from_before = before;
++    fresh.from_after = after;
++    fresh.live = true;
++    fresh.census = census;
++  }
++
++  void MarkAfter(Shape& shape, const RunPrint& print, u32 words) noexcept {
++    for (Known& known : shape.known) {
++      if (known.live && known.words == words && known.print == print) {
++        known.from_after = true;
++        return;
++      }
++    }
++  }
++
++  [[nodiscard]] u32 FindSlot(u32 base_index, u32 registers) const noexcept {
++    for (u32 slot = 0; slot < shapes_seen_; ++slot) {
++      if (shapes_[slot].base_index == base_index && shapes_[slot].registers == registers) {
++        return slot;
++      }
++    }
++    return kNoSlot;
++  }
++
++  [[nodiscard]] u32 SlotFor(u32 base_index, u32 registers) noexcept {
++    const u32 found = FindSlot(base_index, registers);
++    if (found != kNoSlot) {
++      return found;
++    }
++    if (shapes_seen_ >= kShapes) {
++      return kNoSlot;
++    }
++    const u32 slot = shapes_seen_++;
++    shapes_[slot] = Shape{};
++    shapes_[slot].base_index = base_index;
++    shapes_[slot].registers = registers;
++    return slot;
++  }
++
++  std::array<Shape, kShapes> shapes_{};
++  u32 shapes_seen_ = 0;
++  u64 published_ = 0;
++  u64 compared_ = 0;
++  u64 matched_ = 0;
++  u64 mismatched_ = 0;
++  u64 no_claim_ = 0;
++  u64 shapes_past_the_bound_ = 0;
++  u64 matched_discriminating_ = 0;
++  u64 matched_uniform_ = 0;
++  u64 compared_without_a_slot_ = 0;
++};
++
++}  // namespace rex::gpu
+--- a/include/rex/gpu/source_claim.h
++++ b/include/rex/gpu/source_claim.h
+@@ -0,0 +1,52 @@
++/**
++ * @file        include/rex/gpu/source_claim.h
++ *
++ * @brief       The one source-claim table of the process, and the lock that guards it.
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#pragma once
++
++#include <rex/platform.h>
++#include <rex/types.h>
++
++#include <rex/gpu/physical_read.h>
++
++/**
++ * The probe reads the source buffers on the title's thread; the command processor consumes the
++ * packets on its own. So the table is shared and the lock is here, as it is for the reservation
++ * journal, and for the same reason: rexgpu-xenos-base is static and linked into both drivers, so a
++ * singleton there would exist twice and every comparison would come back kNoClaim -- a null result
++ * produced by the instrument. This lives in rexbase, which is shared.
++ *
++ * InstanceTag() returns the table's address. Both sides report it; if they differ, the comparison
++ * says nothing and the report says so.
++ */
++namespace rex::gpu {
++
++class REX_API SourceClaims final {
++ public:
++  /** Publishes what the probe read for one shape. Called from the title's thread. */
++  static void Publish(const SourceClaim& claim);
++
++  /** Compares a payload against the claims for its shape. Called from the GPU thread. */
++  [[nodiscard]] static ClaimMatch Compare(u32 base_index, u32 registers, const RunPrint& print,
++                                          u32 words);
++
++  /** How many words a claim for this shape covers, so the caller hashes the same prefix. */
++  [[nodiscard]] static u32 WordsNeeded(u32 base_index, u32 registers);
++
++  /** A copy of the table, for a report that must not hold the lock while it formats. */
++  static void CopyInto(SourceClaimTable& out);
++
++  /** The address of the table. Equal on both sides exactly when there is one of them. */
++  [[nodiscard]] static const void* InstanceTag();
++
++ private:
++  SourceClaims() = delete;
++};
++
++}  // namespace rex::gpu
+--- a/src/base/source_claim.cpp
++++ b/src/base/source_claim.cpp
+@@ -0,0 +1,48 @@
++/**
++ * @file        src/base/source_claim.cpp
++ *
++ * @brief       The one source-claim table of the process.
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#include <rex/gpu/source_claim.h>
++
++#include <mutex>
++
++namespace rex::gpu {
++namespace {
++
++std::mutex g_lock;
++SourceClaimTable g_claims;
++
++}  // namespace
++
++void SourceClaims::Publish(const SourceClaim& claim) {
++  const std::lock_guard<std::mutex> held(g_lock);
++  g_claims.Publish(claim);
++}
++
++ClaimMatch SourceClaims::Compare(u32 base_index, u32 registers, const RunPrint& print,
++                                 u32 words) {
++  const std::lock_guard<std::mutex> held(g_lock);
++  return g_claims.Compare(base_index, registers, print, words);
++}
++
++u32 SourceClaims::WordsNeeded(u32 base_index, u32 registers) {
++  const std::lock_guard<std::mutex> held(g_lock);
++  return g_claims.words_needed(base_index, registers);
++}
++
++void SourceClaims::CopyInto(SourceClaimTable& out) {
++  const std::lock_guard<std::mutex> held(g_lock);
++  out = g_claims;
++}
++
++const void* SourceClaims::InstanceTag() {
++  return static_cast<const void*>(&g_claims);
++}
++
++}  // namespace rex::gpu
+--- a/src/base/CMakeLists.txt
++++ b/src/base/CMakeLists.txt
+@@ -30,6 +30,7 @@
+           driver_context.cpp
+           driver_select.cpp
+           emitter_journal.cpp
++          source_claim.cpp
+           platform/file.cpp
+           process_lifecycle.cpp
+           ring_buffer.cpp
+--- a/tests/unit/gpu/physical_read_test.cpp
++++ b/tests/unit/gpu/physical_read_test.cpp
+@@ -0,0 +1,592 @@
++/**
++ * @file        tests/unit/gpu/physical_read_test.cpp
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#include "rex_test.h"
++
++#include <array>
++#include <vector>
++
++#include <rex/types.h>
++
++#include <rex/gpu/physical_read.h>
++
++using rex::gpu::CanonicalPhysical;
++using rex::gpu::CensusOfWords;
++using rex::gpu::ClaimMatch;
++using rex::gpu::ClipPhysicalWords;
++using rex::gpu::Fingerprint;
++using rex::gpu::PrintOf;
++using rex::gpu::RunPrint;
++using rex::gpu::IsCanonicalQuietNaN;
++using rex::gpu::kPhysicalMemoryBytes;
++using rex::gpu::PhysicalRangeFits;
++using rex::gpu::ReadWord;
++using rex::gpu::SourceClaim;
++using rex::gpu::SourceClaimTable;
++using rex::gpu::WordCensus;
++
++namespace {
++
++constexpr u32 kQuietNaN = 0x7FC00000U;
++constexpr u32 kNegQuietNaN = 0xFFC00000U;
++constexpr u32 kOtherNaN = 0x7F800001U;
++constexpr u32 kInfinity = 0x7F800000U;
++constexpr u32 kOne = 0x3F800000U;
++
++/** A buffer of big endian words, as physical memory holds them. */
++std::vector<rex::u8> BigEndian(std::initializer_list<u32> words) {
++  std::vector<rex::u8> out;
++  for (u32 word : words) {
++    out.push_back(static_cast<rex::u8>(word >> 24));
++    out.push_back(static_cast<rex::u8>(word >> 16));
++    out.push_back(static_cast<rex::u8>(word >> 8));
++    out.push_back(static_cast<rex::u8>(word));
++  }
++  return out;
++}
++
++rex::gpu::RunPrint FingerprintOf(std::initializer_list<u32> words) {
++  Fingerprint print;
++  for (u32 word : words) {
++    print.Add(word);
++  }
++  return rex::gpu::PrintOf(print);
++}
++
++/** A print that is not any real run's, for the cases that only need something distinct. */
++rex::gpu::RunPrint Made(u64 hash, u32 words) {
++  rex::gpu::RunPrint print{};
++  print.hash = hash;
++  print.second = hash * 3 + 1;
++  print.words = words;
++  print.first_word = static_cast<u32>(hash);
++  print.last_word = static_cast<u32>(hash >> 32);
++  return print;
++}
++
++}  // namespace
++
++// ---------------------------------------------------------------------------------------------
++// The addressing convention and the aliases.
++// ---------------------------------------------------------------------------------------------
++
++REX_TEST_CASE("the clip is taken on the canonical address, so every mirror clips alike", "[gpu]") {
++  // TranslatePhysical masks with 0x1FFFFFFF itself, so these five name the same byte.
++  for (u32 window : {0x00000000U, 0x80000000U, 0xA0000000U, 0xC0000000U, 0xE0000000U}) {
++    CHECK(CanonicalPhysical(window + 0x1000U) == 0x1000U);
++    CHECK(ClipPhysicalWords(window + 0x1000U, 16) == 16U);
++  }
++  // And a mirror near the top clips the same way as the bare physical address.
++  CHECK(ClipPhysicalWords(0x1FFFFFF0U, 16) == 4U);
++  CHECK(ClipPhysicalWords(0xDFFFFFF0U, 16) == 4U);
++  CHECK(ClipPhysicalWords(0xFFFFFFF0U, 16) == 4U);
++}
++
++// ---------------------------------------------------------------------------------------------
++// The bounds of the accessible range, and the arithmetic.
++// ---------------------------------------------------------------------------------------------
++
++REX_TEST_CASE("a range inside physical memory is not clipped", "[gpu]") {
++  CHECK(ClipPhysicalWords(0, 1) == 1U);
++  CHECK(ClipPhysicalWords(0, 1024) == 1024U);
++  CHECK(PhysicalRangeFits(0x10000000U, 624));
++  // The very last word of physical memory.
++  CHECK(ClipPhysicalWords(kPhysicalMemoryBytes - 4U, 1) == 1U);
++  CHECK(PhysicalRangeFits(kPhysicalMemoryBytes - 4U, 1));
++}
++
++REX_TEST_CASE("a range that runs past the end is clipped, not refused whole", "[gpu]") {
++  // GetReadOnlyPhysicalSpan would refuse all 1024 of these. The clip keeps the 64 that exist.
++  CHECK(ClipPhysicalWords(kPhysicalMemoryBytes - 256U, 1024) == 64U);
++  CHECK_FALSE(PhysicalRangeFits(kPhysicalMemoryBytes - 256U, 1024));
++  // One word past the end yields nothing, and does not yield a partial word.
++  CHECK(ClipPhysicalWords(kPhysicalMemoryBytes - 4U, 2) == 1U);
++  CHECK(ClipPhysicalWords(kPhysicalMemoryBytes - 1U, 1) == 0U);
++}
++
++REX_TEST_CASE("no address and no count can make the arithmetic wrap", "[gpu]") {
++  // The sum is taken in 64 bits. These are the values that would wrap in 32.
++  CHECK(ClipPhysicalWords(0xFFFFFFFCU, 0xFFFFFFFFU) == 1U);  // canonical 0x1FFFFFFC: one word left
++  CHECK(ClipPhysicalWords(0x1FFFFFFCU, 0xFFFFFFFFU) == 1U);
++  CHECK(ClipPhysicalWords(0, 0xFFFFFFFFU) == kPhysicalMemoryBytes / 4U);
++  CHECK(ClipPhysicalWords(0xFFFFFFFFU, 0xFFFFFFFFU) == 0U);  // canonical 0x1FFFFFFF: no whole word
++  // A zero count asks for nothing and gets nothing, at any address.
++  CHECK(ClipPhysicalWords(0, 0) == 0U);
++  CHECK(ClipPhysicalWords(0xC0000000U, 0) == 0U);
++}
++
++// ---------------------------------------------------------------------------------------------
++// The byte order, and a read that spans pages.
++// ---------------------------------------------------------------------------------------------
++
++REX_TEST_CASE("a word is read big endian", "[gpu]") {
++  const std::array<rex::u8, 4> bytes{0x7F, 0xC0, 0x00, 0x00};
++  CHECK(ReadWord(bytes.data()) == kQuietNaN);
++  const std::array<rex::u8, 4> one{0x3F, 0x80, 0x00, 0x00};
++  CHECK(ReadWord(one.data()) == kOne);
++  // Read the other way round this would be 0x0000803F, which is a denormal and not one.
++  CHECK(ReadWord(one.data()) != 0x0000803FU);
++}
++
++REX_TEST_CASE("a read that spans a page boundary is one contiguous run", "[gpu]") {
++  // Physical memory is flat, so the only bound is its end -- a page boundary is not a bound here.
++  // This is the difference from the virtual path, which answers one page at a time.
++  constexpr u32 kPage = 4096;
++  CHECK(ClipPhysicalWords(kPage - 8U, 1024) == 1024U);
++  CHECK(PhysicalRangeFits(kPage - 8U, 1024));
++  CHECK(ClipPhysicalWords(0x1000FFFCU, 512) == 512U);
++  // Contiguity is a property of the host mapping and says nothing about the allocation: a run that
++  // fits may still cross from one allocation into another, which is why nothing here returns a
++  // verdict about allocations.
++}
++
++// ---------------------------------------------------------------------------------------------
++// The census, and the distinction the owner's reserve turns on.
++// ---------------------------------------------------------------------------------------------
++
++REX_TEST_CASE("the census counts the canonical quiet NaN apart from every other pattern",
++              "[gpu]") {
++  CHECK(IsCanonicalQuietNaN(kQuietNaN));
++  CHECK(IsCanonicalQuietNaN(kNegQuietNaN));
++  CHECK_FALSE(IsCanonicalQuietNaN(kOtherNaN));
++  CHECK_FALSE(IsCanonicalQuietNaN(kInfinity));
++  CHECK_FALSE(IsCanonicalQuietNaN(kOne));
++
++  const std::vector<rex::u8> buffer =
++      BigEndian({kQuietNaN, kNegQuietNaN, kOtherNaN, kInfinity, kOne, 0});
++  const WordCensus census = CensusOfWords(buffer.data(), 6);
++  CHECK(census.words == 6U);
++  CHECK(census.canonical_nan == 2U);
++  CHECK(census.other_nan == 1U);
++  CHECK(census.infinity == 1U);
++  CHECK(census.finite == 1U);
++  CHECK(census.zero == 1U);
++  CHECK(census.first_value == kQuietNaN);
++  CHECK(census.any_non_finite);
++  CHECK(census.first_non_finite_word == 0U);
++  // Not every word that is not finite is the canonical NaN here, so the claim must be false.
++  CHECK_FALSE(census.only_canonical_nan());
++}
++
++REX_TEST_CASE("one value repeated is told from a spread of values", "[gpu]") {
++  const std::vector<rex::u8> same = BigEndian({kQuietNaN, kQuietNaN, kQuietNaN, kQuietNaN});
++  const WordCensus one = CensusOfWords(same.data(), 4);
++  CHECK(one.distinct_values == 1U);
++  CHECK(one.canonical_nan == 4U);
++  CHECK(one.only_canonical_nan());
++  CHECK_FALSE(one.distinct_past_the_bound);
++
++  const std::vector<rex::u8> mixed =
++      BigEndian({kQuietNaN, kNegQuietNaN, kOtherNaN, 0x7FF00001U, 0xFF800002U});
++  const WordCensus spread = CensusOfWords(mixed.data(), 5);
++  CHECK(spread.distinct_values == 5U);
++  CHECK_FALSE(spread.only_canonical_nan());
++  // This is the case that the withdrawn §65.2 claim could not have told apart: every word is a NaN,
++  // and they are five different ones.
++  CHECK(spread.canonical_nan == 2U);
++  CHECK(spread.other_nan == 3U);
++}
++
++REX_TEST_CASE("the distinct count saturates and says so", "[gpu]") {
++  std::vector<rex::u8> many;
++  for (u32 i = 0; i < 40; ++i) {
++    const std::vector<rex::u8> one = BigEndian({0x3F800000U + i});
++    many.insert(many.end(), one.begin(), one.end());
++  }
++  const WordCensus census = CensusOfWords(many.data(), 40);
++  CHECK(census.distinct_values == 16U);
++  CHECK(census.distinct_past_the_bound);
++  CHECK(census.finite == 40U);
++}
++
++REX_TEST_CASE("an empty run is counted as empty and claims nothing", "[gpu]") {
++  const std::vector<rex::u8> buffer = BigEndian({kQuietNaN});
++  const WordCensus census = CensusOfWords(buffer.data(), 0);
++  CHECK(census.words == 0U);
++  CHECK_FALSE(census.any_non_finite);
++  CHECK_FALSE(census.only_canonical_nan());
++  CHECK(census.distinct_values == 0U);
++}
++
++// ---------------------------------------------------------------------------------------------
++// The fingerprint: data, not shape.
++// ---------------------------------------------------------------------------------------------
++
++REX_TEST_CASE("the fingerprint depends on the values and on their order", "[gpu]") {
++  CHECK(FingerprintOf({1, 2, 3}) == FingerprintOf({1, 2, 3}));
++  CHECK_FALSE(FingerprintOf({1, 2, 3}) == FingerprintOf({3, 2, 1}));
++  CHECK_FALSE(FingerprintOf({1, 2, 3}) == FingerprintOf({1, 2, 4}));
++  // A prefix is not the whole, so a shorter run cannot pass for a longer one.
++  CHECK_FALSE(FingerprintOf({1, 2, 3}) == FingerprintOf({1, 2}));
++  Fingerprint empty;
++  CHECK(empty.empty());
++  CHECK(empty.words() == 0U);
++}
++
++// ---------------------------------------------------------------------------------------------
++// The claim table.
++// ---------------------------------------------------------------------------------------------
++
++namespace {
++
++SourceClaim Claim(u32 base, u32 regs, u32 words, const RunPrint& before,
++                  const RunPrint& after) {
++  SourceClaim claim{};
++  claim.base_index = base;
++  claim.registers = regs;
++  claim.words_hashed = words;
++  claim.before = before;
++  claim.after = after;
++  // Two distinct values by default, so a claim discriminates unless a case says otherwise.
++  claim.census_before.distinct_values = 2;
++  claim.census_after.distinct_values = 2;
++  return claim;
++}
++
++/** A census of one repeated value: the case where a fingerprint cannot discriminate. */
++WordCensus Uniform(u64 words, u32 value) {
++  WordCensus census{};
++  census.words = words;
++  census.canonical_nan = words;
++  census.distinct_values = 1;
++  census.first_value = value;
++  census.any_non_finite = true;
++  return census;
++}
++
++/** A census of several distinct values. */
++WordCensus Varied(u64 words, u32 distinct, u32 first) {
++  WordCensus census{};
++  census.words = words;
++  census.finite = words;
++  census.distinct_values = distinct;
++  census.first_value = first;
++  return census;
++}
++
++}  // namespace
++
++REX_TEST_CASE("a payload that matches the source before the call is reported as such", "[gpu]") {
++  SourceClaimTable table;
++  const RunPrint before = FingerprintOf({kQuietNaN, kQuietNaN, kOne});
++  const RunPrint after = FingerprintOf({kOne, kOne, kOne});
++  table.Publish(Claim(0x4100, 3, 3, before, after));
++  CHECK(table.Compare(0x4100, 3, before, 3) == ClaimMatch::kBefore);
++  CHECK(table.Compare(0x4100, 3, after, 3) == ClaimMatch::kAfter);
++  CHECK(table.matched() == 2U);
++}
++
++REX_TEST_CASE("a source the call did not change reports both", "[gpu]") {
++  SourceClaimTable table;
++  const RunPrint same = FingerprintOf({kQuietNaN, kQuietNaN});
++  table.Publish(Claim(0x4100, 2, 2, same, same));
++  CHECK(table.Compare(0x4100, 2, same, 2) == ClaimMatch::kBoth);
++}
++
++REX_TEST_CASE("a payload with no claim for its shape is not a mismatch", "[gpu]") {
++  SourceClaimTable table;
++  table.Publish(Claim(0x4100, 3, 3, Made(111, 3), Made(222, 3)));
++  // A different shape entirely: nothing was published, so nothing is claimed either way.
++  CHECK(table.Compare(0x4130, 560, Made(111, 560), 560) == ClaimMatch::kNoClaim);
++  CHECK(table.no_claim() == 1U);
++  CHECK(table.mismatched() == 0U);
++}
++
++REX_TEST_CASE("a claim that exists and does not match is a mismatch, not a near miss", "[gpu]") {
++  SourceClaimTable table;
++  table.Publish(Claim(0x4100, 3, 3, Made(111, 3), Made(222, 3)));
++  CHECK(table.Compare(0x4100, 3, Made(333, 3), 3) == ClaimMatch::kMismatch);
++  CHECK(table.mismatched() == 1U);
++  CHECK(table.matched() == 0U);
++}
++
++REX_TEST_CASE("a claim hashed over fewer words is only compared against that many", "[gpu]") {
++  SourceClaimTable table;
++  const RunPrint over_two = FingerprintOf({kQuietNaN, kQuietNaN});
++  // The source read was clipped to two words although the packet declares sixteen.
++  table.Publish(Claim(0x4100, 16, 2, over_two, over_two));
++  // A payload hashed over sixteen words cannot be compared with it.
++  CHECK(table.Compare(0x4100, 16, over_two, 16) == ClaimMatch::kMismatch);
++  // Hashed over the two the claim covers, it matches, and the caller is told how many to use.
++  CHECK(table.words_needed(0x4100, 16) == 2U);
++  CHECK(table.Compare(0x4100, 16, over_two, 2) == ClaimMatch::kBoth);
++}
++
++REX_TEST_CASE("a payload matches whenever the probe ever read those words, not only recently",
++              "[gpu]") {
++  SourceClaimTable table;
++  const RunPrint first = FingerprintOf({kQuietNaN, kQuietNaN});
++  const RunPrint later = FingerprintOf({kOne, kOne});
++  table.Publish(Claim(0x4100, 2, 2, first, first));
++  // Thousands of later publications of other words must not push the first one out of reach: the
++  // table is keyed by content, and this is the property the ring of recent claims did not have.
++  for (u32 i = 0; i < 5000; ++i) {
++    table.Publish(Claim(0x4100, 2, 2, later, later));
++  }
++  CHECK(table.Compare(0x4100, 2, first, 2) == ClaimMatch::kBoth);
++  CHECK(table.Compare(0x4100, 2, later, 2) == ClaimMatch::kBoth);
++  // Publishing the same words again is counted, not duplicated.
++  CHECK(table.shape(0).known_count == 2U);
++  CHECK(table.published() == 5001U);
++}
++
++REX_TEST_CASE("the distinct fingerprints per shape have a bound and it is counted", "[gpu]") {
++  SourceClaimTable table;
++  for (u32 i = 0; i < SourceClaimTable::kFingerprintsPerShape; ++i) {
++    table.Publish(Claim(0x4100, 2, 2, Made(1000 + i, 2), Made(1000 + i, 2)));
++  }
++  CHECK(table.shape(0).known_count == SourceClaimTable::kFingerprintsPerShape);
++  CHECK(table.shape(0).fingerprints_past_the_bound == 0U);
++  table.Publish(Claim(0x4100, 2, 2, Made(9999, 2), Made(9999, 2)));
++  CHECK(table.shape(0).fingerprints_past_the_bound == 1U);
++  // And the one past the bound is honestly a mismatch rather than a silent pass.
++  CHECK(table.Compare(0x4100, 2, Made(9999, 2), 2) == ClaimMatch::kMismatch);
++}
++
++REX_TEST_CASE("a source the call rewrote is remembered in both states", "[gpu]") {
++  SourceClaimTable table;
++  const RunPrint before = FingerprintOf({kQuietNaN, kQuietNaN});
++  const RunPrint after = FingerprintOf({kOne, kOne});
++  table.Publish(Claim(0x4100, 2, 2, before, after));
++  CHECK(table.shape(0).known_count == 2U);
++  CHECK(table.Compare(0x4100, 2, before, 2) == ClaimMatch::kBefore);
++  CHECK(table.Compare(0x4100, 2, after, 2) == ClaimMatch::kAfter);
++}
++
++REX_TEST_CASE("the virtual readability of the source is recorded on both sides of the question",
++              "[gpu]") {
++  SourceClaimTable table;
++  SourceClaim readable = Claim(0x4100, 2, 2, Made(11, 2), Made(11, 2));
++  readable.virtually_readable = true;
++  readable.source_address = 0xC0001000U;
++  table.Publish(readable);
++  CHECK(table.shape(0).any_virtually_readable);
++  CHECK_FALSE(table.shape(0).any_not_virtually_readable);
++  CHECK(table.shape(0).first_source_address == 0xC0001000U);
++  // An accessible physical address is not a valid allocation, so the two answers are kept apart.
++  SourceClaim not_readable = Claim(0x4100, 2, 2, Made(22, 2), Made(22, 2));
++  not_readable.virtually_readable = false;
++  table.Publish(not_readable);
++  CHECK(table.shape(0).any_virtually_readable);
++  CHECK(table.shape(0).any_not_virtually_readable);
++}
++
++REX_TEST_CASE("a clipped read is flagged on its shape", "[gpu]") {
++  SourceClaimTable table;
++  SourceClaim clipped = Claim(0x4100, 16, 2, Made(11, 2), Made(11, 2));
++  clipped.clipped = true;
++  table.Publish(clipped);
++  CHECK(table.shape(0).any_clipped);
++  CHECK(table.words_needed(0x4100, 16) == 2U);
++}
++
++REX_TEST_CASE("the claim table has a bound on its shapes and says when it is past it",
++              "[gpu]") {
++  SourceClaimTable table;
++  for (u32 i = 0; i < SourceClaimTable::kShapes; ++i) {
++    table.Publish(Claim(0x4000 + i, 4, 4, Made(i, 4), Made(i, 4)));
++  }
++  CHECK(table.shapes() == SourceClaimTable::kShapes);
++  CHECK(table.shapes_past_the_bound() == 0U);
++  table.Publish(Claim(0x5000, 4, 4, Made(1, 4), Made(1, 4)));
++  CHECK(table.shapes_past_the_bound() == 1U);
++  CHECK(table.published() == SourceClaimTable::kShapes + 1U);
++}
++
++REX_TEST_CASE("the same base with a different count is a different shape", "[gpu]") {
++  SourceClaimTable table;
++  table.Publish(Claim(0x4100, 4, 4, Made(111, 4), Made(111, 4)));
++  CHECK(table.Compare(0x4100, 8, Made(111, 4), 4) == ClaimMatch::kNoClaim);
++  CHECK(table.Compare(0x4100, 4, Made(111, 4), 4) == ClaimMatch::kBoth);
++}
++
++// ---------------------------------------------------------------------------------------------
++// The owner's pre-launch checks, J4-19.
++// ---------------------------------------------------------------------------------------------
++
++REX_TEST_CASE("each fingerprint carries the census of its own words, not the other state's",
++              "[gpu]") {
++  SourceClaimTable table;
++  const RunPrint before = FingerprintOf({kQuietNaN, kQuietNaN, kQuietNaN});
++  const RunPrint after = FingerprintOf({kOne, 0x40000000U, 0x40400000U});
++  SourceClaim claim = Claim(0x4100, 3, 3, before, after);
++  claim.census_before = Uniform(3, kQuietNaN);
++  claim.census_after = Varied(3, 3, kOne);
++  table.Publish(claim);
++
++  // Two runs, and each must hold its own counts. Sharing one census was the defect.
++  REQUIRE(table.shape(0).known_count == 2U);
++  const SourceClaimTable::Known* before_run = nullptr;
++  const SourceClaimTable::Known* after_run = nullptr;
++  for (const SourceClaimTable::Known& known : table.shape(0).known) {
++    if (!known.live) {
++      continue;
++    }
++    if (known.print == before) {
++      before_run = &known;
++    } else if (known.print == after) {
++      after_run = &known;
++    }
++  }
++  REQUIRE(before_run != nullptr);
++  REQUIRE(after_run != nullptr);
++  CHECK(before_run->from_before);
++  CHECK_FALSE(before_run->from_after);
++  CHECK(before_run->census.canonical_nan == 3U);
++  CHECK(before_run->census.distinct_values == 1U);
++  CHECK(after_run->from_after);
++  CHECK_FALSE(after_run->from_before);
++  CHECK(after_run->census.finite == 3U);
++  CHECK(after_run->census.distinct_values == 3U);
++  CHECK(after_run->census.canonical_nan == 0U);
++}
++
++REX_TEST_CASE("a match on a uniform run is content agreement, not a causal attribution", "[gpu]") {
++  SourceClaimTable table;
++  const RunPrint uniform = FingerprintOf({kQuietNaN, kQuietNaN, kQuietNaN, kQuietNaN});
++  SourceClaim claim = Claim(0x4100, 4, 4, uniform, uniform);
++  claim.census_before = Uniform(4, kQuietNaN);
++  claim.census_after = claim.census_before;
++  table.Publish(claim);
++
++  CHECK(table.Compare(0x4100, 4, uniform, 4) == ClaimMatch::kBoth);
++  // Four copies of one value have this fingerprint wherever they are read, so the match
++  // discriminates nothing and the table must say so.
++  CHECK(table.matched_uniform() == 1U);
++  CHECK(table.matched_discriminating() == 0U);
++  CHECK_FALSE(table.shape(0).known[0].discriminating());
++}
++
++REX_TEST_CASE("a match on a varied run does discriminate between buffers", "[gpu]") {
++  SourceClaimTable table;
++  const RunPrint varied = FingerprintOf({kOne, kQuietNaN, 0x40000000U, kNegQuietNaN});
++  SourceClaim claim = Claim(0x4100, 4, 4, varied, varied);
++  claim.census_before = Varied(4, 4, kOne);
++  claim.census_after = claim.census_before;
++  table.Publish(claim);
++
++  CHECK(table.Compare(0x4100, 4, varied, 4) == ClaimMatch::kBoth);
++  CHECK(table.matched_discriminating() == 1U);
++  CHECK(table.matched_uniform() == 0U);
++  CHECK(table.shape(0).known[0].discriminating());
++}
++
++REX_TEST_CASE("a payload consumed before any claim is counted against its shape, not lost",
++              "[gpu]") {
++  SourceClaimTable table;
++  // The GPU consumes two packets of this shape before the probe has published anything.
++  CHECK(table.Compare(0x4130, 560, Made(111, 560), 560) == ClaimMatch::kNoClaim);
++  CHECK(table.Compare(0x4130, 560, Made(222, 560), 560) == ClaimMatch::kNoClaim);
++  // The shape exists now, with no claims and two comparisons recorded against it.
++  REQUIRE(table.shapes() == 1U);
++  CHECK(table.shape(0).base_index == 0x4130U);
++  CHECK(table.shape(0).known_count == 0U);
++  CHECK(table.shape(0).compared_with_no_claims == 2U);
++  CHECK(table.compared_before_any_claim() == 2U);
++  CHECK(table.mismatched() == 0U);  // not a mismatch: nothing was claimed to mismatch
++
++  // A claim arriving later does not erase the record of what preceded it.
++  table.Publish(Claim(0x4130, 560, 560, Made(111, 560), Made(111, 560)));
++  CHECK(table.compared_before_any_claim() == 2U);
++  CHECK(table.Compare(0x4130, 560, Made(111, 560), 560) == ClaimMatch::kBoth);
++  CHECK(table.shape(0).compared_with_no_claims == 2U);
++}
++
++REX_TEST_CASE("a comparison made when the shape table is full is counted apart", "[gpu]") {
++  SourceClaimTable table;
++  for (u32 i = 0; i < SourceClaimTable::kShapes; ++i) {
++    table.Publish(Claim(0x4000 + i, 4, 4, Made(i + 1, 4), Made(i + 1, 4)));
++  }
++  CHECK(table.shapes() == SourceClaimTable::kShapes);
++  // No slot can be opened for this one, so the comparison is not evidence about anything.
++  CHECK(table.Compare(0x5000, 4, Made(777, 4), 4) == ClaimMatch::kNoClaim);
++  CHECK(table.compared_without_a_slot() == 1U);
++  CHECK(table.compared_before_any_claim() == 0U);
++}
++
++REX_TEST_CASE("both saturations are reportable as totals", "[gpu]") {
++  SourceClaimTable table;
++  // Fill one shape's runs past the bound.
++  for (u32 i = 0; i < SourceClaimTable::kFingerprintsPerShape + 5U; ++i) {
++    table.Publish(Claim(0x4100, 4, 4, Made(1000 + i, 4), Made(1000 + i, 4)));
++  }
++  CHECK(table.fingerprints_past_the_bound() == 5U);
++  // And the shape table itself.
++  for (u32 i = 1; i < SourceClaimTable::kShapes; ++i) {
++    table.Publish(Claim(0x4200 + i, 4, 4, Made(i, 4), Made(i, 4)));
++  }
++  CHECK(table.shapes() == SourceClaimTable::kShapes);
++  table.Publish(Claim(0x6000, 4, 4, Made(1, 4), Made(1, 4)));
++  CHECK(table.shapes_past_the_bound() == 1U);
++  CHECK(table.fingerprints_past_the_bound() == 5U);
++}
++
++REX_TEST_CASE("a hash collision is caught by the witnesses that travel with it", "[gpu]") {
++  SourceClaimTable table;
++  const RunPrint real = FingerprintOf({kOne, kQuietNaN, 0x40000000U});
++  SourceClaim claim = Claim(0x4100, 3, 3, real, real);
++  claim.census_before = Varied(3, 3, kOne);
++  claim.census_after = claim.census_before;
++  table.Publish(claim);
++
++  // The genuine run matches.
++  CHECK(table.Compare(0x4100, 3, real, 3) == ClaimMatch::kBoth);
++
++  // Now the case a single hash could not survive: a different run whose first hash happens to
++  // equal the real one. Four other quantities disagree, so it is a mismatch.
++  RunPrint forged = real;
++  forged.second ^= 1ULL;
++  CHECK_FALSE(forged == real);
++  CHECK(table.Compare(0x4100, 3, forged, 3) == ClaimMatch::kMismatch);
++
++  RunPrint wrong_first = real;
++  wrong_first.first_word ^= 1U;
++  CHECK(table.Compare(0x4100, 3, wrong_first, 3) == ClaimMatch::kMismatch);
++
++  RunPrint wrong_last = real;
++  wrong_last.last_word ^= 1U;
++  CHECK(table.Compare(0x4100, 3, wrong_last, 3) == ClaimMatch::kMismatch);
++
++  RunPrint wrong_count = real;
++  wrong_count.words = 2;
++  CHECK(table.Compare(0x4100, 3, wrong_count, 2) == ClaimMatch::kMismatch);
++}
++
++REX_TEST_CASE("the two hashes of a run do not move together", "[gpu]") {
++  // Flipping one word must change both hashes, so one basis failing does not take the other with
++  // it. Checked over a run long enough to exercise the multiply chain.
++  Fingerprint a;
++  Fingerprint b;
++  for (u32 i = 0; i < 64; ++i) {
++    a.Add(0x3F800000U + i);
++    b.Add(0x3F800000U + i + (i == 31 ? 1U : 0U));
++  }
++  CHECK(a.value() != b.value());
++  CHECK(a.second() != b.second());
++  CHECK(a.words() == b.words());
++  CHECK(a.first_word() == b.first_word());
++  CHECK(a.last_word() == b.last_word());
++  // The two hashes differ from each other as well, so they are not one quantity under two names.
++  CHECK(a.value() != a.second());
++}
++
++REX_TEST_CASE("the witnesses are the values a report prints", "[gpu]") {
++  Fingerprint print;
++  print.Add(kNegQuietNaN);
++  print.Add(kOne);
++  print.Add(kQuietNaN);
++  CHECK(print.first_word() == kNegQuietNaN);
++  CHECK(print.last_word() == kQuietNaN);
++  CHECK(print.words() == 3U);
++  const RunPrint run = PrintOf(print);
++  CHECK(run.first_word == kNegQuietNaN);
++  CHECK(run.last_word == kQuietNaN);
++  CHECK(run.words == 3U);
++  CHECK_FALSE(run.empty());
++  CHECK(RunPrint{}.empty());
++}
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -39,6 +39,7 @@
+   gpu/constant_watch_test.cpp
+   gpu/descriptor_watch_test.cpp
+   gpu/emitter_join_test.cpp
++  gpu/physical_read_test.cpp
+   gpu/dxbc_operand_test.cpp
+   gpu/present_policy_test.cpp
+   gpu/vblank_pacing_test.cpp

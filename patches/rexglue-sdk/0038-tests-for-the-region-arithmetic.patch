@@ -1,0 +1,287 @@
+diff -u -r --unidirectional-new-file a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+--- a/src/gpu/xenos/command_processor.cpp	2026-12-04 16:20:35.299893994 +0100
++++ b/src/gpu/xenos/command_processor.cpp	2026-12-04 16:21:34.153620375 +0100
+@@ -446,8 +446,10 @@
+  */
+ namespace {
+ 
+-constexpr u32 kConstantRegions = 8;
+-constexpr u32 kConstantsPerRegion = 256 / kConstantRegions;
++// The region band and its width live in gpu/xenos/constant_watch.h, with the arithmetic that uses
++// them and its synthetic tests. Aliased here rather than redefined, so the two can never drift.
++constexpr u32 kConstantRegions = rex::gpu::kFloatConstantRegions;
++constexpr u32 kConstantsPerRegion = rex::gpu::kConstantsPerFloatRegion;
+ 
+ struct ConstantWriteCounts {
+   u64 from_ring[kConstantRegions];
+@@ -522,6 +524,18 @@
+   return tally;
+ }
+ 
++/**
++ * The first sighting per region (D-025, J4-10). The bookkeeping is RegionFirsts from
++ * gpu/xenos/constant_watch.h, which carries the synthetic tests the census of report section 55
++ * found missing, including the case of a region index past the bound. The arrays in
++ * ConstantWriteCounts stay as the report's view of it; this object is what decides whether a
++ * sighting is the first, and it is never reset.
++ */
++rex::gpu::RegionFirsts& RegionFirstSightings() {
++  static rex::gpu::RegionFirsts firsts;
++  return firsts;
++}
++
+ rex::gpu::ConstantLoadWatch& ConstantWatch() {
+   static rex::gpu::ConstantLoadWatch watch = [] {
+     rex::gpu::ConstantLoadWatch fresh;
+@@ -538,7 +552,7 @@
+ /** start_index and count are in dwords from the first float constant; four dwords a constant. */
+ void CountConstantWrites(u64* by_region, u32 start_index, u32 count) {
+   for (u32 i = 0; i < count; ++i) {
+-    const u32 constant = (start_index + i) / 4;
++    const u32 constant = (start_index + i) / 4;  // already in dwords from c0, not a register index
+     if (constant < 256) {
+       ++by_region[constant / kConstantsPerRegion];
+     }
+@@ -701,9 +715,9 @@
+   // finite values sitting in c0 to c31 contradicted. The shape of the value is counted with it,
+   // so a region holding values that are not finite can be told from a region the title fills
+   // with them.
+-  if (index >= 0x4000 && index < 0x4400) {
+-    const u32 constant = (index - 0x4000) / 4;
+-    const u32 region = constant / kConstantsPerRegion;
++  if (rex::gpu::InFloatConstantBlock(index)) {
++    const u32 constant = rex::gpu::ConstantOfRegister(index);
++    const u32 region = rex::gpu::RegionOfConstant(constant);
+     ConstantWriteCounts& counts = ConstantWrites();
+     ++counts.at_the_register[region];
+     // The split (D-025, J4-08, mandate A). An infinity comes from a division or a reciprocal of
+@@ -726,7 +740,7 @@
+         counts.first_constant = constant;
+         counts.first_value = value;
+       }
+-      if (!counts.region_seen[region]) {
++      if (RegionFirstSightings().Note(region, constant, value)) {
+         counts.region_seen[region] = true;
+         counts.region_constant[region] = constant;
+         counts.region_value[region] = value;
+diff -u -r --unidirectional-new-file a/src/gpu/xenos/constant_watch.h b/src/gpu/xenos/constant_watch.h
+--- a/src/gpu/xenos/constant_watch.h	2026-12-04 16:20:35.301237367 +0100
++++ b/src/gpu/xenos/constant_watch.h	2026-12-04 16:21:13.678908332 +0100
+@@ -315,4 +315,88 @@
+                    static_cast<u32>(low - kBegin)};
+ }
+ 
++/**
++ * The region arithmetic of patches 0030, 0032 and 0034, and the first sighting per region of 0034.
++ *
++ * Those four instruments carry most of the conclusions of this investigation and had no synthetic
++ * tests at all, which the census of report section 55 recorded as the main weakness of the
++ * evidence. The arithmetic was inline in command_processor.cpp, so it could not be tested where it
++ * stood. It is moved here unchanged and the call site now uses these functions, so the tests cover
++ * the code that runs rather than a second copy of it -- a parallel copy would pass its tests while
++ * the real path kept any defect it had.
++ *
++ * The float constant block is register indices 0x4000 to 0x43FF, four dwords a constant, c0 to
++ * c255, divided into eight regions of thirty-two constants.
++ */
++constexpr u32 kFloatConstantRegions = 8;
++constexpr u32 kConstantsPerFloatRegion = 256 / kFloatConstantRegions;
++
++[[nodiscard]] constexpr bool InFloatConstantBlock(u32 register_index) noexcept {
++  return register_index >= 0x4000 && register_index < 0x4400;
++}
++
++/** Undefined outside the block; guard with InFloatConstantBlock first. */
++[[nodiscard]] constexpr u32 ConstantOfRegister(u32 register_index) noexcept {
++  return (register_index - 0x4000) / 4;
++}
++
++[[nodiscard]] constexpr u32 RegionOfConstant(u32 constant) noexcept {
++  return constant / kConstantsPerFloatRegion;
++}
++
++/**
++ * The first value that is not a number in each region, with the constant that carried it.
++ *
++ * One record for the whole run said nothing useful: the contamination appears in several regions in
++ * the same second, and which constant of each goes first is the question. Kept across the one
++ * second reset of the counters, because a first sighting reported again every second would stop
++ * being a first sighting.
++ *
++ * A region index past the bound is counted and never written, so an out of range region shows up as
++ * a number in the report instead of corrupting the neighbouring field. The band is fixed at eight
++ * by the block, so that case means a caller computed the region wrongly, not that the title did
++ * something new.
++ */
++class RegionFirsts final {
++ public:
++  /** Returns true when this call is the one that recorded the sighting. */
++  constexpr bool Note(u32 region, u32 constant, u32 value) noexcept {
++    if (region >= kFloatConstantRegions) {
++      ++past_the_bound_;
++      return false;
++    }
++    if (seen_[region]) {
++      return false;
++    }
++    seen_[region] = true;
++    constant_[region] = constant;
++    value_[region] = value;
++    return true;
++  }
++
++  [[nodiscard]] constexpr bool seen(u32 region) const noexcept {
++    return region < kFloatConstantRegions && seen_[region];
++  }
++  [[nodiscard]] constexpr u32 constant(u32 region) const noexcept {
++    return region < kFloatConstantRegions ? constant_[region] : 0;
++  }
++  [[nodiscard]] constexpr u32 value(u32 region) const noexcept {
++    return region < kFloatConstantRegions ? value_[region] : 0;
++  }
++  [[nodiscard]] constexpr u32 past_the_bound() const noexcept { return past_the_bound_; }
++  [[nodiscard]] constexpr u32 regions_seen() const noexcept {
++    u32 count = 0;
++    for (u32 region = 0; region < kFloatConstantRegions; ++region) {
++      count += seen_[region] ? 1 : 0;
++    }
++    return count;
++  }
++
++ private:
++  bool seen_[kFloatConstantRegions] = {};
++  u32 constant_[kFloatConstantRegions] = {};
++  u32 value_[kFloatConstantRegions] = {};
++  u32 past_the_bound_ = 0;
++};
++
+ }  // namespace rex::gpu
+diff -u -r --unidirectional-new-file a/tests/unit/gpu/constant_watch_test.cpp b/tests/unit/gpu/constant_watch_test.cpp
+--- a/tests/unit/gpu/constant_watch_test.cpp	2026-12-04 16:20:35.302060772 +0100
++++ b/tests/unit/gpu/constant_watch_test.cpp	2026-12-04 16:22:14.906257116 +0100
+@@ -14,6 +14,11 @@
+ #include "gpu/xenos/constant_watch.h"
+ 
+ using rex::gpu::BlockClip;
++using rex::gpu::ConstantOfRegister;
++using rex::gpu::InFloatConstantBlock;
++using rex::gpu::RegionFirsts;
++using rex::gpu::RegionOfConstant;
++using rex::gpu::kFloatConstantRegions;
+ using rex::gpu::ClipToFloatConstants;
+ using rex::gpu::ConstantLoadWatch;
+ using rex::gpu::FloatShape;
+@@ -301,3 +306,113 @@
+   REQUIRE(watch.ranges() == 1);
+   CHECK(watch.range(0).first_constant == 0);
+ }
++
++// The region arithmetic and the first sighting per region, carried by patches 0030, 0032 and 0034.
++// Those four instruments hold most of the conclusions of this investigation and had no tests, which
++// the census of report section 55 recorded as the main weakness of the evidence. The cases below
++// follow the list the owner set: capacity overflow, region limits, offsets, occurrence counters,
++// and telling an integer bit pattern from a float one.
++
++REX_TEST_CASE("the block is bounded at both ends, and nothing outside it is a constant", "[gpu]") {
++  CHECK_FALSE(InFloatConstantBlock(0x3FFF));  // the register below the first
++  CHECK(InFloatConstantBlock(0x4000));        // the first dword of c0
++  CHECK(InFloatConstantBlock(0x43FF));        // the last dword of c255
++  CHECK_FALSE(InFloatConstantBlock(0x4400));  // the first past the end, a fetch constant
++  CHECK_FALSE(InFloatConstantBlock(0));
++  CHECK_FALSE(InFloatConstantBlock(~0U));
++}
++
++REX_TEST_CASE("every dword of a constant maps to that constant, not to a neighbour", "[gpu]") {
++  // The offset case: a register index need not sit on a constant boundary, and an instrument that
++  // divided before subtracting the base would file three dwords of four under the wrong constant.
++  for (u32 dword = 0; dword < 4; ++dword) {
++    CHECK(ConstantOfRegister(0x4000 + dword) == 0);
++    CHECK(ConstantOfRegister(0x4000 + 4 * 37 + dword) == 37);
++    CHECK(ConstantOfRegister(0x4000 + 4 * 255 + dword) == 255);
++  }
++}
++
++REX_TEST_CASE("the region limits fall where the report says they do", "[gpu]") {
++  CHECK(RegionOfConstant(0) == 0);
++  CHECK(RegionOfConstant(31) == 0);    // the last of region 0
++  CHECK(RegionOfConstant(32) == 1);    // the first of region 1
++  CHECK(RegionOfConstant(63) == 1);
++  CHECK(RegionOfConstant(64) == 2);    // c64, the start of the contaminated band
++  CHECK(RegionOfConstant(191) == 5);   // c191, its end
++  CHECK(RegionOfConstant(224) == 7);
++  CHECK(RegionOfConstant(255) == kFloatConstantRegions - 1);
++}
++
++REX_TEST_CASE("the constants named in the report land in the regions the report names", "[gpu]") {
++  // Section 46 reported first sightings at c4, c32, c92, c96, c128, c164, c192 and c229. If the
++  // arithmetic were wrong those lines would have named the wrong regions, so the mapping is pinned.
++  CHECK(RegionOfConstant(4) == 0);
++  CHECK(RegionOfConstant(32) == 1);
++  CHECK(RegionOfConstant(92) == 2);
++  CHECK(RegionOfConstant(96) == 3);
++  CHECK(RegionOfConstant(128) == 4);
++  CHECK(RegionOfConstant(164) == 5);
++  CHECK(RegionOfConstant(192) == 6);
++  CHECK(RegionOfConstant(229) == 7);
++}
++
++REX_TEST_CASE("a first sighting is recorded once and never overwritten", "[gpu]") {
++  RegionFirsts firsts;
++  CHECK(firsts.regions_seen() == 0);
++  CHECK_FALSE(firsts.seen(2));
++  REQUIRE(firsts.Note(2, 92, 0xFFC00000U));
++  CHECK(firsts.seen(2));
++  CHECK(firsts.constant(2) == 92);
++  CHECK(firsts.value(2) == 0xFFC00000U);
++  // The occurrence counter case: later writes to the same region must change nothing at all.
++  CHECK_FALSE(firsts.Note(2, 95, 0x7FC00000U));
++  CHECK(firsts.constant(2) == 92);
++  CHECK(firsts.value(2) == 0xFFC00000U);
++  CHECK(firsts.regions_seen() == 1);
++}
++
++REX_TEST_CASE("regions are recorded apart, so five regions in one second stay five", "[gpu]") {
++  RegionFirsts firsts;
++  const u32 constants[] = {4, 32, 92, 164, 229};
++  const u32 values[] = {0x7FC00000U, 0x7FC00000U, 0xFFC00000U, 0xFFC00000U, 0xFFC00000U};
++  for (u32 i = 0; i < 5; ++i) {
++    REQUIRE(firsts.Note(RegionOfConstant(constants[i]), constants[i], values[i]));
++  }
++  CHECK(firsts.regions_seen() == 5);
++  CHECK(firsts.value(0) == 0x7FC00000U);
++  CHECK(firsts.value(2) == 0xFFC00000U);
++  CHECK_FALSE(firsts.seen(3));  // c96 came 2.001 seconds later and must not be implied here
++  CHECK(firsts.past_the_bound() == 0);
++}
++
++REX_TEST_CASE("a region index past the bound is counted, never written", "[gpu]") {
++  // The capacity overflow case. The band is fixed at eight by the block, so this means a caller
++  // computed the region wrongly; it must show as a number in the report, not as a neighbouring
++  // field quietly overwritten.
++  RegionFirsts firsts;
++  REQUIRE(firsts.Note(7, 255, 0x7FC00000U));
++  CHECK_FALSE(firsts.Note(kFloatConstantRegions, 256, 0xDEADBEEFU));
++  CHECK_FALSE(firsts.Note(~0U, 0, 0x7FC00000U));
++  CHECK(firsts.past_the_bound() == 2);
++  CHECK(firsts.regions_seen() == 1);
++  CHECK(firsts.constant(7) == 255);
++  CHECK(firsts.seen(kFloatConstantRegions) == false);
++  CHECK(firsts.constant(kFloatConstantRegions) == 0);
++}
++
++REX_TEST_CASE("a full exponent is not proof of a float, and the suite says so", "[gpu]") {
++  // Section 54.2: level 1 is a bit pattern compatible with a NaN, and that is all ShapeOf can see.
++  // These are the patterns actually met in the title's state structure. The integers among them
++  // classify as NaN by shape, which is correct behaviour for a bit test and a limit of every
++  // conclusion drawn from it. Encoded here so the limit cannot be rediscovered as a surprise.
++  CHECK(ShapeOf(0xFFFFFFFFU) == FloatShape::kNaN);  // the integer -1
++  CHECK(ShapeOf(0xFFFFFFD0U) == FloatShape::kNaN);  // the integer -48
++  CHECK(ShapeOf(0xFFCA3000U) == FloatShape::kNaN);  // looks far more like an address
++  CHECK(ShapeOf(0xFFFF0000U) == FloatShape::kNaN);  // looks like a mask
++  // And the patterns that are genuinely floats, for contrast.
++  CHECK(ShapeOf(0x7FC00000U) == FloatShape::kNaN);       // the canonical quiet NaN
++  CHECK(ShapeOf(0x7F800000U) == FloatShape::kInfinity);  // a full exponent, empty mantissa
++  CHECK(ShapeOf(0x007FFFFFU) == FloatShape::kFinite);    // the largest denormal
++  CHECK(ShapeOf(0x3F800000U) == FloatShape::kFinite);    // 1.0f
++  CHECK(ShapeOf(0x80000000U) == FloatShape::kZero);      // negative zero
++}

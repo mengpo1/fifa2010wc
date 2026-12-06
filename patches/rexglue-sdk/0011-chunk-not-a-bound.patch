@@ -1,0 +1,390 @@
+fifa2010wc patch 0011 for ReXGlue v0.11.0 (a3e1d82), revised: a chunk does not bound the walk
+of *its own* parent function
+
+Need (D-025, J3-12). A pointer of the game's data can name a function at an address inside
+another function, and our configuration carries thousands of those. The region
+0x8365B530-0x8365B7F8 of the module is one real function -- one prologue, `stwu r1,-400(r1)`,
+three places that release that frame -- cut into sixteen pieces that way. One piece carries
+`bdnz 0x8365b740`, and 0x8365B740 is not a function entry but an address inside the
+neighbouring piece, so the builder wrote
+
+    if (ctx.ctr.u32 != 0) { /* branch to 0x8365B740 outside function */ return; }
+
+a return without the epilogue: the 400 bytes were never released, the caller returned 400 bytes
+low, the saved register area of *its* caller was smashed, r31 lost the base of the module's
+data, and the render thread died reading through it. No local emission can repair that site --
+C++ does not jump into the middle of another function, and the target is not a function entry
+-- so the pieces have to be one function again.
+
+Cause: the configuration already has the notion, a `[functions]` entry with a `parent` being a
+chunk of it, and RegisterChunk records it; but nothing makes it mean anything for the walk.
+BuildKnownFunctions keeps every node whose authority is not kHelper, a chunk is kConfig, so a
+chunk lands in the set that bounds a function's walk: DiscoverBlocks stops the parent on it and
+is_internal_target refuses a branch into it. The map chunks_by_parent that phase_register fills
+is never read anywhere.
+
+Change, and what the first version of this patch got wrong. The first version left every chunk
+out of BuildKnownFunctions, which is too much: a chunk then stopped bounding *every* function,
+so an unrelated body whose extent reached it would absorb code that is not its own. An
+independent review named that (D-030, J3-20). The graph now keeps the declared parent of each
+chunk, DiscoverBlocks takes that map, and a chunk fails to bound exactly one walk: its parent's.
+Every other function still stops at it. The chunk keeps its own node and its own body, so an
+indirect call to that address still resolves -- no entry is taken away, which J3-14 requires.
+
+Tests (tests/unit/codegen/chunk_not_a_bound_test.cpp, run in checkPhase), on synthetic images,
+no game data: a branch into a chunk of the body is a jump inside it, no return is written, and
+the frame the prologue allocated is released in that same body; the chunk keeps a body and a
+registration of its own, so an indirect call resolves; a chunk of *another* function still
+bounds this one; two parents keep their own chunks apart; and an ordinary seed still cuts, which
+holds the change to the case it is for.
+
+What these tests do not do, and what does: the unit harness asserts on the text the generator
+writes. It cannot compile and run that text -- `rexglue recompile-tests` needs a PowerPC
+assembler and linked images, which this project's sandbox has not -- so the execution evidence
+is the measurement on the module: five sentinels over the chain of the crash, through a whole
+run, saw neither r1 nor r31 change (report §11.8).
+
+Provenance: written for this project against v0.11.0 (a3e1d82). Not a patch of project A: its
+series holds nothing about this path. Touches no XEX or cryptography file (O3, D-015).
+
+diff -ruN a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
+--- a/src/codegen/function_graph.cpp
++++ b/src/codegen/function_graph.cpp
+@@ -1377,8 +1377,11 @@
+   REXCG_TRACE("FunctionGraph::SealAll: all {} functions sealed", tables_->functions.size());
+ }
+ 
+-void FunctionGraph::RegisterChunk(u32 base, u32 size) {
++void FunctionGraph::RegisterChunk(u32 base, u32 size, u32 parent) {
+   chunks_.emplace_back(base, size);
++  if (parent) {
++    chunk_parents_[base] = parent;
++  }
+   REXCG_TRACE("FunctionGraph: registered chunk 0x{:08X}-0x{:08X}", base, base + size);
+ }
+ 
+diff -ruN a/src/codegen/function_graph.h b/src/codegen/function_graph.h
+--- a/src/codegen/function_graph.h
++++ b/src/codegen/function_graph.h
+@@ -153,8 +153,15 @@
+   /** Sets the reader for null dword checks. */
+   void SetMemoryReader(MemoryReader reader) { memory_reader_ = std::move(reader); }
+ 
++  /**
++   * The declared parent of each chunk, by chunk entry. A chunk is part of that parent and of
++   * no other function: it must not bound the walk of its parent, and it must keep bounding
++   * every other function's walk, or an unrelated body would absorb it.
++   */
++  const std::unordered_map<u32, u32>& ChunkParents() const { return chunk_parents_; }
++
+   /** Registers a chunk, an address range claimed by config that blocks vacancy. */
+-  void RegisterChunk(u32 base, u32 size);
++  void RegisterChunk(u32 base, u32 size, u32 parent = 0);
+ 
+   /**
+    * Reports whether a region is vacant for absorption.
+@@ -190,6 +197,7 @@
+ 
+   std::unique_ptr<Tables> tables_ = std::make_unique<Tables>();
+   std::vector<std::pair<u32, u32>> chunks_;
++  std::unordered_map<u32, u32> chunk_parents_;
+   MemoryReader memory_reader_;
+ 
+   void NotifyFunctionAdded(FunctionNode* new_function);
+diff -ruN a/src/codegen/function_scanner.cpp b/src/codegen/function_scanner.cpp
+--- a/src/codegen/function_scanner.cpp
++++ b/src/codegen/function_scanner.cpp
+@@ -567,7 +567,24 @@
+ BlockDiscoveryResult DiscoverBlocks(
+     DecodedBinary& decoded, const Limits& limits, u32 entry_point,
+     const CodeRegion& containing_region, const std::unordered_set<u32>& known_functions,
+-    u32 pdata_size, const std::unordered_map<u32, JumpTable>* manual_switch_tables) {
++    u32 pdata_size, const std::unordered_map<u32, JumpTable>* manual_switch_tables,
++    const std::unordered_map<u32, u32>* chunk_parents) {
++  // A chunk declared part of this very function does not bound its walk: the blocks of the
++  // parent reach through it, a branch into it is a label of the parent, and the frame the
++  // prologue of the parent allocated is the one every path releases. A chunk of another
++  // function keeps bounding this one, so no unrelated body absorbs it (fifa2010wc patch 0011).
++  const auto bounds = [&](u32 address) {
++    if (!known_functions.contains(address)) {
++      return false;
++    }
++    if (chunk_parents) {
++      const auto found = chunk_parents->find(address);
++      if (found != chunk_parents->end() && found->second == entry_point) {
++        return false;
++      }
++    }
++    return true;
++  };
+   BlockDiscoveryResult result;
+   std::unordered_set<u32> visited;
+   std::unordered_set<u32> block_starts;
+@@ -646,7 +663,7 @@
+           if (t < func_start || t >= func_end) {
+             return false;
+           }
+-          if (t != entry_point && known_functions.contains(t)) {
++          if (t != entry_point && bounds(t)) {
+             return false;
+           }
+           return true;
+@@ -711,7 +728,7 @@
+               if (t == 0)
+                 continue;
+ 
+-              if (t != entry_point && known_functions.contains(t)) {
++              if (t != entry_point && bounds(t)) {
+                 if (jt_is_manual) {
+                   REXCG_WARN(
+                       "discoverBlocks: manual jump table at bctr 0x{:08X} has target 0x{:08X} "
+@@ -782,7 +799,7 @@
+       }
+ 
+       addr += 4;
+-      if (addr != entry_point && known_functions.contains(addr)) {
++      if (addr != entry_point && bounds(addr)) {
+         block.size = addr - block_start;
+         result.fall_throughs.insert(addr);
+         result.tail_calls.push_back(addr);
+diff -ruN a/src/codegen/function_scanner.h b/src/codegen/function_scanner.h
+--- a/src/codegen/function_scanner.h
++++ b/src/codegen/function_scanner.h
+@@ -73,7 +73,8 @@
+ BlockDiscoveryResult DiscoverBlocks(
+     DecodedBinary& decoded, const Limits& limits, u32 entry_point,
+     const CodeRegion& containing_region, const std::unordered_set<u32>& known_functions,
+-    u32 pdata_size = 0, const std::unordered_map<u32, JumpTable>* manual_switch_tables = nullptr);
++    u32 pdata_size = 0, const std::unordered_map<u32, JumpTable>* manual_switch_tables = nullptr,
++    const std::unordered_map<u32, u32>* chunk_parents = nullptr);
+ 
+ /**
+  * Finds where a function without a declared extent ends at a return. A return is a cut when no
+diff -ruN a/src/codegen/phase_discover.cpp b/src/codegen/phase_discover.cpp
+--- a/src/codegen/phase_discover.cpp
++++ b/src/codegen/phase_discover.cpp
+@@ -80,13 +80,15 @@
+   }
+ 
+   auto result = DiscoverBlocks(decoded, ctx.GetLimits(), func_addr, *region, known_functions,
+-                               pdata_size, &ctx.GetConfig().switch_tables);
++                               pdata_size, &ctx.GetConfig().switch_tables,
++                               &ctx.graph.ChunkParents());
+ 
+   if (node->GetAuthority() == FunctionAuthority::kGapFill && pdata_size == 0) {
+     if (const auto cut = FindReturnCut(result, func_addr)) {
+       REXCG_TRACE("GapFill: cut sub_{:08X} after the return at 0x{:08X}", func_addr, *cut - 4);
+       result = DiscoverBlocks(decoded, ctx.GetLimits(), func_addr, *region, known_functions,
+-                              *cut - func_addr, &ctx.GetConfig().switch_tables);
++                              *cut - func_addr, &ctx.GetConfig().switch_tables,
++                              &ctx.graph.ChunkParents());
+     }
+   }
+ 
+diff -ruN a/src/codegen/phase_register.cpp b/src/codegen/phase_register.cpp
+--- a/src/codegen/phase_register.cpp
++++ b/src/codegen/phase_register.cpp
+@@ -712,7 +712,7 @@
+     config_funcs++;
+ 
+     if (cfg.IsChunk()) {
+-      graph.RegisterChunk(address, size);
++      graph.RegisterChunk(address, size, cfg.parent);
+       config_chunks++;
+     }
+   }
+diff -ruN a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -235,6 +235,7 @@
+   codegen/function_table_base_test.cpp
+   codegen/skip_lr_test.cpp
+   codegen/call_usage_test.cpp
++  codegen/chunk_not_a_bound_test.cpp
+   codegen/branch_to_own_base_test.cpp
+   codegen/ctr_branch_test.cpp
+   codegen/conditional_branch_function_test.cpp
+diff -ruN a/tests/unit/codegen/chunk_not_a_bound_test.cpp b/tests/unit/codegen/chunk_not_a_bound_test.cpp
+--- /dev/null
++++ b/tests/unit/codegen/chunk_not_a_bound_test.cpp
+@@ -0,0 +1,180 @@
++/**
++ * @file        tests/unit/codegen/chunk_not_a_bound_test.cpp
++ * @brief       A chunk does not bound the walk of its own parent (fifa2010wc patch)
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include "code_image.h"
++#include "rex_test.h"
++#include "temp_folder.h"
++
++#include <format>
++#include <string>
++#include <vector>
++
++namespace {
++
++using rex::i32;
++using rex::u32;
++
++constexpr u32 kBlr = 0x4E800020;
++constexpr u32 kNop = 0x60000000;
++constexpr u32 kMflrR12 = 0x7D8802A6;
++constexpr u32 kStwuR1 = 0x9421FFA0;  // stwu r1,-96(r1)
++constexpr u32 kAddiR1 = 0x38210060;  // addi r1,r1,96
++
++constexpr u32 Address(u32 index) {
++  return rex::test::kCodeImageBase + rex::test::kCodeImageCodeOffset + index * 4;
++}
++
++/** bdnz: bc 16,0,target, the counter branch of a loop. */
++constexpr u32 Bdnz(u32 from_index, u32 to_index) {
++  return 0x42000000 |
++         ((static_cast<i32>(to_index) - static_cast<i32>(from_index)) * 4 & 0x0000FFFC);
++}
++
++/** bne: a conditional branch. */
++constexpr u32 Bne(u32 from_index, u32 to_index) {
++  return 0x40820000 |
++         ((static_cast<i32>(to_index) - static_cast<i32>(from_index)) * 4 & 0x0000FFFC);
++}
++
++std::string Tree(const rex::test::TempFolder& folder) {
++  return rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
++}
++
++std::string BodyOf(const std::string& tree, u32 index) {
++  const auto begin = tree.find(std::format("DEFINE_REX_FUNC(sub_{:08X})", Address(index)));
++  if (begin == std::string::npos) {
++    return {};
++  }
++  return tree.substr(begin, tree.find("\n}\n", begin) - begin);
++}
++
++/** Generates one image and returns its whole tree. The manifest text is the seeds. */
++std::string Generate(const std::vector<u32>& words,
++                     const std::vector<rex::test::PDataEntry>& pdata,
++                     std::string_view seeds) {
++  rex::test::TempFolder folder;
++  const auto result = rex::test::GenerateFromImage(
++      folder, rex::test::BuildCodeImage(words, pdata), seeds, /*force=*/false);
++  INFO((result ? std::string() : result.error().message));
++  REQUIRE(result);
++  return Tree(folder);
++}
++
++constexpr u32 kEntryIndex = 0;
++
++}  // namespace
++
++REX_TEST_CASE("A branch into a chunk of this body stays inside it", "[codegen][chunknotabound]") {
++  // One framed body whose counter branch goes back to an address in the middle of it, named a
++  // chunk of it: the shape a pointer of the game's data cuts into a function.
++  constexpr u32 kParent = 1, kHead = 3, kBranch = 5, kEnd = 8;
++  const std::vector<u32> words = {kBlr,
++                                  kMflrR12, kStwuR1, kNop, kNop, Bdnz(kBranch, kHead),
++                                  kAddiR1, kBlr};
++  const std::vector<rex::test::PDataEntry> pdata = {{Address(kEntryIndex), 1},
++                                                    {Address(kParent), 7}};
++  const auto seeds = std::format("[functions]\n0x{:08X} = {{ end = 0x{:08X} }}\n"
++                                 "0x{:08X} = {{ parent = 0x{:08X} }}\n",
++                                 Address(kParent), Address(kEnd), Address(kHead),
++                                 Address(kParent));
++  const auto body = BodyOf(Generate(words, pdata, seeds), kParent);
++  REQUIRE_FALSE(body.empty());
++  INFO(body);
++  CHECK(body.find(std::format("loc_{:X}:", Address(kHead))) != std::string::npos);
++  CHECK(body.find(std::format("goto loc_{:X};", Address(kHead))) != std::string::npos);
++  CHECK(body.find("outside function") == std::string::npos);
++  // The frame the prologue of the parent allocated is released in the same body, on the path
++  // the branch runs through: that is what the cut had taken away.
++  CHECK(body.find("addi r1,r1,96") != std::string::npos);
++}
++
++REX_TEST_CASE("The chunk keeps a body of its own, so an indirect call still resolves",
++              "[codegen][chunknotabound]") {
++  constexpr u32 kParent = 1, kHead = 3, kBranch = 5, kEnd = 8;
++  const std::vector<u32> words = {kBlr,
++                                  kMflrR12, kStwuR1, kNop, kNop, Bdnz(kBranch, kHead),
++                                  kAddiR1, kBlr};
++  const std::vector<rex::test::PDataEntry> pdata = {{Address(kEntryIndex), 1},
++                                                    {Address(kParent), 7}};
++  const auto seeds = std::format("[functions]\n0x{:08X} = {{ end = 0x{:08X} }}\n"
++                                 "0x{:08X} = {{ parent = 0x{:08X} }}\n",
++                                 Address(kParent), Address(kEnd), Address(kHead),
++                                 Address(kParent));
++  const auto tree = Generate(words, pdata, seeds);
++  CHECK(tree.find(std::format("DEFINE_REX_FUNC(sub_{:08X})", Address(kHead))) !=
++        std::string::npos);
++  CHECK(tree.find(std::format("{{ 0x{:08X}, sub_{:08X} }}", Address(kHead), Address(kHead))) !=
++        std::string::npos);
++}
++
++REX_TEST_CASE("A chunk of another function still bounds this one",
++              "[codegen][chunknotabound]") {
++  // Two bodies, each framed. The chunk belongs to the second: the first must stop at it, or an
++  // unrelated body would absorb code that is not its own.
++  constexpr u32 kFirst = 1, kSecond = 4, kChunk = 6, kEnd = 9;
++  const std::vector<u32> words = {kBlr,
++                                  kMflrR12, kStwuR1, kNop,
++                                  kMflrR12, kStwuR1, kNop, Bne(7, kChunk), kAddiR1, kBlr};
++  const std::vector<rex::test::PDataEntry> pdata = {
++      {Address(kEntryIndex), 1}, {Address(kFirst), 3}, {Address(kSecond), 6}};
++  const auto seeds = std::format("[functions]\n0x{:08X} = {{ end = 0x{:08X} }}\n"
++                                 "0x{:08X} = {{ parent = 0x{:08X} }}\n",
++                                 Address(kSecond), Address(kEnd), Address(kChunk),
++                                 Address(kSecond));
++  const auto tree = Generate(words, pdata, seeds);
++  const auto first = BodyOf(tree, kFirst);
++  const auto second = BodyOf(tree, kSecond);
++  REQUIRE_FALSE(first.empty());
++  REQUIRE_FALSE(second.empty());
++  INFO(first);
++  CHECK(first.find(std::format("loc_{:X}:", Address(kChunk))) == std::string::npos);
++  INFO(second);
++  CHECK(second.find(std::format("loc_{:X}:", Address(kChunk))) != std::string::npos);
++}
++
++REX_TEST_CASE("Two parents keep their own chunks apart", "[codegen][chunknotabound]") {
++  constexpr u32 kFirst = 1, kChunkA = 3, kSecond = 5, kChunkB = 7, kEnd = 10;
++  const std::vector<u32> words = {kBlr,
++                                  kMflrR12, kStwuR1, kNop, Bne(4, kChunkA),
++                                  kMflrR12, kStwuR1, kNop, Bne(8, kChunkB),
++                                  kAddiR1, kBlr};
++  const std::vector<rex::test::PDataEntry> pdata = {
++      {Address(kEntryIndex), 1}, {Address(kFirst), 4}, {Address(kSecond), 5}};
++  const auto seeds = std::format("[functions]\n"
++                                 "0x{:08X} = {{ end = 0x{:08X} }}\n"
++                                 "0x{:08X} = {{ parent = 0x{:08X} }}\n"
++                                 "0x{:08X} = {{ end = 0x{:08X} }}\n"
++                                 "0x{:08X} = {{ parent = 0x{:08X} }}\n",
++                                 Address(kFirst), Address(kSecond), Address(kChunkA),
++                                 Address(kFirst), Address(kSecond), Address(kEnd),
++                                 Address(kChunkB), Address(kSecond));
++  const auto tree = Generate(words, pdata, seeds);
++  const auto first = BodyOf(tree, kFirst);
++  const auto second = BodyOf(tree, kSecond);
++  REQUIRE_FALSE(first.empty());
++  REQUIRE_FALSE(second.empty());
++  CHECK(first.find(std::format("loc_{:X}:", Address(kChunkA))) != std::string::npos);
++  CHECK(first.find(std::format("loc_{:X}:", Address(kChunkB))) == std::string::npos);
++  CHECK(second.find(std::format("loc_{:X}:", Address(kChunkB))) != std::string::npos);
++  CHECK(second.find(std::format("loc_{:X}:", Address(kChunkA))) == std::string::npos);
++}
++
++REX_TEST_CASE("A seed that is not a chunk still cuts the body", "[codegen][chunknotabound]") {
++  constexpr u32 kParent = 1, kHead = 3, kBranch = 5;
++  const std::vector<u32> words = {kBlr,
++                                  kMflrR12, kStwuR1, kNop, kNop, Bdnz(kBranch, kHead),
++                                  kAddiR1, kBlr};
++  const std::vector<rex::test::PDataEntry> pdata = {{Address(kEntryIndex), 1},
++                                                    {Address(kParent), 7}};
++  const auto seeds = std::format("[functions]\n0x{:08X} = {{ name = \"piece_fn\" }}\n",
++                                 Address(kHead));
++  const auto body = BodyOf(Generate(words, pdata, seeds), kParent);
++  REQUIRE_FALSE(body.empty());
++  INFO(body);
++  CHECK(body.find(std::format("loc_{:X}:", Address(kHead))) == std::string::npos);
++}

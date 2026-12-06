@@ -22,15 +22,15 @@
 
 ## 2. Jalons
 
-| Jalon | Objectif | Dépend de | Données du jeu requises |
-|---|---|---|---|
-| **J0** | Décisions préalables et identification de l'ISO | — | Lecture des en-têtes en clair et empreintes uniquement |
-| **J1** | Chaîne de compilation Linux et NixOS (SDK, outils, tests), sans le jeu | D-009, D-011 | Aucune |
-| **J2** | Projet portable : génération de code et édition de liens de l'exécutable Linux | J0, J1, **D-008** | XEX |
-| **J3** | Démarrage jusqu'à l'écran-titre sous Vulkan | J2 | Jeu complet |
-| **J4** | **Premier match jouable** (critères §4) | J3 | Jeu complet |
-| **J5** | Stabilisation Linux : tous les modes, 60 i/s, sauvegardes, paquet Nix | J4 | Jeu complet |
-| **J6** | macOS ARM64 (plateforme secondaire) | J5 | Jeu complet |
+| Jalon | Objectif | Dépend de | Données du jeu requises | État |
+|---|---|---|---|---|
+| **J0** | Décisions préalables et identification de l'ISO | — | Lecture des en-têtes en clair et empreintes uniquement | atteint le 2026-11-22 |
+| **J1** | Chaîne de compilation Linux et NixOS (SDK, outils, tests), sans le jeu | D-009, D-011 | Aucune | atteint |
+| **J2** | Projet portable : génération de code et édition de liens de l'exécutable Linux | J0, J1, **D-008** | XEX | atteint |
+| **J3** | Démarrage jusqu'à l'écran-titre sous Vulkan | J2 | Jeu complet | **atteint le 2026-12-02**, validé par le porteur à l'écran (D-031) : menu principal visible, commandes fonctionnelles. Réserves ouvertes : audio déformé, ~10 i/s, erreur de stockage |
+| **J4** | **Premier match jouable** (critères §4) | J3 | Jeu complet | **en cours depuis le 2026-12-02**, objectif prioritaire (D-031) |
+| **J5** | Stabilisation Linux : tous les modes, 60 i/s, sauvegardes, paquet Nix | J4 | Jeu complet | — |
+| **J6** | macOS ARM64 (plateforme secondaire) | J5 | Jeu complet | — |
 
 ### J0 — Décisions préalables et identification de l'ISO (aucun code)
 
@@ -99,6 +99,11 @@
 - **État (2026-11-27)** : B1 est exécutée et validée, **PB-1 est franchi** (D-020). B2
   n'est pas autorisée : sa procédure est proposée (`docs/J2_B2_COMPATIBILITY.md`), et ses
   arbitrages sont rendus (D-021), dont G-3 pour le conflit entre C-a et F-a.
+- **État (2026-12-01)** : sous la démarche D-025, B2 a généré, **l'hôte compile sans erreur
+  et l'exécutable natif démarre** ; le jeu charge ses deux modules. Deux correctifs du SDK
+  (0002 et 0003) et la dérogation G-4 (D-026) y ont été nécessaires. Le fil invité principal
+  boucle ensuite dans l'init du second module : J3 n'est pas franchi. Rapport :
+  `docs/reports/J2_D025_RESULT.md`.
 - Correctifs du SDK nécessaires à ce jeu transposés vers le commit retenu. Au minimum
   l'équivalent de 0003 (table de fonctions) et de 0002 (module chargé par son nom nu) ;
   0005 (ISO comme racine) est facultatif, car l'ISO peut être extraite. *Analyse de

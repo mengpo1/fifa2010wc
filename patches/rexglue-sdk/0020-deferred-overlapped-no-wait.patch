@@ -1,0 +1,389 @@
+fifa2010wc patch 0020 for ReXGlue v0.11.0 (a3e1d82): a deferred overlapped does not wait 100 ms
+before it works
+
+Need (D-025, J4 point A, §2). The owner's user trial dies at the save, five windows out of five,
+with the same registers each time. The content trace of 0019 says what happens, to the
+millisecond:
+
+    09:01:54.215  no mount covers 'rmcsave:'
+    09:01:54.215  NtCreateFile failed path='rmcsave:\' -> 0xc0000034
+    09:01:54.330  content root 'rmcsave:' linked to \Device\Content\1\
+    09:01:54.330  content: create root 'rmcsave' flags 0x33 name 'WCSettings0 20261202205141'
+                  type 0x1 title 0x454108e4 disposition 2 -> 0x00000000
+    09:01:54.390  content: close root 'rmcsave' -> 0x00000000
+
+The content call **succeeds**: it opens the container the title wrote the day before and links
+the save volume. It just arrives 115 ms after the title opened that volume by name and read
+through the nothing it got back. 115 ms is no accident: `Dispatcher::CompleteDeferred` slept a
+hard-coded `kDeferredOverlappedDelayMillis = 100` before running the work it had queued.
+
+The wait is latency emulation, not part of the contract. The overlapped result is set to
+IO_PENDING synchronously, before the work is even queued, so a title that polls sees pending
+whatever the wait is; the wait only decides how long the operation takes to actually happen. A
+hundred milliseconds is long enough for a title to act on an operation it believes has finished.
+
+Change. The wait becomes a kernel setting, `kernel.deferred_overlapped_delay_ms`, default **0**:
+no wait, the work runs as soon as the dispatch thread picks it up. The old behaviour is one line
+of configuration away, which is what makes this reversible without a rebuild.
+
+The owner's arbitration kept it that way (D-033, E1 to E3): one global setting, zero by default,
+no separate delay for dialogues and none per family of operation. E3 also asks for the value to
+be visible rather than assumed, so the dispatcher says it **once per title** when it is built --
+`deferred overlapped delay: N ms`, a number the owner chose, no private data, and nothing
+repeated. The setting is written explicitly in the launch configuration of the private folder, so
+every log can be read against a state that is recorded rather than inferred.
+
+The four operations it applies to, enumerated rather than assumed: `XAMDispatchPrompt` (two call
+sites), `XAMDispatchHeadless`, `EnumerateItems` and `CreateAndMountContent`. The asynchronous
+contract is untouched by this patch -- `CompleteOverlappedEx` still writes the extended error,
+then the length, then the result **last**, under the publication barrier, then sets the event the
+title gave and enqueues the APC if a completion routine is set. 0020 removes a sleep; it reorders
+nothing.
+
+What this patch does not claim. That the save now works. It removes a 115 ms window in which the
+title acted on a volume that was not yet there; whether the title's save then completes is for
+the owner's next trial to say, and it is reported with that trial, not before.
+
+R2 was then confirmed by the GitHub CI, which is the strongest form the evidence could take:
+run 47066310417, test 1931, overlapped_test.cpp:174, expansion **`0 == 997`** -- the work had
+already completed and written success (0) where the test expected pending (997). The race was
+real, and the same failure is also evidence that the wait this patch removes really is gone.
+
+Tests (tests/unit/kernel/overlapped_test.cpp, run in checkPhase), revised after an independent
+review of this patch (D-025, J4 points R1, R2, R1-b and R2-b):
+
+  - R1 was right that a wall-clock ceiling on the fast case is fragile: on a loaded runner the
+    dispatch thread may be scheduled late, and a threshold of a few tens of milliseconds would
+    fail for a reason that has nothing to do with the change. What the setting controls is the
+    *difference*, so that is what is asserted -- a 150 ms wait cannot complete in under 100 ms,
+    and the default beats it by at least 100 ms. Both measurements carry the same scheduling
+    noise, which is what makes the difference the sound thing to assert.
+  - R2 was right that the IO_PENDING check raced the worker: with no wait the work can finish
+    before the next line runs. The check now holds the work inside a gate the test opens itself,
+    so the observation is deterministic instead of lucky, and it still proves exactly what a
+    title may rely on -- the result stays IO_PENDING until the work has run.
+  - R1-b was right that a difference of two wall-clock measurements is still at the mercy of the
+    scheduler. The policy is now checked **without timing anything**: the dispatcher records the
+    milliseconds it *asks* to sleep, and the test asserts that number exactly -- zero by default,
+    seven when the setting says seven. The record is **per overlapped**, not a process-wide total:
+    a first version was such a total, and the review was right that concurrent deferred work would
+    skew it, so each operation now answers for itself. It lives in a small ring of the last 64
+    deferred overlapped, declared in the private header src/kernel/dispatcher.h -- no public
+    interface moves -- and an overlapped that was never deferred answers -1 rather than a zero that
+    could be read as "no wait". The test also reads the setting's **real default before anything
+    sets it**, so the default is verified and not assumed.
+  - R2-b was right about lifetime, and it was a real defect of the test: the work captured the
+    flags by reference, so a failing REQUIRE would unwind the scope and leave the dispatch thread
+    spinning on a dead stack frame. The gate is now owned by a shared pointer the work captures by
+    value, and a guard opens it in its destructor, so every path out -- assertion failure
+    included -- releases the work on memory that is still alive. The review's wider point is
+    answered too: the work also writes into guest memory the fixture owns, so a second guard,
+    destroyed after the first, waits for the overlapped to leave IO_PENDING before the scope ends.
+    The work can no longer outlive anything it touches.
+
+Provenance: written for this project. The constant is upstream.
+diff -ruN a/include/rex/kernel/kernel_settings.h b/include/rex/kernel/kernel_settings.h
+--- a/include/rex/kernel/kernel_settings.h	2026-12-03 09:05:52.457869111 +0100
++++ b/include/rex/kernel/kernel_settings.h	2026-12-03 09:06:25.704970262 +0100
+@@ -26,6 +26,8 @@
+   REX_SETTING(u32, license_mask, 0, "Content license mask", kUntilLaunch);
+   REX_SETTING(std::string, command_line, "", "Arguments the title sees after default.xex",
+               kUntilLaunch);
++  REX_SETTING(u32, deferred_overlapped_delay_ms, 0,
++              "Milliseconds a deferred overlapped waits before it runs its work");
+ 
+   KernelSettings();
+ };
+diff -ruN a/src/kernel/dispatcher.cpp b/src/kernel/dispatcher.cpp
+--- a/src/kernel/dispatcher.cpp	2026-12-03 09:05:52.459797815 +0100
++++ b/src/kernel/dispatcher.cpp	2026-12-03 11:31:10.841093470 +0100
+@@ -38,18 +38,39 @@
+ #include <rex/kernel/types/io.h>
+ #include <rex/kernel/object/object.h>
+ #include <rex/kernel/object/kernel_thread.h>
++#include <atomic>
++#include <utility>
++#include <cstddef>
++
+ #include <rex/utility.h>
++#include <rex/kernel/kernel_settings.h>
+ #include "kernel/title_state.h"
+ 
+ namespace rex::kernel {
+ 
+ namespace {
+ 
+-constexpr u32 kDeferredOverlappedDelayMillis = 100;
+ constexpr u32 kDPCStackSize = 64 * 1024;
+ constexpr u32 kDPCStackTopReserve = 0x100;
+ constexpr u32 kDPCListEntryOffset = 4;
+ 
++/**
++ * What the deferred path asked to sleep for, per overlapped, in a small ring so one operation's
++ * answer cannot be moved by another's. Read by DeferredSleepRequestedMsFor.
++ */
++constexpr size_t kSleepRecord = 64;
++std::mutex g_sleep_record_mutex;
++std::pair<u32, u32> g_sleep_record[kSleepRecord]{};
++size_t g_sleep_record_next = 0;
++bool g_sleep_record_used[kSleepRecord]{};
++
++void RecordRequestedSleep(u32 overlapped, u32 milliseconds) {
++  std::lock_guard lock(g_sleep_record_mutex);
++  g_sleep_record[g_sleep_record_next] = {overlapped, milliseconds};
++  g_sleep_record_used[g_sleep_record_next] = true;
++  g_sleep_record_next = (g_sleep_record_next + 1) % kSleepRecord;
++}
++
+ thread_local u32 t_interrupt_depth = 0;
+ thread_local bool t_draining = false;
+ 
+@@ -63,6 +84,18 @@
+ 
+ }  // namespace
+ 
++i64 DeferredSleepRequestedMsFor(u32 overlapped) {
++  std::lock_guard lock(g_sleep_record_mutex);
++  // Newest first, so a reused overlapped address answers for its latest operation.
++  for (size_t step = 0; step < kSleepRecord; ++step) {
++    const size_t at = (g_sleep_record_next + kSleepRecord - 1 - step) % kSleepRecord;
++    if (g_sleep_record_used[at] && g_sleep_record[at].first == overlapped) {
++      return static_cast<i64>(g_sleep_record[at].second);
++    }
++  }
++  return -1;
++}
++
+ void EnterInterrupt() {
+   ++t_interrupt_depth;
+ }
+@@ -72,6 +105,11 @@
+ }
+ 
+ Dispatcher::Dispatcher(TitleRuntime& runtime) : runtime_(runtime) {
++  // Once per title, so the state of the one setting that changes when a deferred overlapped runs
++  // is a fact of every log rather than an assumption about the defaults (D-033, arbitrage E3).
++  // No private data: a number the owner chose.
++  REXSYS_INFO("deferred overlapped delay: {} ms",
++              StateOf(runtime).GetKernelSettings().deferred_overlapped_delay_ms.Get());
+   auto* memory = StateOf(runtime).GetAddressSpace();
+   dpc_list_head_ = memory->SystemHeapAlloc(sizeof(X_LIST_ENTRY));
+   kernel::InitializeListHead(memory->TranslateVirtual<X_LIST_ENTRY*>(dpc_list_head_),
+@@ -152,9 +190,19 @@
+     if (pre) {
+       pre();
+     }
+-    REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping {}ms", overlapped,
+-                 kDeferredOverlappedDelayMillis);
+-    rex::platform::SleepFor(std::chrono::milliseconds(kDeferredOverlappedDelayMillis));
++    // The wait is latency emulation, not part of the contract: the result is already set to
++    // IO_PENDING synchronously above, before this ever runs, so a title that polls sees pending
++    // whatever this is. It used to be a hard-coded 100 ms, and 100 ms is enough for a title to
++    // act on an operation it believes finished: one asks XamContentCreateEx for its save over an
++    // overlapped, opens the volume by name, and reads through the nothing it gets back because
++    // the mount appears 115 ms later (D-025, J4, the user trial). Now a setting, default none,
++    // so the old behaviour is one line of configuration away.
++    const u32 delay = StateOf(runtime_).GetKernelSettings().deferred_overlapped_delay_ms.Get();
++    RecordRequestedSleep(overlapped, delay);
++    if (delay) {
++      REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping {}ms", overlapped, delay);
++      rex::platform::SleepFor(std::chrono::milliseconds(delay));
++    }
+     REXSYS_DEBUG("Deferred overlapped {:08X}: running completion", overlapped);
+     const CompletionOptions options = work();
+     REXSYS_DEBUG("Deferred overlapped {:08X}: completing with result {:08X}", overlapped,
+diff -ruN a/src/kernel/dispatcher.h b/src/kernel/dispatcher.h
+--- a/src/kernel/dispatcher.h	2026-12-03 10:25:41.962644328 +0100
++++ b/src/kernel/dispatcher.h	2026-12-03 11:20:29.113370342 +0100
+@@ -146,4 +146,22 @@
+   bool expiries_stopped_ = true;
+ };
+ 
++/**
++ * Milliseconds the deferred overlapped path asked to sleep before running the work of one
++ * overlapped, or -1 when that overlapped is not in the record.
++ *
++ * It exists so the timing policy can be checked without timing anything: a test queues one
++ * deferred overlapped and reads what the dispatcher asked for *that* one. Nothing about the
++ * scheduler can make the answer wrong, which a wall-clock measurement cannot promise, and
++ * nothing another operation does can move it, which a process-wide total could not promise
++ * either -- a first version of this was such a total, and an independent review was right that
++ * concurrent work would skew it (D-025, J4 review point R1-b).
++ *
++ * The record is a small ring: the last 64 deferred overlapped. Older entries fall out, so a
++ * reader must ask soon after its own operation, and a miss is reported as -1 rather than as a
++ * zero that could be mistaken for "no wait". Declared in this private header, so no public
++ * interface moves.
++ */
++[[nodiscard]] REX_KERNEL_API i64 DeferredSleepRequestedMsFor(u32 overlapped);
++
+ }  // namespace rex::kernel
+diff -ruN a/tests/unit/kernel/overlapped_test.cpp b/tests/unit/kernel/overlapped_test.cpp
+--- a/tests/unit/kernel/overlapped_test.cpp	2026-12-03 09:05:52.461847722 +0100
++++ b/tests/unit/kernel/overlapped_test.cpp	2026-12-03 11:21:04.127601165 +0100
+@@ -14,13 +14,16 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cstddef>
++#include <memory>
+ #include <thread>
++#include <utility>
+ 
+ #include <rex/kernel/title_runtime.h>
+ #include <rex/kernel/thread_registry.h>
+ #include <rex/kernel/types/io.h>
+ 
+ #include "kernel_fixture.h"
++#include "kernel/dispatcher.h"
+ #include "kernel/title_state.h"
+ 
+ using rex::kernel::XOVERLAPPED;
+@@ -149,3 +152,148 @@
+     CHECK(unset == 0);
+   });
+ }
++
++namespace {
++
++/**
++ * A gate the test opens, owned by a shared pointer so the deferred work can never touch dead
++ * memory -- not even when an assertion unwinds the test out of the scope that created it
++ * (D-025, J4 review point R2-b).
++ */
++struct Gate {
++  std::atomic<bool> running{false};
++  std::atomic<bool> release{false};
++};
++
++/** Opens the gate on every path out, assertion failures included. */
++class GateOpener {
++ public:
++  explicit GateOpener(std::shared_ptr<Gate> gate) noexcept : gate_(std::move(gate)) {}
++  GateOpener(const GateOpener&) = delete;
++  GateOpener& operator=(const GateOpener&) = delete;
++  ~GateOpener() { gate_->release.store(true, std::memory_order_release); }
++
++ private:
++  std::shared_ptr<Gate> gate_;
++};
++
++/**
++ * Waits, on every path out, until a deferred overlapped has left IO_PENDING.
++ *
++ * The gate alone is not enough. The deferred work writes into guest memory the fixture owns, so
++ * leaving the test scope while it is still running -- which a failing assertion does -- would let
++ * the fixture be destroyed under it. Declared *before* the opener so it is destroyed after it:
++ * the opener releases the work, then this waits for it (D-025, J4 review point R2-b, the lifetime
++ * of the other resources the work uses).
++ */
++class PendingWaiter {
++ public:
++  PendingWaiter(rex::test::Caller& caller, u32 overlapped) noexcept
++      : caller_(caller), overlapped_(overlapped) {}
++  PendingWaiter(const PendingWaiter&) = delete;
++  PendingWaiter& operator=(const PendingWaiter&) = delete;
++  ~PendingWaiter() {
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++    while (caller_.LoadAcquire32(overlapped_ + offsetof(XOVERLAPPED, result)) ==
++               rex::kernel::X_ERROR_IO_PENDING &&
++           std::chrono::steady_clock::now() < deadline) {
++      std::this_thread::yield();
++    }
++  }
++
++ private:
++  rex::test::Caller& caller_;
++  u32 overlapped_;
++};
++
++}  // namespace
++
++REX_TEST_CASE("A deferred overlapped stays pending until its work has run", "[kernel]") {
++  // What a title may rely on: the result is IO_PENDING from the moment the call returns until the
++  // work has actually run. The first version asserted it right after the call and the GitHub CI
++  // proved the race -- run 47066310417, test 1931, overlapped_test.cpp:174, expansion "0 == 997":
++  // the work had already completed and written success (0) where the test expected pending (997).
++  // Which also means the wait 0020 removed really is gone (D-025, J4, R2).
++  //
++  // So the work is held inside a gate the test opens itself. The gate outlives the test scope --
++  // owned by a shared pointer the work captures by value -- and two guards make every path out
++  // safe: the opener releases the work, and the waiter then waits for it to finish before the
++  // fixture that owns the guest memory can go away (R2-b).
++  KernelFixture fixture;
++  fixture.RunOnGuestThread([](Caller& c) {
++    auto& dispatcher = StateOf(c.GetRuntime()).GetOverlappedDispatcher();
++    const u32 overlapped = c.Alloc(sizeof(XOVERLAPPED));
++    auto gate = std::make_shared<Gate>();
++    {
++      const PendingWaiter waiter(c, overlapped);
++      const GateOpener opener(gate);
++      dispatcher.CompleteDeferred(overlapped, [gate] {
++        gate->running.store(true, std::memory_order_release);
++        while (!gate->release.load(std::memory_order_acquire)) {
++          std::this_thread::yield();
++        }
++        return rex::kernel::CompletionOptions{.result = rex::kernel::X_ERROR_SUCCESS, .length = 1};
++      });
++      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++      while (!gate->running.load(std::memory_order_acquire) &&
++             std::chrono::steady_clock::now() < deadline) {
++        std::this_thread::yield();
++      }
++      CHECK(gate->running.load(std::memory_order_acquire));
++      // The work is inside the gate, so this observation cannot race it.
++      CHECK(c.LoadAcquire32(overlapped + offsetof(XOVERLAPPED, result)) ==
++            rex::kernel::X_ERROR_IO_PENDING);
++    }
++    CHECK(c.LoadAcquire32(overlapped + offsetof(XOVERLAPPED, result)) ==
++          rex::kernel::X_ERROR_SUCCESS);
++    CHECK(c.Load32(overlapped + offsetof(XOVERLAPPED, length)) == 1);
++  });
++}
++
++REX_TEST_CASE("The deferred overlapped wait is exactly what the setting asks for", "[kernel]") {
++  // The policy, checked without timing anything, and per operation rather than per process. A
++  // wall-clock comparison of two measurements stays at the mercy of the scheduler (R1-b), and a
++  // process-wide total of requested sleep would be moved by any concurrent deferred work (R1-b
++  // again). The dispatcher records what it asked for, for each overlapped, and the test reads its
++  // own.
++  KernelFixture fixture;
++  fixture.RunOnGuestThread([](Caller& c) {
++    auto& settings = StateOf(c.GetRuntime()).GetKernelSettings();
++    auto& dispatcher = StateOf(c.GetRuntime()).GetOverlappedDispatcher();
++
++    // The real default, read before anything sets it.
++    CHECK(settings.deferred_overlapped_delay_ms.Get() == 0);
++
++    const auto run_one = [&c, &dispatcher]() {
++      const u32 overlapped = c.Alloc(sizeof(XOVERLAPPED));
++      const PendingWaiter waiter(c, overlapped);
++      dispatcher.CompleteDeferred(overlapped, [] {
++        return rex::kernel::CompletionOptions{.result = rex::kernel::X_ERROR_SUCCESS, .length = 1};
++      });
++      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
++      while (c.LoadAcquire32(overlapped + offsetof(XOVERLAPPED, result)) ==
++                 rex::kernel::X_ERROR_IO_PENDING &&
++             std::chrono::steady_clock::now() < deadline) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++      }
++      REQUIRE(c.LoadAcquire32(overlapped + offsetof(XOVERLAPPED, result)) ==
++              rex::kernel::X_ERROR_SUCCESS);
++      return overlapped;
++    };
++
++    // No wait by default: the dispatcher asked for exactly none, for this operation.
++    const u32 none = run_one();
++    CHECK(rex::kernel::DeferredSleepRequestedMsFor(none) == 0);
++
++    // And exactly what the setting says when one is set. Seven, so no accident matches it.
++    const rex::u32 previous = settings.deferred_overlapped_delay_ms.Get();
++    REQUIRE(settings.deferred_overlapped_delay_ms.Set(7));
++    const u32 seven = run_one();
++    CHECK(rex::kernel::DeferredSleepRequestedMsFor(seven) == 7);
++    CHECK(settings.deferred_overlapped_delay_ms.Set(previous));
++
++    // An overlapped the dispatcher never deferred is reported as absent, not as "no wait".
++    const u32 never = c.Alloc(sizeof(XOVERLAPPED));
++    CHECK(rex::kernel::DeferredSleepRequestedMsFor(never) == -1);
++  });
++}

@@ -236,7 +236,8 @@ class M1Test(M1Fixture):
         findings, notes, m1 = self.stage_check()
         self.assertEqual((findings, m1), ([], 1), notes)
         out = self.prepare(None)
-        self.assertIn("g3_original_present True, g3_derogation_ok True, m1_removals 1, "
+        self.assertIn("g3_original_present True, g3_derogation_ok True, "
+                      "table_base_state removed, m1_removals 1, "
                       "m1_state applied, m1_derogation_ok True", out)
         self.assertIn("config_unused_files 2, include_depth 1", out)
 

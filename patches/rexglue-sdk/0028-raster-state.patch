@@ -1,0 +1,105 @@
+fifa2010wc patch 0028 for ReXGlue v0.11.0 (a3e1d82): what decides whether a family's triangles survive
+
+Need (D-025, J4-07). Patch 0027 closed the constant block and the render target as explanations,
+and both closures are negative results worth stating plainly.
+
+The target: the seven families whose shape is a player's -- 42 to 44 draws each, seven distinct
+mesh sizes, every draw indexing constants at run time -- write to **the same EDRAM surface and
+depth base as the family of 54 draws at 4334 indices**, which is the largest geometry of the frame
+and which the owner sees. Their geometry is not being rendered somewhere that never reaches the
+screen.
+
+The block: its layout is the same everywhere. Per draw, c64 to c191 is entirely not finite for the
+visible pitch, for the user interface and for the player-shaped families alike; c192 to c223 holds
+4 finite constants and 28 that are not; c224 to c255 holds no value that is not finite at all. The
+zeros are one to four constants a region low down and nine to thirteen in the top region, in every
+family. No family carries a block of zeros where another carries data. So neither the values that
+are not finite nor the zeros separate what appears from what does not.
+
+What has never been measured is the state that decides whether a rasterized triangle reaches the
+screen at all. Five mechanisms live there, and each one makes geometry vanish while leaving every
+number measured so far untouched: the faces are culled, the depth test rejects the fragment, the
+blend discards it, the scissor excludes it, or the viewport maps it off screen.
+
+One of the five is already partly closed and the reason is worth keeping: a draw whose colour mask
+and depth writes leave nothing to do exits IssueDraw by draw_state::IsRasterizationDone, and patch
+0022 measured that exit at zero through the whole match. Every submitted draw does write something.
+That does not close a depth test that rejects, a blend that discards or a scissor that excludes.
+
+Change, diagnostic only. Each shader family records eleven registers, raw and in a fixed order:
+PA_SU_SC_MODE_CNTL, RB_DEPTHCONTROL, RB_BLENDCONTROL0, RB_COLOR_MASK, the two halves of
+PA_SC_WINDOW_SCISSOR, PA_CL_VTE_CNTL and the four viewport scale and offset values. They are
+reported on a second line per family, so the first line stays readable.
+
+Raw and undecoded, deliberately. Naming a field is a claim, and what this measurement needs is a
+comparison: the family of 54 draws is visible and the families of 44 are not, so a register that
+differs between them is a candidate and a register that agrees is not. That comparison needs no
+interpretation of any field, and interpreting one would be the fastest way to a wrong cause --
+three of my own readings have already died that way in this investigation.
+
+Nothing is bound, dropped, reordered or decided from these numbers. The registers are read, never
+written, and no draw changes.
+
+No test, like the other diagnostic patches of this series.
+
+Provenance: written for this project.
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -87,6 +87,21 @@
+ /** The block is profiled in eight regions of 32 constants, which is where the boundary shows. */
+ constexpr u32 kCensusRegions = 8;
+ constexpr u32 kCensusRegionSize = 256 / kCensusRegions;
++/**
++ * The registers that decide whether a rasterized triangle reaches the screen: which faces are
++ * culled, whether the depth test keeps the fragment, what the blend does with it, which channels
++ * are written, where the scissor allows it, and how the viewport maps clip space to pixels.
++ * Recorded raw, in this order, and never decoded here.
++ */
++constexpr xenos::Register kCensusRasterRegister[] = {
++    xenos::Register::PA_SU_SC_MODE_CNTL,      xenos::Register::RB_DEPTHCONTROL,
++    xenos::Register::RB_BLENDCONTROL0,        xenos::Register::RB_COLOR_MASK,
++    xenos::Register::PA_SC_WINDOW_SCISSOR_TL, xenos::Register::PA_SC_WINDOW_SCISSOR_BR,
++    xenos::Register::PA_CL_VTE_CNTL,          xenos::Register::PA_CL_VPORT_XSCALE,
++    xenos::Register::PA_CL_VPORT_XOFFSET,     xenos::Register::PA_CL_VPORT_YSCALE,
++    xenos::Register::PA_CL_VPORT_YOFFSET,
++};
++constexpr u32 kCensusRasterRegisters = rex::CountOf(kCensusRasterRegister);
+ 
+ struct FrameCensus {
+   u64 vertex_shader[kCensusShaderSlots];
+@@ -107,6 +122,8 @@
+   u32 surface_info[kCensusShaderSlots];
+   u32 colour_info[kCensusShaderSlots];
+   u32 depth_info[kCensusShaderSlots];
++  /** What decides whether a rasterized triangle survives, raw and undecoded. */
++  u32 raster_state[kCensusShaderSlots][kCensusRasterRegisters];
+   u32 shader_pairs;
+   u64 shader_overflow_draws;
+ 
+@@ -170,6 +187,9 @@
+       census.surface_info[slot] = regs[std::to_underlying(xenos::Register::RB_SURFACE_INFO)];
+       census.colour_info[slot] = regs[std::to_underlying(xenos::Register::RB_COLOR_INFO)];
+       census.depth_info[slot] = regs[std::to_underlying(xenos::Register::RB_DEPTH_INFO)];
++      for (u32 which = 0; which < kCensusRasterRegisters; ++which) {
++        census.raster_state[slot][which] = regs[kCensusRasterRegister[which]];
++      }
+       census.lowest_nonfinite[slot] = 256;
+       census.highest_finite[slot] = 256;
+       ++census.shader_pairs;
+@@ -330,6 +350,16 @@
+         last.zero_in_region[slot][4], last.zero_in_region[slot][5],
+         last.zero_in_region[slot][6], last.zero_in_region[slot][7]);
+   }
++  for (u32 slot = 0; slot < last.shader_pairs; ++slot) {
++    REXGPU_INFO(
++        "frame census raster vs {:016x} ps {:016x}: cull {:08x} depth {:08x} blend {:08x} "
++        "mask {:08x} scissor {:08x} {:08x} vte {:08x} viewport {:08x} {:08x} {:08x} {:08x}",
++        last.vertex_shader[slot], last.pixel_shader[slot], last.raster_state[slot][0],
++        last.raster_state[slot][1], last.raster_state[slot][2], last.raster_state[slot][3],
++        last.raster_state[slot][4], last.raster_state[slot][5], last.raster_state[slot][6],
++        last.raster_state[slot][7], last.raster_state[slot][8], last.raster_state[slot][9],
++        last.raster_state[slot][10]);
++  }
+   if (last.shader_overflow_draws) {
+     REXGPU_INFO("frame census: {} draws past the {} shader slots", last.shader_overflow_draws,
+                 kCensusShaderSlots);

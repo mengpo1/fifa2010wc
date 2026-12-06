@@ -33,6 +33,27 @@
 | D-022 | Dérogation M-1 à C-a : retrait de la seule entrée de configuration refusée par le premier essai de B2 (`millicode-config`) | **Acceptée** (2026-11-29) ; application par le porteur après revue et fusion ; aucune génération autorisée |
 | D-023 | C2.1 de B2 : S-2 renforcé, mesuré seulement sur la preuve complète de la validation de chaque module | **Acceptée** (2026-11-29) ; aucune génération autorisée |
 | D-024 | C2.1 de B2 : les six messages du constructeur de code de ReXGlue v0.11.0 reconnus et comptés à part, chacun bloquant (option B) | **Acceptée** (2026-11-30) ; mise en œuvre soumise à revue ; aucune génération autorisée |
+| D-025 | Démarche expérimentale accélérée : exécution par Remote Control, diagnostics en métadonnées, contrôles de B2 en diagnostics | **Acceptée** (2026-11-30) ; fusion toujours soumise à l'accord du porteur |
+| D-026 | Dérogation G-4 à C-a : la copie de test fixe `function_table_base` à la valeur calculée, pour que la table de `default.xex` sorte de l'image de `fifadllzf.xex` | **Acceptée** (2026-12-01) ; appliquée par Remote Control, réversible par `table-base --restore` |
+| D-027 | G-5 : les registres que ReXGlue garde en locales reviennent dans le contexte | **Acceptée (2026-11-30)** |
+| D-028 | Arbitrages J3-01 à J3-11 de la revue indépendante | **Acceptée (2026-12-01)** |
+| D-029 | Arbitrages J3-12 à J3-18, et dérogation locale G-6 à C-a | **Acceptée (2026-12-01)** |
+| D-030 | Arbitrages J3-19 à J3-28 | **Acceptée (2026-12-01)** |
+| D-031 | Validation humaine du jalon J3, et arbitrages J4-01 à J4-10 | **Acceptée (2026-12-02)** |
+| D-032 | Essai utilisateur J4, anomalie CI, et travaux à instruire | **Acceptée (2026-12-02)** |
+| D-033 | Arbitrages J4 : contrôle statique par chaîne et politique de temporisation 0020 | **Acceptée (2026-12-03)** |
+| D-034 | Validation humaine après G-7 : menus, navigation, sélection des équipes | **Acceptée (2026-12-03)** |
+| D-035 | Option B : énumérer la famille avant de corriger, et G-8 | **Acceptée (2026-12-03)** |
+| D-036 | Validation humaine G-8 : le premier chargement de match est franchi | **Acceptée (2026-12-03)** |
+| D-037 | Discipline de cycle de vie des processus du harnais, et retrait de l'injection globale de commandes | **Acceptée (2026-12-04) après INC-001** |
+| D-038 | Dispositif de pilotage : O-3 retenue (interface privée interne au processus), O-4 reportée, O-1 écartée, O-2 en repli | **Acceptée (2026-12-04) ; reprise des lancements soumise à validation** |
+| D-039 | Harnais de pilotage réduit : cycle de vie confié à systemd, aucun signal direct, aucune suppression, aucun repli | **Acceptée** (2026-12-05) après trois revues défavorables du harnais complet |
+| D-040 | Identification dynamique des émetteurs de la route A : jointure mesurée entre un paquet et le site qui a réservé sa place ; route B dépriorisée | **Acceptée** (2026-12-05) sur la piste 1 soumise au porteur |
+| D-041 | Remontée vers le producteur : recherche générale des émetteurs suspendue, priorité à l'inspection physique des tampons sources de `sub_827399C0` | **Acceptée** (2026-12-05) après l'échec mesuré de la jointure du §65 |
+| D-042 | `vector_math = fast` crée des NaN que la console n'avait pas : constat mesuré, arbitrage de régénération réservé au porteur | **Constat** (2026-12-06), arbitrage **en attente** |
+| D-043 | Arbitrages de sortie du mode nuit : essai de mesure physique autorisé, journal des réservations désactivé sélectivement, régénération en mode exact reportée | **Acceptée** (2026-12-06) |
+| D-044 | Fiabilisation des mesures : tables du producteur et du consommateur séparées par le typage, recensement indépendant de la jointure, phases, et match automatique écarté au profit d'une phase de pause | **Acceptée** (2026-12-06) après l'essai inexploitable du §73 |
+| D-045 | Protocole statique contre dynamique en cinq phases : séparer les nouvelles écritures, la réutilisation des valeurs antérieures et le débit, parce qu'une pause ne démontre rien à elle seule | **Acceptée** (2026-12-06) |
 
 ---
 
@@ -775,3 +796,961 @@
     lecture seule est distincte de leur décision ;
   - R-01 reste ouvert ; PB-2 n'est pas franchi ; aucune génération réelle n'est autorisée
     par cette décision ; aucune fusion sans l'accord explicite du porteur.
+
+## D-025 — Démarche expérimentale accélérée
+
+- **Statut** : **Acceptée** (2026-11-30). Mandat du porteur « Accélération expérimentale du
+  portage » (premier match jouable visé sous trois semaines, sans garantie), puis trois
+  arbitrages du porteur dans la session de travail, le même jour.
+- **Exécution** : les essais sur les données du jeu (compilation, lancement) sont exécutés
+  par l'assistant sur la machine du porteur, par Remote Control, sur le dossier du dépôt
+  que le porteur partage. Les opérations sensibles restent isolées : la génération de code
+  ne tourne que dans le bac à sable de B2, jamais pendant la compilation de l'hôte.
+- **Ce qui peut sortir de la machine du porteur vers l'assistant** : les métadonnées de
+  diagnostic, c'est-à-dire les messages du compilateur et du SDK, les noms et adresses des
+  fonctions, et les noms des fichiers générés. **Jamais** le corps du code généré, des
+  ressources du jeu, une clé, ni le contenu des XEX ou de l'ISO. Rien de cela ne va dans
+  le dépôt, en CI ou dans le magasin Nix (D-007 inchangé).
+- **Contrôles de B2** :
+  - C2.1 (D-023, D-024) et les constats du garde restent mesurés et signalés, mais ne
+    bloquent plus la compilation ni les nouvelles générations ;
+  - les 718 fichiers du deuxième essai peuvent être compilés tels quels ;
+  - la copie de test de la configuration peut être enrichie (débuts de fonctions, à la
+    manière de l'outil `autofix_codegen.py` du projet A), au-delà de G-3 et M-1 (C-a) :
+    copie privée, original intact, chaque ajout compté et réversible ;
+  - une nouvelle génération passe toujours par B2, dans son bac à sable.
+- **Ce qui ne change pas** : D-007, D-008 (O3) et R-01 ; aucune donnée propriétaire publiée ;
+  aucune fusion sans l'accord explicite du porteur ; une validation humaine pour toute
+  modification du périmètre juridique, tout affaiblissement des protections, toute opération
+  destructive ou toute décision fonctionnelle majeure.
+
+## D-026 — Dérogation G-4 à C-a : `function_table_base` au jalon J3
+
+- **Statut** : **Acceptée** (2026-12-01). Le porteur déclare : « je valide G-4, applique et
+  relance la chaîne. » Troisième dérogation documentée à C-a, après G-3 (D-021) et M-1
+  (D-022). Le mécanisme est contrôlé et réversible (`table-base --restore`).
+- **Le constat**, au premier démarrage de l'exécutable natif (D-025, lot 2), journal au
+  niveau *debug* : la table de répartition de `default.xex` occupe `0x821F0000-0x82430CF8`
+  et l'image de `fifadllzf.xex` `0x82300000-0x83B50000`. Elles se recouvrent, et le
+  chargement du second module s'arrête sur « XEX image range 82300000-83B50000 is in use ».
+  Le jeu affiche alors sa propre erreur de disque (`XamShowDirtyDiscErrorUI`).
+- **Pourquoi** : ReXGlue v0.11.0 place la table d'un module à `image_base + image_size`, à
+  moins que `function_table_base` ne la déplace ; c'est le besoin que le correctif 0001 du
+  dépôt (A3, D-021) couvre déjà côté SDK. La clé n'est pas fixée, parce que G-3 l'a retirée
+  de la copie de test pour tenir F-a pendant B2.
+- **La valeur** : `0x86C10000`, celle de l'étape 2 de `docs/J2_A3_FUNCTION_TABLE.md` §7, qui
+  vaut quelles que soient les deux tailles de code. Celles-ci sont maintenant relevées :
+  `c_def = 0x11067C` (journal du démarrage) et `c_dll = 0x1288DD4` (`REX_CODE_SIZE` du code
+  généré). Le calcul du §7 montre aussi que la valeur du projet A, `0x86100000`, tiendrait
+  (`0x83B50000 + (c_dll + 0x10000) × 2 = 0x86081BA8 ≤ 0x86100000`) ; elle n'est pas reprise,
+  conformément au §7, et **la valeur héritée n'est jamais acceptée telle quelle** : c'est ce
+  que protège F-a.
+- **La forme** : la copie de test de `config/default.toml` n'a que deux formes admises, et
+  l'outil les écrit toutes deux depuis l'original conservé :
+  - **G-3** : la ligne retirée, pour B2 (inchangé) ;
+  - **G-4** : la même ligne, avec la valeur épinglée dans le dépôt
+    (`tools/private_project.py`, `TABLE_BASE_J3`), et rien d'autre de modifié.
+- **Contrôles** : `private_project.table_base_state` dit laquelle des deux formes la copie
+  porte, et refuse tout le reste ; `stage-config --check` et chaque `prepare` de B2 la
+  lisent. F-a devient : aucune clé consommée sans G-4, exactement celle de G-4 avec elle
+  (`table_base_settings`, `table_base_state` dans les faits de `prepare`).
+- **Réversible** : `private_project.py table-base --restore` réécrit la forme G-3. L'original
+  de `config/original/` n'est jamais touché.
+- **Ce qui ne change pas** : C-a pour tout le reste, G-3 pour B2, M-1 (D-022), O3 (D-015) et
+  D-007. Aucune donnée propriétaire ne sort ; la valeur et les deux tailles sont des
+  métadonnées que D-025 autorise à partager.
+
+## D-027 — G-5 : les registres que ReXGlue garde en locales reviennent dans le contexte
+
+**Statut** : acceptée le 2026-12-01 (D-025, J3), réversible d'une ligne.
+
+- **Le constat**, mesuré : le correctif 0007 rend sa marche à la liste des constructeurs du
+  second module, qui en franchit 2174 au lieu de 142. Le 2174e, `sub_8389ADA8`, pose
+  `ctr = 2` et un pointeur, puis **tombe** dans la moitié suivante, `sub_8389ADB8`, qui y
+  déroule une boucle `bdnz`. Une amorce de la moisson de pointeurs sépare les deux moitiés.
+  Le code écrit passe donc de l'une à l'autre par un appel, et `ctr` est une **variable
+  locale** de chaque fonction : la boucle démarre à zéro, décompte vers quatre milliards et
+  finit par écrire à l'adresse invitée 0. Le titre meurt là.
+- **Pourquoi** : `config/codegen_options.toml` de la copie de test, reprise du projet A
+  (C-a), pose `ctr_as_local`, `xer_as_local` et `cr_as_local`. Son commentaire dit
+  l'hypothèse : « des registres qui ne survivent pas à une fonction ». Cette hypothèse est
+  fausse ici, parce que la configuration porte des milliers d'amorces qui coupent des
+  fonctions en deux : à chaque coupure, une chute traverse une frontière de fonction et
+  l'état gardé en locale ne la traverse pas. La synchronisation que le SDK prévoit
+  (`share_registers`) ne couvre que `r14-r31`, `f14-f31`, les vecteurs et `cr2-cr5` — ni
+  `ctr`, ni `xer`.
+- **La décision** : les trois options passent à `false` dans la copie de test. `ctr`, `xer`
+  et `cr` vivent alors dans le contexte, que tout appel transporte, et une chute conserve
+  l'état complet de la machine. C'est le défaut du SDK v0.11.0 lui-même
+  (`ctr_as_local_variable = false`, `xer_as_local_variable = false`).
+- **Le coût** : de la vitesse, pas de la justesse. Il n'est pas mesuré ; la priorité de J3
+  est que le jeu avance.
+- **Ce qui reste ouvert** : un correctif de SDK qui synchroniserait l'état complet sur une
+  chute — `ctr` et `xer` compris — rendrait la localisation possible à nouveau. Il n'est pas
+  écrit : l'option de configuration suffit et ne touche pas le générateur.
+- **Divergence assumée avec C-a** : C-a reprend la configuration du projet A ; G-5 en écarte
+  trois options, et rien d'autre. Le projet A porte les mêmes amorces ; son portage démarre,
+  sans que l'on sache si son générateur écrit la même chute.
+- **Réversible** : remettre `true` aux trois lignes de
+  `$WC2010_PRIVATE_DIR/project/config/codegen_options.toml`. L'original de `config/original/`
+  n'est jamais touché.
+
+## D-028 — Arbitrages J3-01 à J3-11
+
+**Statut** : validés par le porteur le 2026-12-02, dans le cadre de D-025.
+
+La numérotation est de l'assistant : le porteur a validé « les arbitrages J3-01 à J3-11 » sur
+la base de l'état des lieux du 2026-12-02 et de son mandat de reprise. Les onze arbitrages
+sont ceux-ci, dans l'ordre du mandat, chacun avec son état à l'ouverture.
+
+| N° | Arbitrage | État à l'ouverture |
+|---|---|---|
+| J3-01 | Reprise du portage sous D-025. Objectif prioritaire : **premier affichage significatif, puis les menus**. J3 n'est **pas** tenu pour franchi sur la seule initialisation | ouvert |
+| J3-02 | Compléter `guard-written-outside` **sans réduire sa couverture ni ses exigences** | fait : les systèmes de fichiers montés sous une place surveillée deviennent des places surveillées (`submounts`, option `--no-submounts` pour s'en passer). 31 « vérifications incomplètes » → 0, 36 places ajoutées, exigences inchangées |
+| J3-03 | Fiabiliser et automatiser la symbolisation des plantages : segments exécutables, inlining, correspondance exacte rapport ↔ binaire exécuté | fait : `tools/symbolize_crash.py` lit les en-têtes de programme de l'ELF (le décalage est **déduit**, jamais supposé), nomme le symbole dont l'**étendue** contient l'adresse et refuse de nommer quand aucune ne la contient, et exige l'empreinte du binaire enregistrée au lancement |
+| J3-04 | Corriger la documentation erronée du correctif 0009 sur le pointeur de pile | fait : l'en-tête disait « 0x170 est `r1 + 0x58` d'un épilogue, donc `r1` valait 0x118 ». La mesure dit `r1 = 0x7086F2F0`, sain ; l'instruction fautive est `lwz rA,368(rB)` avec `rB` nul. L'en-tête porte la mesure et dit que la première lecture était fausse |
+| J3-05 | Reprendre le diagnostic du pointeur nul de `sub_836601A8` : provenance, cycle de vie, conditions d'initialisation, état au plantage. **Causes racines, sans contourner l'initialisation du jeu** | ouvert |
+| J3-06 | Enchaîner les cycles sans s'arrêter à chaque obstacle franchi, sauf décision structurante | ouvert, permanent |
+| J3-07 | Renforcer les tests de 0007 et 0008 : branchements arrière, arêtes absentes, conservation des registres, accumulation de cadres de pile | fait : 0007 passe à 5 cas (dont un corps **coupé de son épilogue par une amorce du manifeste**, et la vérification que l'épilogue qui rend `r31` est bien atteint) ; 0008 à 6 cas (dont un **branchement arrière** qui doit être un saut en queue, une amorce **au milieu d'un autre corps**, et le refus maintenu quand aucune fonction ne commence à la cible) |
+| J3-08 | Auditer progressivement les 4083 amorces supplémentaires | ouvert |
+| J3-09 | Classifier les 479 185 diagnostics d'entrée **par famille et par gravité**, sans les résoudre un par un | ouvert |
+| J3-10 | Examiner le dernier site fatal et les 25 messages restants **sans présumer qu'ils bloquent** ; maintenir 0004 sous surveillance ; **reporter** les optimisations de performance | ouvert |
+| J3-11 | Gouvernance : harnais conservé, aucune donnée propriétaire modifiée, aucune donnée privée publiée, **aucun contrôle neutralisé**, hypothèses et mesures documentées, agents spécialisés et relectures indépendantes, commits publiés régulièrement, **PR 43 en brouillon**, **aucune fusion sur `main`** | ouvert, permanent |
+
+**Ce que ces arbitrages ne changent pas** : D-007, D-015 (O3), C-a hors G-5, G-3, G-4 (D-026),
+G-5 (D-027), M-1 (D-022). Aucune donnée propriétaire n'est modifiée ni publiée.
+
+## D-029 — Arbitrages J3-12 à J3-18, et dérogation locale G-6 à C-a
+
+**Statut** : validés par le porteur le 2026-12-02, dans le cadre de D-025. Numérotation de
+l'assistant, dérivée du mandat de reprise.
+
+| N° | Arbitrage | État |
+|---|---|---|
+| J3-12 | **Voie 1 retenue en priorité** : rattacher les blocs de code à leur fonction parente par le mécanisme de *chunks* de ReXGlue. Dérogation locale à C-a autorisée, **contrôlée, documentée, réversible** (G-6 ci-dessous) | ouvert |
+| J3-13 | Étudier l'implémentation réelle des chunks et du paramètre `parent` dans la version épinglée : cadre commun, branchements internes, registres, entrées indirectes, interactions 0002-0010, compatibilité harnais et invariants | **fait** : rapport §11.6. Verdict : `parent` ne rattache rien dans v0.11.0 |
+| J3-14 | **tenu** (rapport §11.8) : expérimentation bornée à `0x8365B530-0x8365B700`, état de référence reproductible, variantes A (actuelle), B (retrait ciblé des coupures injustifiées), C (rattachement au parent). Pas de retrait aveugle d'entrées nécessaires aux appels indirects. Vérification **dynamique** de `r1` et des non volatils, `r31` en particulier. Succès = chemin valide retrouvé **et** cadre libéré par le code d'origine | **fait** : variante C éprouvée sur deux zones, cadre libéré par le code d'origine (cinq sentinelles, aucune perte), aucune entrée retirée ; variante B non exercée car C a réussi et ne retire rien |
+| J3-15 | Nouveau run B2 par le mécanisme existant, **sans réutilisation accidentelle** d'un run terminé ; aucun contrôle neutralisé ; prévenir le porteur quand le bureau doit être au repos | **fait** : trois runs neufs obtenus (identifiants distincts), aucun contrôle touché, aucune intervention nécessaire — le bureau était calme. Un essai a été refusé sur `repo-invalid` parce que je modifiais le dépôt pendant la répétition : ma faute, corrigée en consignant d'abord |
+| J3-16 | Généralisation **sur preuve seulement**, avec une méthode de classification des amorces | **outil fait** : `tools/seed_audit.py`, six familles, 11 tests, câblé dans les contrôles ; appliqué à une seconde zone, qui s'est révélée n'être pas la cause. Aucune transformation massive engagée |
+| J3-17 | Voie 2 en repli : elle doit **restaurer la sémantique du flot de contrôle d'origine**, non compenser une corruption de pile | ouvert |
+| J3-18 | Corriger les conclusions périmées du §11.7 et les incohérences numériques ; distinguer mesuré, hypothèse et à démontrer ; conserver la branche, la PR en brouillon et toutes les protections ; aucune fusion | **fait** : §11.8 et §11.9 du rapport, numérotation 11.4-11.8 remise continue |
+
+### Ce que l'étude a établi, et ce qu'elle impose
+
+Dans ReXGlue v0.11.0, `parent` **ne rattache rien** : chaque entrée de `[functions]` devient un
+nœud de fonction, un chunk est dans `known_functions`, donc il borne la marche de son parent,
+et `chunks_by_parent` n'est jamais relu. `parent` n'apporte que trois exemptions de validation,
+dont celle du contrôle de recouvrement — c'est elle qui rend la voie 1 *déclarable*.
+
+La voie 1 demande donc **un correctif de SDK** : qu'un chunk cesse de borner son parent, et que
+le parent soit déclaré sur son étendue réelle. Ce n'est pas un réglage de configuration.
+
+Et elle n'est pas une préférence : la fuite nommée au §11.7 est un `bdnz` vers une adresse
+**intérieure** d'un morceau voisin, qui n'est pas une entrée de fonction. Aucune émission
+locale ne peut la corriger — on ne saute pas au milieu d'une autre fonction en C++. Le seul
+remède fidèle est que les morceaux redeviennent une fonction.
+
+### G-6 — dérogation locale à C-a
+
+- **Objet** : dans la copie de test, déclarer `0x8365B530` sur son étendue réelle
+  (`end = 0x8365B7F8`) et marquer les quinze amorces intérieures `parent = 0x8365B530`.
+- **Portée** : cette seule zone, le temps de l'expérimentation J3-14.
+- **Ce qui n'est pas fait** : aucune amorce n'est supprimée — les entrées restent résolubles
+  pour un appel indirect, conformément à J3-14.
+- **Réversible** : `b2_autofix forget` sur les entrées ajoutées ; l'original de
+  `config/original/` n'est jamais touché, et la configuration du projet A n'est pas modifiée.
+- **Ce qui ne change pas** : C-a pour tout le reste, D-007, D-015 (O3), G-3, G-4 (D-026),
+  G-5 (D-027), M-1 (D-022). Aucune donnée propriétaire modifiée ni publiée.
+
+## D-030 — Arbitrages J3-19 à J3-28
+
+**Statut** : validés par le porteur le 2026-12-02, dans le cadre de D-025. Numérotation de
+l'assistant, dérivée du mandat.
+
+| N° | Arbitrage | État |
+|---|---|---|
+| J3-19 | Conserver **0011 et G-6 à titre expérimental** | tenu : marqués tels quels, réversibles |
+| J3-20 | Vérifier les quatre constats de la revue indépendante et traiter les risques **avérés** | **fait** : les quatre sont réels. (1) exclusion globale des chunks → corrigée, l'exclusion est par **parent déclaré** ; (2) les tests portaient sur le texte émis → dit franchement, le harnais ne peut pas compiler-exécuter sa sortie ; (3) et (4) fenêtre de 64 entrées et chute non prouvée → remplacées par une **contiguïté mesurée** |
+| J3-21 | Tests synthétiques : plusieurs parents indépendants, recouvrements, appels indirects vers les chunks, conservation du cadre | **fait** : cinq cas pour 0011 (dont « un chunk d'une autre fonction borne toujours celle-ci » et « deux parents gardent leurs chunks séparés »), plus la libération du cadre dans le même corps et la survivance du corps et de l'enregistrement du chunk |
+| J3-22 | Aucune transformation massive des amorces | tenu : trois zones traitées, chacune sur preuve |
+| J3-23 | Dix exécutions comparables, relevé complet, classement par famille, conservé en privé | **fait** : 10/10 une seule famille ; `baseline.json` et le binaire de référence conservés. **Correction** : mon affirmation de « non déterminisme » venait d'un binaire **instrumenté** |
+| J3-24 | Diagnostic de la corruption de `r31` dans `sub_836BDF50` ; analyser aussi la lecture à `0x04` ; ne pas présumer une cause commune | **fait** : chaîne remontée jusqu'à `sub_8369C860`, dont une seconde sortie en milieu de corps saute dans un morceau qui rend la main sans épilogue. La lecture à `0x04` n'existe que sous sonde : causes **distinctes**, comme le mandat le supposait |
+| J3-25 | Classifier les 48 retours muets restants, familles, portée, pertinence | **fait** : 49 occurrences, 35 corps ; **49/49 visent une adresse intérieure à un autre corps** ; 27 en blocs internes (morts après rattachement), 18 indéterminés, 4 dans une seule vraie fonction |
+| J3-26 | Étudier les mécanismes de synchronisation pertinents | **fait** : hors cause sur cette frontière (dix essais, même fil, même offset) ; le traçage de 0005 reste en place |
+| J3-27 | Vérifier la faisabilité de Xenia comme référence | **fait** : praticable (`nixpkgs#xenia-canary`, téléchargé, 261 Mio), périmètre juridique déjà validé, deux réserves posées ; non employée — la frontière a cédé sans elle |
+| J3-28 | Poursuite autonome, plusieurs essais par correction, ne pas bloquer sur une dette sans rapport, relectures indépendantes, branche et PR en brouillon, aucune fusion | tenu : chaque correction validée sur trois essais au moins |
+
+### Ce que ce cycle a produit
+
+Le jeu passait de 1,3 s à 35 s au cycle précédent ; il **ne meurt plus** dans la fenêtre
+observée : trois essais sur trois tournent 152 s jusqu'au minuteur, avec 2 min 28 de rendu
+continu, une seule erreur GPU — à la terminaison — et aucune ligne critique.
+
+Ce qui reste à établir est **ce que l'écran montre**. Je ne dois pas regarder l'image du jeu,
+même localement : ce serait faire entrer une donnée propriétaire dans le modèle (D-007). Cette
+observation revient au porteur.
+
+## D-031 — Validation humaine du jalon J3, et arbitrages J4-01 à J4-10
+
+**Statut** : jalon **J3 validé par le porteur** le 2026-12-02, sur observation directe de
+l'écran. Arbitrages validés le même jour, dans le cadre de D-025. Numérotation de l'assistant,
+dérivée du mandat.
+
+### La validation, telle que le porteur l'a rapportée
+
+- **Menu principal visible.**
+- **Commandes apparemment fonctionnelles.**
+- Audio **déformé**.
+- Fluidité estimée à **environ 10 images par seconde**.
+- **Message d'erreur** concernant l'accès au stockage pour la sauvegarde.
+
+C'est la première observation visuelle du jeu d'origine depuis le début du portage. Elle est
+rapportée telle quelle : l'assistant n'a pas regardé l'image et ne doit pas la regarder — faire
+entrer l'image du jeu dans le modèle serait une donnée propriétaire (D-007).
+
+**Ce que la validation ne clôt pas** : les défauts de stockage, d'audio et de performance ne
+sont **pas** tenus pour résolus (J4-01).
+
+### Ce que l'essai validé a aussi montré, mesuré après coup
+
+L'exécution a duré **6 min 23 s** puis s'est arrêtée sur un `SIGSEGV` : lecture à l'adresse
+invitée `0`, fil principal, `r3 = 0`, dans `sub_83036F90 +0x78`. Dans la minute qui précède,
+**six** avertissements `XamAlloc: the title workspace has no room for 0x30 bytes`. Hypothèse de
+travail, à démontrer : la zone de travail du titre s'épuise, `XamAlloc` rend un pointeur nul, le
+jeu ne le vérifie pas — et c'est le même épuisement qui produit le message de stockage que le
+porteur a vu. `XamFree` est implémenté et libère bien cette zone, donc la cause n'est pas une
+libération absente du SDK.
+
+| N° | Arbitrage | État |
+|---|---|---|
+| J4-01 | **Préserver** le binaire fonctionnel, son empreinte, sa configuration, sa version du SDK et les sorties B2 ; point de référence **reproductible et réversible** avant toute modification ; défauts non tenus pour résolus | **fait** : `tools/milestone.py`, jalon `j3-menu-2026-12-02` (commit `630d4c8`, SDK épinglé, 11 correctifs, binaires `fb99a4fc…`, 740 fichiers générés, configuration privée), 15 tests, `restore` met l'état précédent de côté au lieu de l'écraser |
+| J4-02 | Diagnostiquer le message de stockage : services XAM, profils, sélection de périphérique, volumes virtuels, chemins de sauvegarde, droits, fonctions non ou partiellement implémentées | en cours |
+| J4-03 | **Ne jamais simuler** une réussite de sauvegarde ; les sauvegardes restent dans le dossier privé, indépendantes des données d'origine | tenu |
+| J4-04 | Aller jusqu'au **premier match jouable** : choisir deux équipes, charger, jouer ; relever les obstacles des menus, des chargements et du moteur ; prévoir des validations humaines intermédiaires | ouvert |
+| J4-05 | Trouver la cause réelle de la **déformation audio** : décodage XMA, fréquences, canaux, tampons, synchronisation, fichiers AST manquants ; dire si elle dépend des performances ou non | ouvert |
+| J4-06 | **Référence de performance mesurée** sur la machine du porteur : images par seconde et temps de trame, CPU par fil, GPU, attentes, appels graphiques, coût de la journalisation répétitive, coût éventuel de G-5, points chauds | ouvert |
+| J4-07 | **Ne pas présumer** que G-5 est responsable ; aucune optimisation architecturale majeure sans mesure | tenu |
+| J4-08 | Analyser les **12 608 signalements** de constante de texture invalide : origine, fréquence réelle, conséquences ; **ne pas masquer** les avertissements pour gagner de la vitesse | ouvert |
+| J4-09 | Poursuivre chunks, retours muets et corruptions de registres **quand ils affectent des chemins exécutés** ; relectures contradictoires et tests de non-régression | ouvert, permanent |
+| J4-10 | Gouvernance : harnais, données d'origine intactes, données privées hors du dépôt, périmètre juridique, commits publiés, PR 43 en brouillon, **aucune fusion sur `main`** | tenu, permanent |
+
+## D-032 — Essai utilisateur J4, anomalie CI, et travaux à instruire
+
+**Statut** : mandat du porteur du 2026-12-03, dans le cadre de D-025. Numérotation de
+l'assistant.
+
+### A — Essai utilisateur autorisé
+
+Lancement autorisé du binaire corrigé **au commit `ec3c1f3`**, fenêtre laissée ouverte, pour
+vérifier : disparition du message de stockage ; création, chargement et persistance d'une
+sauvegarde ; fluidité réelle des animations ; qualité audio ; présence des éléments graphiques ;
+navigation et commandes ; sélection des équipes ; chargement et déroulement d'un premier match.
+Diagnostics conservés, sans instrumentation excessive. **Binaire non modifié pendant l'essai.**
+
+Empreintes de l'essai, vérifiées : `wc2010` `3f63c34e501d6c3a…`, `libwc2010_fifadllzf.so`
+`6d8c1355dd9bb84d…`, identiques au jalon `j4-draws-2026-12-03`.
+
+**Ce que l'essai a donné** : quatre fenêtres, quatre plantages au **même point**, registres
+identiques à chaque fois (`r1 0x7018D610`, `lr 0x830380A8`, `r3 = 0`, lecture de l'adresse
+invitée 0 dans `sub_83036F90 +0x78`), deux secondes après
+
+```
+E filesystem no mount covers 'rmcsave:'
+W kernel     NtCreateFile failed path='rmcsave:\' -> 0xc0000034
+```
+
+Le titre ouvre son volume de sauvegarde par son nom, rien n'y est monté, l'ouverture ne rend
+rien, et il lit à travers. Aucun conteneur de sauvegarde n'a été créé pendant l'essai, donc
+`CreateContent` n'a jamais été atteint. **La validation fonctionnelle du stockage est donc
+bloquée par ce défaut**, qui n'est pas celui corrigé par 0016 : aucun échec de zone de travail
+n'apparaît dans ces journaux.
+
+### B — Anomalie CI, tranchée avec preuves
+
+Échec signalé par la revue indépendante sur le SHA `ec3c1f39…` : CI nº 138, run 46992130901,
+job `linux-x86_64`, 2 269 tests sur 2 270, test 2086 « Many threads read the guest clock while
+it is reconfigured », `clock_test.cpp:143`, `CHECK( reads.load() > 0 )` → `0 > 0`.
+
+**Cause établie : le protocole de mon propre test**, ni l'ordonnancement comme hasard, ni un
+défaut de 0012. Le test lançait quatre lecteurs puis le rédacteur aussitôt ; les deux cents
+reconfigurations du rédacteur durent 42 à 78 µs sur cette machine, bien moins que le démarrage
+de quatre fils. Reproduit par un banc autonome sur le même code : libre sur tous les cœurs, 0
+tour vide sur 40 mais **un tour descendu à quatre lectures** — le test ne testait presque rien
+même quand il passait ; **épinglé sur un seul processeur, 39 tours vides sur 40**.
+
+**Correctif minimal** : le rédacteur attend que chaque lecteur soit entré dans sa boucle, et
+chaque lecteur lit au moins une fois. Résultat : 0 tour vide sur 40 dans les deux
+configurations, 48 178 lectures au pire sur un seul processeur. **Aucune assertion affaiblie,
+aucun test désactivé** : `reads > 0` demeure, et `reads >= une par lecteur` est ajouté.
+
+**Et le banc a trouvé un défaut réel de 0012 que le test ne voyait pas.** Un rédacteur se
+réancre sur l'instant où il passe ; un lecteur qui détenait l'ancien ancrage et lit l'horloge
+hôte après cet instant calcule avec l'ancien rapport — et si le nouveau rapport est le plus
+lent, sa réponse est en avance sur toutes les lectures suivantes : le temps invité **recule**.
+La forme accumulative que 0012 remplace ne pouvait pas le faire. Seize lecteurs contre deux
+mille reconfigurations, trois répétitions : **37, 45 et 34 occurrences avant, 0 après**.
+Correctif : un compteur de génération porté à une valeur impaire **avant** que le rédacteur lise
+l'horloge et à une valeur paire après publication, le lecteur recommençant s'il bouge. Le chemin
+de lecture n'écrit toujours rien de partagé.
+
+### C — Travaux à instruire
+
+| N° | Arbitrage | État |
+|---|---|---|
+| C-1 | **Textures** : remonter au producteur des deux constantes et établir l'origine des bits de type anormaux ; §6 reste partiellement ouvert | ouvert |
+| C-2 | **Performances** : distinguer fréquence de présentation, renouvellement effectif du contenu, cadence des animations et cadence de simulation ; **les 60 images présentées ne valent pas validation de la fluidité** | ouvert |
+| C-3 | **Audio** : poursuivre après le retour utilisateur | en attente du retour |
+| C-4 | **G-5** : le coût non isolé reste consigné comme dette technique | consigné |
+| C-5 | **`db16cyc`** : régénération **reportée** jusqu'à un mandat explicite et une fenêtre de disponibilité de la machine | reporté |
+
+### D — Gouvernance
+
+Description de la PR 43 à actualiser (elle présente encore l'état J3). Distinguer faits mesurés,
+hypothèses, validations utilisateur et défauts résiduels. Conserver les trois jalons
+restaurables et les protections des données privées. Aucune nouvelle génération, aucune
+modification des données originales, aucun affaiblissement du harnais, aucune fusion sur `main`,
+PR 43 en brouillon.
+
+## D-033 — Arbitrages J4 : contrôle statique par chaîne et politique de temporisation 0020
+
+**Statut** : **validés par le porteur le 2026-12-03** ; mise en œuvre et validation technique
+à réaliser. Dans le cadre de D-025 et D-032. Les identifiants C1–C5 et E1–E3 sont ceux
+du formulaire d'arbitrage du porteur ; ils ne remplacent pas les travaux C-1 à C-5 de D-032.
+
+Sources : `docs/J4_STATIC_CHECK_FEASIBILITY.md`, §7 ; `docs/reports/J2_D025_RESULT.md`, §15.4 ;
+validation explicite du porteur après revue indépendante de `770d569`.
+
+### C — Contrôle statique général
+
+| N° | Choix validé | État |
+|---|---|---|
+| C1 | A — Registres non volatils et équilibre de pile, par chaîne | à mettre en œuvre |
+| C2 | A — Outil d'investigation dans un premier temps | à mettre en œuvre |
+| C3 | A — Reconstruction depuis le code généré existant | à mettre en œuvre |
+| C4 | A — Conserver le stock, prioriser les chemins exécutés et surveiller les nouvelles anomalies | à mettre en œuvre |
+| C5 | A — Accepter et documenter explicitement les chemins non analysables | à mettre en œuvre |
+
+L'analyse est en lecture seule sur le code généré existant, avec tests synthétiques publics
+et résultats spécifiques au titre conservés en privé. Elle distingue les candidats bruts,
+les violations démontrées dans le modèle analysé, les faux positifs démontrés et les chemins
+indéterminés ; elle ne confond pas un saut en queue avec une restauration prouvée.
+Le classement par chemin exécuté sert à prioriser, non à déclarer le reste sain.
+Le suivi différentiel est informatif ; aucun nouveau seuil bloquant ni transformation massive
+du stock n'est autorisé par cette décision. Toute promotion en barrière de non-régression,
+extension du périmètre ou modification du générateur demande un arbitrage distinct.
+
+### E — Correctif 0020
+
+| N° | Choix validé | État |
+|---|---|---|
+| E1 | A — Réglage global | retenu ; validation technique à compléter |
+| E2 | A — Délai nul par défaut | retenu ; validation technique à compléter |
+| E3 | A — Inscrire explicitement le réglage dans la configuration de lancement et les journaux | à mettre en œuvre |
+
+Conserver 0020 et le réglage global `kernel.deferred_overlapped_delay_ms`, à zéro par défaut,
+y compris pour les dialogues, sans délai particulier par famille. Préserver la possibilité
+de restaurer l'ancien délai de 100 ms par configuration. Tracer la valeur effective sans
+données privées. Ce choix ne vaut ni validation du contrat complet de complétion asynchrone,
+ni résolution du plantage interactif, ni validation de la sauvegarde de bout en bout.
+
+### Périmètre et gouvernance
+
+Ces huit décisions ne valent pas autorisation de reconstruire le SDK, de relier l'hôte,
+de lancer une campagne de charge pendant l'essai utilisateur ou de régénérer le code invité.
+L'autorisation de reprendre les constructions reste distincte. Préserver les quatre jalons
+restaurables, D-007, les protections du harnais, les données originales et privées,
+la PR 43 en brouillon et l'absence de fusion sur `main`. J4 reste non validé ;
+le premier match jouable reste la priorité. Les réserves de la revue indépendante et la sonde
+privée des registres restent à traiter selon les mandats correspondants.
+
+## G-7 — Dérogation locale à C-a : rattachement des fragments de `sub_83030C88`
+
+**Statut** : **autorisée par le porteur le 2026-12-03**, dans le cadre de D-025, D-029 (voie 1) et
+D-033. Dérogation **locale** à C-a, **limitée à la région `0x83030C88`–`0x83030F48`**. Même forme
+que G-6, étendue à une seconde région.
+
+### Pourquoi
+
+Le plantage interactif du jalon J4 a une cause mesurée (rapport §17) : `sub_83030C88` alloue
+`stwu r1,-224(r1)` et **rend la main sans libérer**, parce que deux mots adjacents des données du
+jeu — `data @0x824D1D28` et `0x824D1D2C`, la forme d'une **table de saut** — pointent au milieu
+d'elle et la font découper en trois corps. Le premier porte un `return` nu, une sortie sans
+épilogue ; le troisième porte la libération des 224 octets. Son appelante `sub_83035C50` hérite du
+déséquilibre, les registres non volatils sont restaurés depuis la mauvaise mémoire, et
+`sub_83036F90` lit l'adresse invitée 0.
+
+Preuves conservées dans le dossier privé (`evidence/g7-224-byte-loss/`) : deux exécutions de la
+sonde mesurant `-224 octets`, et une exécution de contrôle sans entrée, 300 s, sans déséquilibre.
+
+### Ce qui est déclaré
+
+Dans la surcharge privée du module, **sans supprimer aucune amorce** :
+
+```toml
+0x83030C88 = { end = 0x83030F48, name = "sub_83030C88" }
+0x83030EB0 = { name = "sub_83030EB0", parent = 0x83030C88 }
+0x83030ED0 = { name = "sub_83030ED0", parent = 0x83030C88 }
+```
+
+L'`end` explicite du parent est nécessaire, comme en J3 : sans lui la normalisation abaisse
+l'étendue au premier start suivant. Les deux morceaux restent déclarés dans le fichier des
+amorces : ils conservent **leur corps et leur enregistrement**, donc les deux entrées indirectes
+de la table de saut continuent de résoudre (exigence J3-14, couverte par les tests de 0011).
+
+### Ce que la décision n'autorise pas
+
+Aucune suppression d'amorce, aucune modification du générateur, **aucun correctif SDK compensant
+artificiellement le décalage de pile** — c'est le code d'origine qui doit rendre son cadre. Aucune
+autre région, aucun autre travail dans la même régénération : ni `db16cyc`, ni G-5, ni d'autres
+amorces, ni d'autres optimisations.
+
+### Conditions de validation
+
+Les cinq du rapport §17.5 : différentiel `chain_audit` sans violation nouvelle ; `r1` équilibré
+mesuré par la sonde ; le scénario START franchit l'écran ; suite SDK verte et CI GitHub verte sur
+le SHA soumis ; jalon restaurable. Jalon de référence **avant** régénération :
+`j4-before-g7-2026-12-03` (commit `e94e5c4`, 20 correctifs, arbre généré `f823209b…`).
+
+## D-034 — Validation humaine après G-7 : menus, navigation, sélection des équipes
+
+**Statut** : **validation humaine du porteur, 2026-12-03**, après l'application de G-7 et la
+régénération ciblée. Rapportée telle quelle ; l'assistant n'a pas regardé l'image (D-007).
+
+### Ce que le porteur a constaté
+
+- **Accès au menu principal réussi.** L'écran de sauvegarde automatique est franchi.
+- **Navigation fonctionnelle.**
+- **Graphismes et animations des menus fluides.**
+- **Sélection des équipes réussie.**
+- **Lancement du match réussi.**
+- **Arrêt du jeu pendant l'écran de chargement du match** (« les petits points »).
+- Saccades toujours présentes.
+- **Vidéo de démonstration ou d'entraînement saccadée, contrairement aux menus.**
+
+### Ce que cela établit
+
+G-7 a **franchi la frontière du jalon J4** : le défaut mesuré au §17 — les 224 octets de cadre
+jamais rendus par `sub_83030C88` — était bien ce qui arrêtait le jeu à l'écran de sauvegarde. Le
+jeu va désormais jusqu'au **chargement d'un match**, ce qui franchit la navigation, la sélection
+des équipes et le lancement.
+
+**Ce que cela ne clôt pas** : le premier match jouable n'est pas atteint ; les saccades
+subsistent ; une **nouvelle frontière** apparaît au chargement, et elle n'est pas présumée de la
+même famille — mesure au rapport §18.
+
+### Point remarquable pour la suite
+
+Le porteur distingue **menus fluides** et **vidéo saccadée**. C'est une observation que la mesure
+doit respecter : les deux ne peuvent pas avoir la même explication si l'un est fluide et l'autre
+non.
+
+## D-035 — Option B : énumérer la famille avant de corriger, et G-8
+
+**Statut** : **validée par le porteur le 2026-12-03**, dans le cadre de D-025, D-029, D-033 et
+D-034. Elle arbitre la méthode, pas encore les corrections.
+
+### Ce qui est décidé
+
+Le porteur retient l'**option B** : énumérer d'abord les régions qui présentent le **défaut
+structurel** mesuré trois fois — en J3, en G-7 et maintenant dans la région `sub_833AD4C8`
+(**G-8**) — puis soumettre un **lot borné de corrections individuellement justifiées** avant toute
+application.
+
+Conditions posées :
+
+1. **Traiter les réserves S1 à S4**, et notamment **S3** : définir ce qui fait qu'une
+   conservation de registre non volatil est *démontrée*, et non supposée depuis des ensembles.
+2. **Utiliser les défauts historiques de J3 et de G-7 comme cas de référence** du détecteur.
+3. **Vérifier l'origine et l'étendue des fragments de la région `sub_833AD4C8`** (G-8).
+4. **Rechercher les autres régions** présentant le même défaut structurel.
+5. **Constituer un lot borné**, en **privilégiant les chemins exécutés**.
+6. **Soumettre la liste, les preuves, les risques et les corrections proposées avant application.**
+7. **Si l'investigation devient disproportionnée, revenir à l'option A**, limitée à G-8.
+
+### Ce qui n'est pas autorisé
+
+**Aucune régénération du code invité avant l'arbitrage du porteur sur les régions retenues.** Les
+cinq jalons, le harnais et les protections existantes sont conservés. Aucune fusion sur `main`.
+
+### Le défaut structurel, tel qu'il faut l'énumérer
+
+Une **chaîne de fragments** — une fonction d'origine découpée par des amorces — où :
+
+- un registre non volatil est **sauvegardé dans un morceau** et **restauré dans un autre** ;
+- les morceaux sont reliés par des **sauts en queue**, parfois en **cycle** (la boucle de la
+  fonction d'origine) ;
+- et **au moins une sortie ne passe pas par la restauration** — ou, pour la variante G-7, par la
+  libération du cadre.
+
+Les trois occurrences connues :
+
+| | région | ce qui n'est pas rendu | correction |
+|---|---|---|---|
+| J3 / G-6 | `0x8365B530` | cadre de 400 octets, `r31` | *chunks* du parent |
+| G-7 | `0x83030C88` | cadre de 224 octets | *chunks* du parent |
+| **G-8** | `0x833AD4C8` | **`r30` et `r31`** | *chunks* du parent, à arbitrer |
+
+### Priorité
+
+**Le premier match jouable, non l'exhaustivité du contrôle statique.** L'énumération sert à
+borner un lot de corrections, pas à produire un audit complet du module.
+
+## G-8 — Dérogation locale à C-a : rattachement des fragments de `sub_833AD4C8`
+
+**Statut** : **autorisée par le porteur le 2026-12-03**, au titre du repli sur l'option A prévu
+par D-035, **exclusivement pour cette région**. Même forme que G-6 et G-7, troisième et dernière
+région autorisée à ce jour. Dérogation **locale** à C-a, limitée à
+`0x833AD4C8`–`0x833AD590`.
+
+### Pourquoi
+
+Le jeu atteint désormais le chargement d'un match (D-034) et s'y arrête : lecture de l'adresse
+invitée `0x00000009` dans `sub_833AD590`, qui calcule `(valeur << 2) + r31` où `r31` devrait être
+la base d'une table de pointeurs de fonctions (`0x8356C8FC`, posée par la fonction elle-même) et
+vaut **1**. Entre cette pose et la lecture fautive il y a **un seul appel** : `bl 0x833ad4c8`.
+Donc `sub_833AD4C8` n'a pas rendu `r31` ; au plantage `r30 = 5` et `r31 = 1`, les valeurs de
+travail d'une boucle.
+
+La fonction d'origine sauvegarde `r30` et `r31` à l'entrée, mais ses sorties sont réparties sur
+deux fragments, et les morceaux `0x833AD520` et `0x833AD504` **se renvoient l'un à l'autre** : la
+boucle de la fonction d'origine est devenue un **cycle de sauts en queue**. `sub_833AD520` ne
+porte que des restaurations et dépend de la sauvegarde faite par le parent. Sur le chemin
+emprunté, la main revient sans elles. Rapport §18.4 et §19.
+
+### Origine des fragments, établie
+
+| adresse | origine |
+|---|---|
+| `0x833AD4C8` | découverte par le générateur : vrai début de fonction |
+| `0x833AD504` | **notre propre surcharge autofix** (étape `seed`/`bound` de J2–J3) |
+| `0x833AD520` | moisson de pointeurs, `# code lis @0x83318440` — plausiblement une cible indirecte |
+
+Les trois fragments **pavent exactement** la région : 60 + 28 + 112 = **200 octets**.
+
+### Ce qui est déclaré
+
+```toml
+0x833AD4C8 = { end = 0x833AD590, name = "sub_833AD4C8" }
+0x833AD504 = { name = "sub_833AD504", parent = 0x833AD4C8 }
+0x833AD520 = { name = "sub_833AD520", parent = 0x833AD4C8 }
+```
+
+**Aucune amorce supprimée.** Les deux morceaux gardent leur corps et leur enregistrement : le
+branchement direct vers `0x833AD504` devient un saut interne partageant le cadre, et
+`0x833AD520` reste résoluble pour un appel indirect.
+
+### Ce que la décision n'autorise pas
+
+Aucune autre région, aucune optimisation, aucune suppression d'amorce, aucune modification du
+générateur, aucun correctif SDK compensant le défaut. L'option B reste un **chantier
+complémentaire**, pas un préalable.
+
+### Conditions de validation
+
+Conservation effective de `r30` et `r31` ; équilibre du pointeur de pile ; restitution de la
+boucle d'origine ; sauts en queue devenus branchements internes ; épilogues accessibles ; entrées
+indirectes conservées ; aucune sortie prématurée nouvelle ; différences de code généré hors
+région ; contrôles B2, suite SDK et CI GitHub sur le SHA soumis.
+
+## D-036 — Validation humaine G-8 : le premier chargement de match est franchi
+
+**Statut** : **validation humaine du porteur, 2026-12-03**, après G-8. Rapportée telle quelle ;
+l'assistant n'a pas regardé l'image (D-007).
+
+### Ce que le porteur a constaté
+
+- **Le match démarre.**
+- Nombreux **glitches graphiques**, notamment des **clignotements dans les tribunes**.
+- Un **écran noir** pendant la séquence d'introduction — soupçon de la séquence où les entraîneurs
+  se serrent la main, **sans certitude**.
+- **Le terrain apparaît**, caméra au centre au moment de l'engagement.
+- **Les minutes du match défilent.**
+- **Rien ne bouge sur le terrain.**
+- Les commandes ne produisent **aucun effet observable**.
+- Les saccades audio persistent.
+
+### Ce que cela établit
+
+G-8 a franchi le chargement du match : la perte de `r30`/`r31` par `sub_833AD4C8` était bien ce
+qui arrêtait le jeu. **Vérifié dans les traces** : la sonde, désormais armée sur tous les chemins,
+ne rapporte **aucune perte de registre** et **aucun déséquilibre** autre que le couple bénin déjà
+connu ; `sub_833AD4C8` n'apparaît **pas une seule fois** dans ses signalements.
+
+### Ce que cela ne clôt pas
+
+**J4 n'est pas validé.** Le chargement est franchi, le match **n'est pas jouable**. Trois chantiers
+ouverts, mesurés au rapport §21 : la simulation figée (priorité absolue), les clignotements des
+tribunes, et l'écran noir avec les saccades audio.
+
+Jalon restaurable créé après G-8 : `j4-g8-match-2026-12-03`.
+
+## D-037 — Cycle de vie des processus du harnais, et retrait de l'injection globale
+
+**Acceptée** le 2026-12-04, à la suite de l'incident INC-001 (`docs/INCIDENTS.md`), signalé par le
+porteur et non détecté par le harnais. Numérotée D-037 après correction : les numéros 027 et 028
+étaient déjà pris par G-5 et par les arbitrages J3-01 à J3-11, et la table récapitulative, qui
+s'arrêtait à D-026, ne le montrait pas.
+
+### Ce qui est décidé
+
+Tout processus lancé par le harnais de pilotage est enregistré par son **PID exact**, toute attente a
+un **délai maximal**, aucune attente ne repose sur un motif de nom de processus susceptible de la
+désigner elle-même, et les enfants sont nettoyés en sortie normale, en erreur et sur interruption.
+La mise en œuvre est `tools/harness/drive_guard.sh`, vérifiée par le contrôle
+`drive-guard-selftest` de `nix flake check` — douze cas, tous des chemins d'échec.
+
+L'injection globale de commandes par `ydotool` est **retirée**. Le refus est inscrit dans le code du
+garde, et non seulement dans un document : `guard_ydotoold_start` et `guard_inject` rendent 2 sans
+`GUARD_ALLOW_YDOTOOL=1`, et un cas de test vérifie ce refus. Une injection dont la destination ne peut
+pas être vérifiée est refusée, la vérification exigeant que le processus du jeu soit vivant **et** que
+la fenêtre focalisée lui appartienne.
+
+### Ce que la décision n'autorise pas
+
+Aucun lancement automatisé du jeu, aucune injection, aucune modification des paramètres de sécurité
+du système, jusqu'à l'arbitrage des options de `docs/J4_DRIVE_HARNESS_OPTIONS.md`. Les
+investigations statiques se poursuivent.
+
+### Pourquoi la règle porte sur la classe et non sur les cinq processus
+
+Le défaut n'était pas un oubli d'arrêt. Chaque script avait été écrit pour l'exécution qui réussit :
+une attente sans délai maximal reste invisible tant que ce qu'elle attend finit par arriver. Et le
+harnais, qui contrôle avec soin les écritures, les modes, les objets de mémoire partagée et les
+données propriétaires, ne regardait pas une seule fois les processus qu'il avait lancés. La règle
+porte donc sur le cycle de vie, pas sur un incident.
+
+## D-038 — Dispositif de pilotage du titre : O-3 retenue
+
+**Acceptée** le 2026-12-04, sur la base de `docs/J4_DRIVE_HARNESS_OPTIONS.md`.
+
+| Option | Arbitrage du porteur |
+|---|---|
+| **O-3** — interface privée de pilotage de l'hôte | **Validée** |
+| **O-4** — session graphique de test isolée | **Reportée** ; conserver les conditions graphiques actuelles |
+| **O-1** — manette virtuelle par `uinput` | **Définitivement écartée pour ce projet** |
+| **O-2** — manette virtuelle interne à SDL | **Conservée en repli**, sans implémentation immédiate |
+
+### Ce que cela autorise
+
+L'implémentation d'un pilote HID privé **exclusivement interne au processus du jeu**, la
+reconstruction du SDK et de l'hôte, et les tests synthétiques.
+
+### Ce que cela n'autorise pas
+
+La reprise des lancements et des navigations automatisés, qui reste soumise à validation après revue
+indépendante du dispositif. `ydotool` n'est pas réintroduit, et O-4 ne doit pas être mise en œuvre :
+les conditions graphiques actuelles sont conservées pour ne pas déplacer la référence des mesures en
+cours sur les valeurs non numériques.
+
+### Conséquence sur O-1
+
+Écartée définitivement, elle cesse d'être une branche à maintenir : la bibliothèque de pilotage ne
+doit contenir aucun chemin vers un périphérique d'entrée global, et le harnais doit le vérifier
+plutôt que le documenter.
+
+## D-039 — Harnais de pilotage réduit : le cycle de vie confié à systemd
+
+**Acceptée** le 2026-12-05, sans attendre un quatrième refus de revue.
+
+### Pourquoi
+
+Trois revues indépendantes du harnais complet ont chacune trouvé au moins un chemin par lequel il
+rapportait une machine propre au-dessus d'un processus qu'il avait laissé tourner. Le dernier défaut
+trouvé avait été **créé** par la correction du précédent. La difficulté n'était pas une suite de
+maladresses : prouver dans un shell qu'un PID, un groupe de processus, une unité et un inode sont
+encore ceux qu'on a enregistrés demande des garanties qu'un script ne peut pas tenir.
+
+### Ce que le harnais fait désormais
+
+Quatre verbes : **créer**, **enregistrer**, **arrêter**, **constater**. Le cycle de vie appartient à
+systemd.
+
+Ce qu'il ne peut plus faire — par absence de code, non par consigne : envoyer un signal à un PID ou
+à un groupe de processus, parcourir des descendants pour les terminer, supprimer un fichier ou une
+socket, et se replier vers un confinement plus faible. Un contrôle du harnais le vérifie.
+
+### Les points qui rendent cela sûr
+
+| | |
+|---|---|
+| cgroup dédié **obligatoire** | sans gestionnaire de session utilisable, le lancement est **refusé** : il n'existe pas de mode plus faible |
+| identifiant unique de session | dans le nom de chaque unité |
+| **intention enregistrée avant** la création du scope | la fenêtre entre demander et savoir est la seule où ce shell peut mourir en laissant quelque chose ; une intention sans unité est un constat qu'une personne tranche |
+| délai porté par **systemd** | `RuntimeMaxSec` sur le scope. **Mesuré** : un scope lancé avec `RuntimeMaxSec=5` a été terminé par systemd alors que son script de pilotage avait été tué par `SIGKILL`, donc sans aucun gestionnaire de signal pour agir |
+| état inconnu | le registre est conservé, le défaut signalé, et la session suivante **refusée** |
+| sockets | jamais supprimées : celui qui les crée les retire, et le harnais ne fait que constater |
+
+### Ce que cela n'autorise pas
+
+Le premier essai réel reste conditionné à une revue indépendante favorable de cette architecture
+réduite et à la réussite des contrôles. Aucune navigation autonome prolongée. Le pilote O-3 n'est pas
+rouvert : il est conservé tel quel, et seul un défaut concret le ferait reprendre.
+
+### Ce qui est archivé, et non supprimé
+
+`tools/harness/archive/` conserve le harnais complet et sa suite. Les fiches d'incident renvoient à ce
+code ; l'effacer rendrait illisibles les réserves H8 à H14, HID-01 à HID-04, R1 à R3, F1 à F14 et
+D1 à D3. Les cas de régression portant sur des propriétés conservées ont été repris dans la nouvelle
+suite ; ceux portant uniquement sur les mécanismes retirés restent là-bas.
+
+## D-040 — Identification dynamique des émetteurs de la route A
+
+**Décidée le 2026-12-05 par le porteur**, sur l'option 1 des deux soumises au terme du §63.
+
+### Ce qui la motive
+
+Le §63 a mesuré que `sub_827399C0` alimente la route B, qui a porté 58 064 208 mots sans un seul qui
+ne soit un nombre. L'hypothèse du dépassement de longueur de tampon n'est pas réfutée en général :
+elle est **privée de son sujet** pour cet émetteur, et doit être revisée vers ce qui alimente la
+route A. Trois recherches statiques exhaustives n'ont pas su nommer cet émetteur, les bases
+contaminées étant calculées à l'exécution.
+
+### Ce qui est décidé
+
+| | |
+|---|---|
+| Piste retenue | instrumenter l'anneau de commandes et la fonction de réservation du titre, et joindre les deux par mesure |
+| Route B | **dépriorisée** dans les conditions mesurées ; l'étude de ses tampons et de son allocateur reste reportée |
+| Portée | observer **toutes** les formes qui touchent le bloc de constantes flottantes — contaminées comme propres — et non seulement c64 à c223 |
+| Fiabilité | une correspondance d'adresse seule ne suffit pas : espaces physique et virtuel, alias, retours au début de l'anneau, réutilisation des adresses, tampons indirects, réservations à plusieurs paquets, ordre temporel et événements perdus sont traités par du code et non par des précautions de rédaction (§64.3) |
+| Rôles | réservataire, émetteur effectif et producteur des données sont distingués, et le producteur n'est **pas** observé par cet instrument (§64.2) |
+| Essai | un seul lancement, dix minutes au plus arrêt compris, cgroup obligatoire, pilote O-3 désactivé, navigation personnelle du porteur |
+
+### Ce qui change dans la conduite de l'essai
+
+Le marqueur de géométrie articulée **ne déclenche plus rien**. Il ne démontre ni l'apparition des
+joueurs ni le début du match : lors de l'essai précédent il s'est déclenché à 17:24:52 et le
+minuteur de soixante secondes qu'il armait a arrêté le jeu à 17:25:56, ce que le porteur a perçu
+comme un plantage au coup d'envoi. La fenêtre de collecte commence désormais quand **le porteur**
+signale le coup d'envoi, et rien d'autre ne ferme le jeu avant le budget.
+
+### Ce que cela n'autorise pas
+
+Aucun nouveau chantier de navigation automatisée. Aucune correction spéculative des longueurs de
+tampon. Aucune présomption de dépassement de tampon, d'erreur de calcul vectoriel ni de corruption
+des transformations du squelette : le mandat l'interdit explicitement, et la mesure est là pour
+trancher.
+
+## D-041 — Remontée vers le producteur des constantes invalides
+
+**Décidée le 2026-12-05 par le porteur**, après l'essai du §65.
+
+### Ce qui la motive
+
+La jointure de D-040 n'a produit **aucune attribution**. Les trois causes sont mesurées (§65.1) :
+le journal gardait 0,24 seconde d'historique pour 8 500 réservations par seconde, la fonction
+instrumentée n'est pas l'allocateur du flux de constantes — 99 % de son trafic est un chargement de
+shader par dessin — et les correspondances d'adresse restantes sont fortuites.
+
+Savoir quelle fonction écrit le paquet n'explique plus rien : le paquet transporte ce qu'il reçoit.
+
+### Ce qui est décidé
+
+| | |
+|---|---|
+| Recherche générale des émetteurs | **suspendue** |
+| Priorité | inspection des tampons sources de `sub_827399C0` par le chemin physique |
+| Niveau de preuve | le passage au niveau 2 du §65.2 est **retiré** ; les trois niveaux restent distincts et quatre origines restent ouvertes — initialisation volontaire, propagation, réutilisation de données contaminées, erreur de recompilation |
+| Correspondance | établie **par le contenu** et non par la forme ni par l'adresse |
+| Identification des écrivains | **conditionnelle** : seulement si les sources sont contaminées *et* la correspondance démontrée, et bornée — pas de surveillance exhaustive de la mémoire |
+| Allocateur, `vector_math = exact` | restent reportés |
+
+### Ce que cela n'autorise pas
+
+Aucune correction spéculative. Aucun remplacement des NaN par zéro ni par une matrice identité.
+Un seul essai réel après confirmation de disponibilité : dix minutes, cgroup obligatoire, O-3
+désactivé, navigation manuelle du porteur, 120 secondes de collecte après son signalement explicite
+du coup d'envoi.
+
+## D-042 — `vector_math = fast` crée des NaN que la console n'avait pas
+
+**Constat du 2026-12-06, travail de nuit autonome. Aucun arbitrage pris : il appartient au
+porteur.**
+
+### Ce qui est mesuré
+
+Le générateur de code offre deux émissions pour neuf instructions vectorielles flottantes, et le
+défaut est `kFast`, documenté ainsi dans `src/codegen/config.h` : *« Host SSE arithmetic, rounding
+and denormal results differ from the guest. »*
+
+Le code invité de cette génération contient **3 995 `vmsum3fp128`/`vmsum4fp128`** et
+**2 960 `vrsqrtefp`**, et **aucune instruction en mode exact**.
+
+Sur huit millions d'essais déterministes, la seule différence entre les deux côtés étant l'émission
+du produit scalaire, `1 - produit_scalaire(v, v)` sur un vecteur unitaire est **strictement négatif
+du côté rapide et nul du côté Xenon** 209 fois pour `vmsum3fp128` — une fois sur 38 277 — et jamais
+l'inverse. La racine carrée de ce négatif donne `0xFFC00000`, l'une des deux seules valeurs que le
+§65 a trouvées dans les tampons de constantes.
+
+Et `vrsqrtefp` d'un négatif rend `0xFFC00000` en mode rapide contre `0x7FC00000` sur le Xenon : le
+bit de signe seul, sur les quatre entrées négatives essayées.
+
+### Ce qui n'est pas démontré
+
+Qu'un seul de ces 6 955 sites se trouve dans le chemin qui remplit les constantes c64 à c223.
+Aucune analyse statique ne l'établira : il faut la mesure. Et rien ne démontre que corriger le mode
+ferait apparaître les joueurs.
+
+### L'arbitrage en attente
+
+Le mandat J4-20 interdit explicitement l'activation de `vector_math = exact` pour une nouvelle
+génération. Elle n'a donc **pas** été faite, ni préparée. C'est désormais l'arbitrage le plus
+chargé de conséquences du dossier :
+
+| | |
+|---|---|
+| Portée minimale | `vmsum3fp128`, `vmsum4fp128`, `vrsqrtefp` — les trois que la mesure incrimine |
+| Coût | une régénération complète du code invité, et le mode exact est plus lent par construction |
+| Risque | une régénération change tout le code invité ; les huit jalons sont la protection |
+| Ce que cela testerait | si les joueurs apparaissent, la cause est établie ; sinon, le §67 reste un défaut réel mais pas la cause |
+| Alternative moins coûteuse | poursuivre l'essai de mesure prévu, qui dira d'abord si les tampons sources sont contaminés (§68.2) |
+
+Ma recommandation est de faire l'essai de mesure d'abord : il est déjà prêt, il coûte dix minutes,
+et il distingue les protocoles 1 à 4 du §68 avant d'engager une régénération.
+
+## D-043 — Arbitrages de sortie du mode nuit
+
+**Décidés le 2026-12-06 par le porteur**, au vu des §67 à §69.
+
+| | Arbitrage |
+|---|---|
+| A1 | correctif 0051 **conservé** |
+| A2 | essai de mesure physique **autorisé** |
+| A3 | journal des réservations 0047–0048 **désactivé sélectivement**, sans suppression du code ni des tests |
+| A4 | autres instruments utiles **conservés** |
+| A5 | régénération en mode exact **reportée** |
+| A6 | étude de l'allocateur **reportée** |
+| A7 | navigation manuelle **maintenue** |
+
+### Ce qui est fait au titre de A3
+
+Deux constantes, une de chaque côté : `kReservationJoinEnabled` dans le processeur de commandes et
+`kPublishToJournal` dans la sonde. Les deux à faux. Le code, les vingt cas synthétiques et le
+rapport restent compilés ; seuls la publication et la recherche cessent. Et les deux rapports
+disent désormais que la jointure est **arrêtée**, pour que des zéros ne se lisent pas comme une
+mesure.
+
+Ce que cela rend : 0,8 ms par seconde et 2,6 millions de prises de verrou par essai. Ce que cela ne
+perd pas : le recensement des réservataires côté invité, qui est une mesure en soi — il a nommé les
+cinq sites qui réservent et leurs tailles, et c'est lui qui a établi que `sub_827337C8` n'est pas
+l'allocateur du flux de constantes.
+
+### Ce qui est ajouté au titre de A1, sur réserve du porteur
+
+Le test de dépaquetage de 0051 reproduisait la règle **dans le test** puis s'interrogeait lui-même.
+La réimplémentation est retirée, la limite est écrite dans le test, et l'autre moitié du
+raisonnement est désormais éprouvée en faisant **tourner le générateur de code** et en lisant ce
+qu'il écrit (correctif 0052). Voir §70.1.
+
+### Les quatre questions à ne pas confondre
+
+Le §70 les sépare : la divergence entre les deux implémentations du SDK est **acquise** ; la
+conformité au matériel Xenon n'est **pas** établie et est hors de portée ici ; l'exécution de ces
+instructions dans le chemin graphique concerné n'est **pas** établie ; leur responsabilité dans
+l'absence des joueurs n'est **pas** établie.
+
+### Ce qui reste interdit
+
+Aucune régénération du code invité. Aucune correction spéculative. Le protocole comparatif du §71
+est un document : aucune génération n'est faite ni préparée, et l'autorisation sera demandée après
+les résultats de l'essai de mesure physique.
+
+## D-044 — Fiabilisation des mesures et phases
+
+**Décidée le 2026-12-06 par le porteur**, après l'essai du §73.
+
+### Ce qui la motive
+
+L'essai autorisé a réussi tous ses contrôles et n'a rien produit d'exploitable, et la cause était un
+défaut de mon instrument, pas une propriété du titre : une table servait la sonde et le processeur de
+commandes à la fois, et le consommateur — dix millions de comparaisons contre trois millions de
+publications — l'a remplie avant que le producteur publie. Cinquante-huit emplacements sur
+soixante-quatre étaient vides.
+
+### Ce qui est décidé et fait
+
+| | |
+|---|---|
+| Séparation | trois tables, stockages et bornes distincts ; `Compare` **n'ouvre plus rien** |
+| Garantie | tenue par le **typage** : deux `static_assert` vérifient qu'aucune fonction ne permet au consommateur d'allouer chez le producteur. Défaut réintroduit : 6 342 093 formes au-delà de la borne et propriété **BROKEN** ; en-tête réel : **ne compile pas** |
+| Indépendance | le recensement accumule sur chaque lecture et ne dépend ni des empreintes ni de la jointure ; une saturation n'invalide que ce qui en dépend |
+| Capacités | 256 formes pour le producteur, 512 pour le consommateur, tirées des volumes mesurés (52 440 et 24 952 octets, fixes) |
+| Validation | six cas à charge réelle — 10 000 000 de comparaisons, 3 000 000 de publications, accès concurrents, données propres et contaminées |
+| Phases | les deux tables comptent par phase, pour corréler l'activité du moteur d'animation à la contamination |
+
+### Le match automatique, écarté avec sa raison
+
+Il ne donnerait **pas** de phase statique : même quand le porteur reste immobile, les vingt-et-un
+autres joueurs s'animent. La **pause** du match arrête le moteur en laissant les joueurs à l'écran,
+et c'est elle qui tranche la question. Si le titre n'offre pas une pause qui les conserve à l'écran,
+la navigation manuelle est conservée et la phase 4 devient un ralenti de replay.
+
+### La stratégie du porteur
+
+Le prochain essai est **la dernière tentative de cette approche instrumentale**. Si les mesures
+demeurent inexploitées, l'autorisation à soumettre en priorité est celle de l'essai comparatif en
+mode exact du §71. Les corrections d'instruments ne sont pas à multiplier indéfiniment.
+
+## D-045 — Protocole statique contre dynamique, et ce qu'une pause ne démontre pas
+
+**Décidée le 2026-12-06 par le porteur**, mandat J4-23.
+
+### La réserve qui la motive
+
+> La persistance des NaN pendant une pause ne démontre pas leur indépendance vis-à-vis de
+> l'animation.
+
+Elle est juste, et elle m'aurait fait conclure à faux. Des constantes qui tiennent encore un motif
+de NaN pendant une pause ne montrent qu'une chose : **personne ne les a réécrites**. Le recensement
+des mots, seul, ne distingue pas une valeur fraîchement produite d'une valeur simplement survivante.
+
+### Ce qui est décidé et fait
+
+| Mesuré par phase | Ce que cela distingue |
+|---|---|
+| lectures, et l'intervalle de tics hôtes couvert | les **nouvelles écritures**, et un **débit** plutôt qu'un total |
+| part des lectures rendant la **même suite de mots** que la lecture précédente de leur forme | la **réutilisation** des valeurs antérieures |
+| comptes de mots finis, NaN canoniques, autres NaN | ce que les mots **sont** |
+
+Mesuré sur dix mille lectures de chaque sorte : une phase figée et une phase en mouvement portent le
+**même recensement** — même compte de NaN canoniques, même compte de mots — et se séparent à 99 %
+contre 0 % de réutilisation. Un cas de test fixe cela, parce que lire les seuls comptes de mots
+rendrait les deux phases indiscernables.
+
+Pour le nombre par image, la mesure donne les lectures par seconde de chaque phase et l'instrument
+d'échange donne les images par seconde des mêmes secondes. **Les deux instruments ne sont pas
+joints** ; le quotient est à la charge du lecteur, et je ne prétends pas l'avoir établi.
+
+### Les cinq phases
+
+| Phase | Scène | Statut |
+|---|---|---|
+| 1 | menu principal | référence, aucun joueur dessiné |
+| 2 | coup d'envoi avant engagement | joueurs présents, mouvement minimal |
+| 3 | match CPU contre CPU | **existence à vérifier pendant l'essai** — manette laissée au centre de la sélection des camps, en Kick Off, d'après une discussion de 2010 citée par le porteur |
+| 4 | pause, ou replay figé si la pause masque le terrain | **inconnu des deux côtés** : nul ne sait si la pause conserve les joueurs à l'écran |
+| 5 | reprise du mouvement | retour au régime de la phase 3 |
+
+Le porteur réalise personnellement la navigation, la sélection des camps et les changements de
+phase. Un seul lancement, dix minutes maximum, arrêt compris.
+
+### Les trois saturations
+
+Consignées **une ligne par table**, nommées : recensement des sources (256 formes), revendications
+(64), comparaisons (512). Une saturation n'invalide que les conclusions qui en dépendent. Le
+recensement des sources reste exploitable même si la jointure échoue — tenu par le typage, pas par
+l'intention (D-044).
+
+### Ce que l'essai ne pourra pas dire
+
+- Qu'une corrélation entre phase et contamination soit une causalité : une phase diffère d'une autre
+  par bien plus que l'animation.
+- Que la bande c64–c223 soit concernée, si ses formes n'entrent toujours pas dans les tables.
+- Quoi que ce soit d'une phase comptant trop peu de lectures — leur nombre est rapporté à côté des
+  comptes pour cette raison.
+
+### La suite, déjà arbitrée
+
+Aucune nouvelle modification importante des instruments. Si cet essai ne permet toujours pas de
+progresser, l'autorisation à soumettre est celle de la régénération comparative en mode exact du
+§71.

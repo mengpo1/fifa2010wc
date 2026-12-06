@@ -1,0 +1,172 @@
+fifa2010wc patch 0025 for ReXGlue v0.11.0 (a3e1d82): does a shader read the constants that are not finite
+
+Need (D-025, J4-07). Patch 0024 measured the vertex float constant block of every submitted draw
+of a match whose players are absent, and the result is stark: of 1024 dwords, about 175 are zero,
+about 176 are finite, and **about 673 are not finite** -- two thirds of the block -- in every one
+of the 41 shader families, stable frame after frame. Two facts give that weight. SQ_VS_CONST is
+0x000FF000, so the block measured is exactly the vertex stage's, not the pixel stage's. And the
+SDK's register file is declared `u32 values[kRegisterCount]{}`, zero initialised, so those values
+were written by the title and are not stale memory.
+
+What it does not establish is that any shader reads one. A title may leave anything in constants
+none of its shaders declares, and a diagnostic that stops here would be inviting a false cause.
+
+The shader itself carries the answer. Shader::ConstantRegisterMap holds float_bitmap, one bit per
+float4 constant the shader references, counted from the shader's base -- which SQ_VS_CONST pins at
+0 for the vertex stage, so a bit index is a constant index. It also holds
+float_dynamic_addressing: set when the shader indexes constants at run time, in which case the
+bitmap is all ones and nothing static can say which constant will be read. A skinned mesh is
+exactly the case that sets it, to reach its bone matrices.
+
+Change, diagnostic only. The per-draw scan of patch 0024 becomes a scan per constant rather than
+per dword, so each constant can be classified whole -- any dword not finite makes the constant not
+finite, all four zero makes it zero -- and crossed with what the shader declares. Three counts
+join the report for each shader pair: constants declared, of those how many are not finite, and of
+those how many are zero. Draws whose shader indexes constants dynamically are counted **apart**
+and excluded from the declared counts, because "may read any of them" is not "reads this one", and
+folding the two together would manufacture the conclusion this patch exists to test.
+
+The totals of patch 0024 are unchanged in meaning and still reported, so the two measurements can
+be compared across runs.
+
+What the outcome will say. A family whose declared constants include ones that are not finite
+draws geometry whose transform is not a number, and a GPU discards those triangles -- the draw is
+submitted and nothing appears, which is what the owner sees. A family that declares only finite
+constants is drawn with a sound transform, and the absence lies elsewhere. Either way the answer
+is per family, which is what the mandate asks: establish the cause before any correction.
+
+Cost unchanged in order: the same 1024 dwords per submitted draw, read four at a time, plus one
+bitmap test per constant.
+
+Nothing is bound, dropped, reordered or decided from these numbers, and no draw changes.
+
+No test, like the other diagnostic patches of this series.
+
+Provenance: written for this project. float_bitmap and float_dynamic_addressing are upstream.
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -93,6 +93,10 @@
+   u64 zero_constants[kCensusShaderSlots];
+   u64 nonfinite_constants[kCensusShaderSlots];
+   u32 largest_exponent[kCensusShaderSlots];
++  u64 declared_constants[kCensusShaderSlots];
++  u64 declared_nonfinite[kCensusShaderSlots];
++  u64 declared_zero[kCensusShaderSlots];
++  u64 dynamic_draws[kCensusShaderSlots];
+   u32 shader_pairs;
+   u64 shader_overflow_draws;
+ 
+@@ -127,7 +131,7 @@
+ }
+ 
+ void CensusSubmittedDraw(const xenos::RegisterFile& regs, u64 vertex_hash, u64 pixel_hash,
+-                         u32 index_count) {
++                         u32 index_count, const Shader::ConstantRegisterMap* constant_map) {
+   FrameCensus& census = CensusInProgress();
+   ++census.submitted;
+   u32 slot = 0;
+@@ -145,6 +149,10 @@
+       census.zero_constants[slot] = 0;
+       census.nonfinite_constants[slot] = 0;
+       census.largest_exponent[slot] = 0;
++      census.declared_constants[slot] = 0;
++      census.declared_nonfinite[slot] = 0;
++      census.declared_zero[slot] = 0;
++      census.dynamic_draws[slot] = 0;
+       ++census.shader_pairs;
+     } else {
+       ++census.shader_overflow_draws;
+@@ -154,21 +162,53 @@
+   if (slot < kCensusShaderSlots) {
+     ++census.draws[slot];
+     census.indices[slot] += index_count;
+-    // The constant block as a shape, by integer tests only: how much of it is zero, how much is
+-    // not a finite number, and the largest exponent any value carries. A transform of zeros
+-    // collapses every vertex of a mesh onto one point, and a transform that is not finite makes
+-    // the GPU discard its triangles outright -- both leave the draw submitted and nothing on the
+-    // screen, which is the reading this measurement exists to separate.
++    // The constant block as a shape, by integer tests only, and -- this is what patch 0025
++    // adds -- crossed with the constants the vertex shader actually declares. Patch 0024
++    // measured two thirds of this block holding values that are not finite, in every family of
++    // draws. That alone proves nothing: a title may leave anything in constants none of its
++    // shaders reads. What decides is whether a shader reads one, and the shader itself carries
++    // the answer in its constant register map.
++    //
++    // float_bitmap holds one bit per float4 constant the shader references, from the shader's
++    // base -- which SQ_VS_CONST pins at 0 for the vertex stage, so the bit index is the constant
++    // index. float_dynamic_addressing means the shader indexes constants at run time, so the
++    // bitmap is all ones and nothing static can say which it will read; those draws are counted
++    // apart rather than folded in, because "may read any of them" is not "reads this one".
+     const u32 first = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X);
+-    for (u32 i = 0; i < kCensusConstantDwords; ++i) {
+-      const u32 word = regs[first + i];
+-      const u32 exponent = (word >> 23) & 0xFF;
+-      if (!(word & 0x7FFFFFFFU)) {
+-        ++census.zero_constants[slot];
+-      } else if (exponent == 0xFF) {
+-        ++census.nonfinite_constants[slot];
+-      } else if (exponent > census.largest_exponent[slot]) {
+-        census.largest_exponent[slot] = exponent;
++    const bool dynamic = constant_map && constant_map->float_dynamic_addressing;
++    if (dynamic) {
++      ++census.dynamic_draws[slot];
++    }
++    for (u32 c = 0; c < kCensusConstantDwords / 4; ++c) {
++      bool any_nonfinite = false;
++      bool all_zero = true;
++      for (u32 part = 0; part < 4; ++part) {
++        const u32 word = regs[first + c * 4 + part];
++        if (word & 0x7FFFFFFFU) {
++          all_zero = false;
++          const u32 exponent = (word >> 23) & 0xFF;
++          if (exponent == 0xFF) {
++            any_nonfinite = true;
++          } else if (exponent > census.largest_exponent[slot]) {
++            census.largest_exponent[slot] = exponent;
++          }
++        }
++      }
++      if (all_zero) {
++        census.zero_constants[slot] += 4;
++      } else if (any_nonfinite) {
++        census.nonfinite_constants[slot] += 4;
++      }
++      const bool declared =
++          constant_map && !dynamic &&
++          ((constant_map->float_bitmap[c / 64] >> (c % 64)) & u64{1}) != 0;
++      if (declared) {
++        ++census.declared_constants[slot];
++        if (any_nonfinite) {
++          ++census.declared_nonfinite[slot];
++        } else if (all_zero) {
++          ++census.declared_zero[slot];
++        }
+       }
+     }
+   }
+@@ -244,10 +284,13 @@
+   for (u32 slot = 0; slot < last.shader_pairs; ++slot) {
+     REXGPU_INFO(
+         "frame census shaders vs {:016x} ps {:016x}: {} draws, {} guest indices, of {} "
+-        "constant dwords {} zero and {} not finite, largest exponent {}",
++        "constant dwords {} zero and {} not finite, largest exponent {}; declares {} constants "
++        "of which {} not finite and {} zero, {} draws index constants dynamically",
+         last.vertex_shader[slot], last.pixel_shader[slot], last.draws[slot], last.indices[slot],
+         last.draws[slot] * kCensusConstantDwords, last.zero_constants[slot],
+-        last.nonfinite_constants[slot], last.largest_exponent[slot]);
++        last.nonfinite_constants[slot], last.largest_exponent[slot],
++        last.declared_constants[slot], last.declared_nonfinite[slot], last.declared_zero[slot],
++        last.dynamic_draws[slot]);
+   }
+   if (last.shader_overflow_draws) {
+     REXGPU_INFO("frame census: {} draws past the {} shader slots", last.shader_overflow_draws,
+@@ -4253,7 +4296,8 @@
+ 
+   CountDraw(DrawOutcome::kSubmitted, index_count);
+   CensusSubmittedDraw(regs, vertex_shader->GetUcodeDataHash(),
+-                      pixel_shader ? pixel_shader->GetUcodeDataHash() : 0, index_count);
++                      pixel_shader ? pixel_shader->GetUcodeDataHash() : 0, index_count,
++                      &constant_map_vertex);
+   return true;
+ }
+ 

@@ -1,0 +1,247 @@
+fifa2010wc patch 0023 for ReXGlue v0.11.0 (a3e1d82): what a frame is made of, and whether it moves
+
+Need (D-025, J4-07). The owner reports a match with the clock running, 61 frames a second
+presented, 872 draws a frame issued -- and no player anywhere on the pitch, the camera parked on
+the centre spot. The mandate requires the cause to be established before any correction, and
+names five readings to separate: the players are never instantiated, their models or resources
+fail to load, the match entities are not initialised, the players are present in the simulation
+but not rendered, or the kick-off state is blocked. It also asks for the camera's position and
+behaviour.
+
+Patch 0022 answers the first fork -- submitted, or dropped on one of the five exits of IssueDraw.
+It cannot answer what the submitted draws are, and the raw count of 872 says nothing about
+whether twenty-two players are among them.
+
+Change, diagnostic only. Every submitted draw is filed under the pair of shaders it uses, with
+its guest index count summed per pair, and the census of the last frame of each second is
+reported. A mesh of a player and the grass of a pitch are not drawn by the same program: a
+family of draws that is absent appears as a shader pair that no draw uses, and a family that is
+present appears with its geometry size. This needs no knowledge of the title's own structures,
+which is the point -- nothing here is matched against a guess about which shader is which.
+
+The transform state is fingerprinted with it: the first sixty-four vertex float constants of the
+draw, folded into one value. Three numbers come out of that. How many distinct constant sets a
+frame holds, which is how many different placements it draws. Whether the dominant set of one
+frame equals the next frame's, which is whether the scene is being redrawn unchanged. And the
+first four floats of the dominant set, printed each second so their behaviour can be read over
+time -- a camera that moves changes them, a camera parked does not.
+
+Those floats are called constants here and not a camera. This code cannot identify which
+constant a title uses for a view matrix, and a diagnostic that names what it has not established
+is worse than no diagnostic.
+
+Nothing is bound, dropped, reordered or decided from any of these numbers, and no draw changes.
+The census runs on the command processor thread alone, so plain statics carry it, as in patches
+0017 and 0022. The frame boundary is the one patch 0017 already established, which runs on both
+outcomes of presentation, so a skipped frame is censused like a presented one.
+
+Bounds are explicit rather than silent: 24 shader pairs and 128 transform fingerprints a frame,
+and the draws that exceed either bound are counted and reported as exceeded. A bound that drops
+work without saying so would read as "that is all there was".
+
+No test, like the other diagnostic patches of this series.
+
+Provenance: written for this project.
+diff -ruN a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp	2026-12-03 16:20:59.008980430 +0100
++++ b/src/gpu/xenos/vulkan/command_processor.cpp	2026-12-03 16:21:47.538320396 +0100
+@@ -58,6 +58,182 @@
+ namespace {
+ 
+ /**
++ * Diagnostic (D-025, J4-07). Patch 0022 says how many draws reach the GPU. It does not say what
++ * they are, and the mandate asks two further questions about a match whose players are absent:
++ * whether the players are submitted at all, and how the camera behaves.
++ *
++ * A frame is censused here by what the title asked for, with no knowledge of its structures.
++ * Each submitted draw is filed under the pair of shaders it uses -- the mesh of a player and
++ * the grass of a pitch are not drawn by the same program, so a family of draws that is absent
++ * shows up as a shader pair no draw uses. The guest index count is summed per pair, which gives
++ * the size of the geometry each program draws.
++ *
++ * The transform state is fingerprinted alongside: the first sixty-four vertex float constants of
++ * the draw, folded into one value. The count of distinct fingerprints in a frame is how many
++ * different placements that frame contains, and comparing the dominant fingerprint of one frame
++ * with the next says whether the scene is being redrawn unchanged. A camera that moves changes
++ * those constants every frame; a camera parked on the centre spot does not. The four floats of
++ * the dominant set are printed so their behaviour over seconds can be read, and they are named
++ * for what they are -- constants -- not for a camera this code cannot identify.
++ *
++ * Diagnostic only: nothing is bound, dropped, reordered or decided from these numbers. The
++ * census runs on the command processor thread alone, like patches 0017 and 0022.
++ */
++constexpr u32 kCensusShaderSlots = 24;
++constexpr u32 kCensusTransformSlots = 128;
++constexpr u32 kCensusConstantCount = 64;
++
++struct FrameCensus {
++  u64 vertex_shader[kCensusShaderSlots];
++  u64 pixel_shader[kCensusShaderSlots];
++  u64 draws[kCensusShaderSlots];
++  u64 indices[kCensusShaderSlots];
++  u32 shader_pairs;
++  u64 shader_overflow_draws;
++
++  u64 transform[kCensusTransformSlots];
++  u64 transform_draws[kCensusTransformSlots];
++  u32 transforms;
++  u64 transform_overflow_draws;
++
++  u64 dominant_transform;
++  u64 dominant_draws;
++  f32 dominant_constants[4];
++  u64 submitted;
++};
++
++FrameCensus& CensusInProgress() {
++  static FrameCensus census = {};
++  return census;
++}
++
++FrameCensus& CensusOfTheLastFrame() {
++  static FrameCensus census = {};
++  return census;
++}
++
++u64 FingerprintOfConstants(const xenos::RegisterFile& regs) {
++  u64 hash = 0xcbf29ce484222325ULL;
++  const u32 base = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X);
++  for (u32 i = 0; i < kCensusConstantCount; ++i) {
++    hash = (hash ^ static_cast<u64>(regs[base + i])) * 0x100000001b3ULL;
++  }
++  return hash;
++}
++
++void CensusSubmittedDraw(const xenos::RegisterFile& regs, u64 vertex_hash, u64 pixel_hash,
++                         u32 index_count) {
++  FrameCensus& census = CensusInProgress();
++  ++census.submitted;
++  u32 slot = 0;
++  for (; slot < census.shader_pairs; ++slot) {
++    if (census.vertex_shader[slot] == vertex_hash && census.pixel_shader[slot] == pixel_hash) {
++      break;
++    }
++  }
++  if (slot == census.shader_pairs) {
++    if (census.shader_pairs < kCensusShaderSlots) {
++      census.vertex_shader[slot] = vertex_hash;
++      census.pixel_shader[slot] = pixel_hash;
++      census.draws[slot] = 0;
++      census.indices[slot] = 0;
++      ++census.shader_pairs;
++    } else {
++      ++census.shader_overflow_draws;
++      slot = kCensusShaderSlots;
++    }
++  }
++  if (slot < kCensusShaderSlots) {
++    ++census.draws[slot];
++    census.indices[slot] += index_count;
++  }
++
++  const u64 fingerprint = FingerprintOfConstants(regs);
++  u32 where = 0;
++  for (; where < census.transforms; ++where) {
++    if (census.transform[where] == fingerprint) {
++      break;
++    }
++  }
++  if (where == census.transforms) {
++    if (census.transforms < kCensusTransformSlots) {
++      census.transform[where] = fingerprint;
++      census.transform_draws[where] = 0;
++      ++census.transforms;
++    } else {
++      ++census.transform_overflow_draws;
++      return;
++    }
++  }
++  ++census.transform_draws[where];
++  if (census.transform_draws[where] > census.dominant_draws) {
++    census.dominant_draws = census.transform_draws[where];
++    census.dominant_transform = fingerprint;
++    const u32 base = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X);
++    for (u32 i = 0; i < 4; ++i) {
++      const u32 word = regs[base + i];
++      f32 value = 0.0f;
++      std::memcpy(&value, &word, sizeof(value));
++      census.dominant_constants[i] = value;
++    }
++  }
++}
++
++void CensusEndOfFrame() {
++  static u64 frames = 0;
++  static u64 dominant_unchanged = 0;
++  static u64 previous_dominant = 0;
++  static u32 fewest_transforms = ~0U;
++  static u32 most_transforms = 0;
++  static u64 window_started = 0;
++
++  FrameCensus& census = CensusInProgress();
++  ++frames;
++  if (frames > 1 && census.dominant_transform == previous_dominant) {
++    ++dominant_unchanged;
++  }
++  previous_dominant = census.dominant_transform;
++  fewest_transforms = std::min(fewest_transforms, census.transforms);
++  most_transforms = std::max(most_transforms, census.transforms);
++  CensusOfTheLastFrame() = census;
++  census = FrameCensus{};
++
++  const u64 now = Clock::GetHostTickCount();
++  const u64 frequency = std::max<u64>(1, Clock::GetHostTickFrequency());
++  if (!window_started) {
++    window_started = now;
++    return;
++  }
++  if (now - window_started < frequency) {
++    return;
++  }
++  const FrameCensus& last = CensusOfTheLastFrame();
++  REXGPU_INFO(
++      "frame census over {} frames: {}-{} distinct constant sets a frame, dominant set "
++      "unchanged in {} of them, dominant constants {} {} {} {} over {} of {} submitted draws, "
++      "{} draws past the {} transform slots",
++      frames, fewest_transforms, most_transforms, dominant_unchanged,
++      last.dominant_constants[0], last.dominant_constants[1], last.dominant_constants[2],
++      last.dominant_constants[3], last.dominant_draws, last.submitted,
++      last.transform_overflow_draws, kCensusTransformSlots);
++  for (u32 slot = 0; slot < last.shader_pairs; ++slot) {
++    REXGPU_INFO("frame census shaders vs {:016x} ps {:016x}: {} draws, {} guest indices",
++                last.vertex_shader[slot], last.pixel_shader[slot], last.draws[slot],
++                last.indices[slot]);
++  }
++  if (last.shader_overflow_draws) {
++    REXGPU_INFO("frame census: {} draws past the {} shader slots", last.shader_overflow_draws,
++                kCensusShaderSlots);
++  }
++  frames = 0;
++  dominant_unchanged = 0;
++  fewest_transforms = ~0U;
++  most_transforms = 0;
++  window_started = now;
++}
++
++
++/**
+  * Diagnostic (D-025, J4-06). The title issues 61 swaps a second with regular frame times, and
+  * the owner sees about ten by eye. A frame that used a placeholder pipeline while its real
+  * shader compiles is *not presented* at all -- async_shader_compilation and
+@@ -67,6 +243,7 @@
+  * frames are produced and dropped".
+  */
+ void CountPresentation(bool presented) {
++  CensusEndOfFrame();
+   static u64 presented_count = 0;
+   static u64 skipped_count = 0;
+   static u64 window_started = 0;
+@@ -4047,6 +4224,8 @@
+   }
+ 
+   CountDraw(DrawOutcome::kSubmitted, index_count);
++  CensusSubmittedDraw(regs, vertex_shader->GetUcodeDataHash(),
++                      pixel_shader ? pixel_shader->GetUcodeDataHash() : 0, index_count);
+   return true;
+ }
+ 

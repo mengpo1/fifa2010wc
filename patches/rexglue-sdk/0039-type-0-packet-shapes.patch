@@ -1,0 +1,236 @@
+diff -u -r --unidirectional-new-file a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+--- a/src/gpu/xenos/command_processor.cpp	2026-12-04 16:31:30.811112120 +0100
++++ b/src/gpu/xenos/command_processor.cpp	2026-12-04 16:33:02.909795837 +0100
+@@ -531,6 +531,16 @@
+  * ConstantWriteCounts stay as the report's view of it; this object is what decides whether a
+  * sighting is the first, and it is never reset.
+  */
++/**
++ * The shapes of the type-0 packets that touch the float constant block (D-025, J4-10). Never reset:
++ * a shape seen once in a loading screen matters as much as one arriving every frame, and the packet
++ * counter says which is which.
++ */
++rex::gpu::PacketShapeTally& PacketShapes() {
++  static rex::gpu::PacketShapeTally shapes;
++  return shapes;
++}
++
+ rex::gpu::RegionFirsts& RegionFirstSightings() {
+   static rex::gpu::RegionFirsts firsts;
+   return firsts;
+@@ -600,6 +610,22 @@
+       counts.loads_by_type[3], counts.loads_by_type[4],
+       counts.loads_by_type[5] + counts.loads_by_type[6] + counts.loads_by_type[7],
+       counts.loads_dropped, counts.first_dropped_address, counts.first_dropped_size);
++  const rex::gpu::PacketShapeTally& shapes = PacketShapes();
++  REXGPU_INFO("type-0 packet shapes touching the float constants: {} kinds, {} past the bound",
++              shapes.kinds(), shapes.past_the_bound());
++  for (u32 slot = 0; slot < shapes.kinds(); ++slot) {
++    const rex::gpu::PacketShapeTally::Shape& shape = shapes.shape(slot);
++    // A range packet may start below the block and still reach into it, and ConstantOfRegister
++    // would underflow on such a base. Reported as a register index alone in that case.
++    const bool base_is_a_constant = rex::gpu::InFloatConstantBlock(shape.base_index);
++    REXGPU_INFO(
++        "type-0 packet shape: base {:04x}{}, {} registers{}, {} packets, {} words that are not "
++        "numbers",
++        shape.base_index,
++        base_is_a_constant ? std::format(" = c{}", rex::gpu::ConstantOfRegister(shape.base_index))
++                           : std::string(" below the block"),
++        shape.registers, shape.one_register ? " to one register" : "", shape.packets, shape.nan);
++  }
+   const rex::gpu::ConstantLoadWatch& watch = ConstantWatch();
+   REXGPU_INFO(
+       "constants c64-c191 in the memory they come from: {} writes, {} dwords, {} NaN, {} "
+@@ -1122,11 +1148,32 @@
+ 
+   u32 base_index = (packet & 0x7FFF);
+   u32 write_one_reg = (packet >> 15) & 0x1;
++  // Diagnostic (D-025, J4-10). Section 56 measured that the contaminated band is fed by type-0
++  // packets alone, and section 58 found that the only emitters a static search of the guest code
++  // can reach build their base from the immediate 0x4000 and write c0 to c11. The bases that reach
++  // c64 and beyond are computed at run time, so they are measured here. The cost is one table walk
++  // a packet and one shape test a word; the word is already tested at WriteRegister, so the added
++  // work on this path is roughly a second bit test, and it is confined to packets that touch the
++  // block.
++  const bool touches_constants =
++      write_one_reg ? rex::gpu::InFloatConstantBlock(base_index)
++                    : !rex::gpu::ClipToFloatConstants(base_index, count).empty();
++  const u32 shape_slot = touches_constants
++                             ? PacketShapes().Note(base_index, count, write_one_reg != 0)
++                             : rex::gpu::PacketShapeTally::kNoSlot;
++  u64 nan_in_this_packet = 0;
+   for (u32 m = 0; m < count; m++) {
+     u32 reg_data = reader->ReadAndSwap<u32>();
+     u32 target_index = write_one_reg ? base_index : base_index + m;
++    if (touches_constants && rex::gpu::InFloatConstantBlock(target_index) &&
++        rex::gpu::ShapeOf(reg_data) == rex::gpu::FloatShape::kNaN) {
++      ++nan_in_this_packet;
++    }
+     WriteRegister(target_index, reg_data);
+   }
++  if (shape_slot != rex::gpu::PacketShapeTally::kNoSlot) {
++    PacketShapes().AddNaN(shape_slot, nan_in_this_packet);
++  }
+ 
+   return true;
+ }
+diff -u -r --unidirectional-new-file a/src/gpu/xenos/constant_watch.h b/src/gpu/xenos/constant_watch.h
+--- a/src/gpu/xenos/constant_watch.h	2026-12-04 16:31:30.811260604 +0100
++++ b/src/gpu/xenos/constant_watch.h	2026-12-04 16:32:07.607026576 +0100
+@@ -399,4 +399,69 @@
+   u32 past_the_bound_ = 0;
+ };
+ 
++/**
++ * The shape of the packets that carry the constants (D-025, J4-10).
++ *
++ * Report section 56 established that the contaminated band c64 to c191 is fed only by type-0
++ * packets, and section 58 that the two emitters findable in the guest code by a static search both
++ * build their base index from the immediate 0x4000 and write c0 to c11. The bases that reach c64
++ * and beyond are therefore computed at run time, which no static search can find. This measures
++ * them instead: every distinct packet shape that touches the float constant block, with how often
++ * it arrives and how many words of it are not numbers.
++ *
++ * A shape is the triple of base index, register count and the write-one-register flag. Keyed on all
++ * three because a packet writing one register sixty times and a packet writing sixty registers once
++ * have the same base and count and nothing else in common.
++ *
++ * Twenty-four slots. A shape past that bound is counted and never written, so the report says how
++ * much it is missing instead of quietly standing for the whole.
++ */
++class PacketShapeTally final {
++ public:
++  static constexpr u32 kSlots = 24;
++  static constexpr u32 kNoSlot = ~0U;
++
++  struct Shape final {
++    u32 base_index = 0;
++    u32 registers = 0;
++    bool one_register = false;
++    u64 packets = 0;
++    u64 nan = 0;
++  };
++
++  /** Returns the slot that holds this shape, or kNoSlot when the table is full. */
++  constexpr u32 Note(u32 base_index, u32 registers, bool one_register) noexcept {
++    for (u32 slot = 0; slot < kinds_; ++slot) {
++      Shape& kept = shapes_[slot];
++      if (kept.base_index == base_index && kept.registers == registers &&
++          kept.one_register == one_register) {
++        ++kept.packets;
++        return slot;
++      }
++    }
++    if (kinds_ >= kSlots) {
++      ++past_the_bound_;
++      return kNoSlot;
++    }
++    const u32 slot = kinds_++;
++    shapes_[slot] = Shape{base_index, registers, one_register, 1, 0};
++    return slot;
++  }
++
++  constexpr void AddNaN(u32 slot, u64 words) noexcept {
++    if (slot < kinds_) {
++      shapes_[slot].nan += words;
++    }
++  }
++
++  [[nodiscard]] constexpr u32 kinds() const noexcept { return kinds_; }
++  [[nodiscard]] constexpr u64 past_the_bound() const noexcept { return past_the_bound_; }
++  [[nodiscard]] constexpr const Shape& shape(u32 slot) const noexcept { return shapes_[slot]; }
++
++ private:
++  Shape shapes_[kSlots] = {};
++  u32 kinds_ = 0;
++  u64 past_the_bound_ = 0;
++};
++
+ }  // namespace rex::gpu
+diff -u -r --unidirectional-new-file a/tests/unit/gpu/constant_watch_test.cpp b/tests/unit/gpu/constant_watch_test.cpp
+--- a/tests/unit/gpu/constant_watch_test.cpp	2026-12-04 16:31:30.811323529 +0100
++++ b/tests/unit/gpu/constant_watch_test.cpp	2026-12-04 16:33:02.925680883 +0100
+@@ -14,6 +14,7 @@
+ #include "gpu/xenos/constant_watch.h"
+ 
+ using rex::gpu::BlockClip;
++using rex::gpu::PacketShapeTally;
+ using rex::gpu::ConstantOfRegister;
+ using rex::gpu::InFloatConstantBlock;
+ using rex::gpu::RegionFirsts;
+@@ -416,3 +417,75 @@
+   CHECK(ShapeOf(0x3F800000U) == FloatShape::kFinite);    // 1.0f
+   CHECK(ShapeOf(0x80000000U) == FloatShape::kZero);      // negative zero
+ }
++
++// The packet shape tally of patch 0039, which measures the run-time base indices no static search
++// of the guest code can reach.
++
++REX_TEST_CASE("packet shapes are kept apart and their arrivals counted", "[gpu]") {
++  PacketShapeTally shapes;
++  CHECK(shapes.kinds() == 0);
++  const u32 first = shapes.Note(0x4000, 48, false);
++  const u32 again = shapes.Note(0x4000, 48, false);
++  CHECK(first == again);
++  CHECK(shapes.kinds() == 1);
++  CHECK(shapes.shape(first).packets == 2);
++  const u32 other = shapes.Note(0x4100, 128, false);
++  CHECK(other != first);
++  CHECK(shapes.kinds() == 2);
++  CHECK(shapes.shape(other).base_index == 0x4100);
++  CHECK(shapes.shape(other).registers == 128);
++  CHECK(shapes.shape(other).packets == 1);
++}
++
++REX_TEST_CASE("the write-one-register flag makes a different shape", "[gpu]") {
++  // Sixty writes to one register and one write of sixty registers share a base and a count and
++  // have nothing else in common; a tally keyed on two of the three fields would merge them.
++  PacketShapeTally shapes;
++  const u32 many = shapes.Note(0x4100, 60, false);
++  const u32 one = shapes.Note(0x4100, 60, true);
++  CHECK(many != one);
++  CHECK(shapes.kinds() == 2);
++  CHECK_FALSE(shapes.shape(many).one_register);
++  CHECK(shapes.shape(one).one_register);
++}
++
++REX_TEST_CASE("words that are not numbers are attributed to the shape that carried them", "[gpu]") {
++  PacketShapeTally shapes;
++  const u32 clean = shapes.Note(0x4000, 48, false);
++  const u32 dirty = shapes.Note(0x4100, 128, false);
++  shapes.AddNaN(dirty, 96);
++  shapes.AddNaN(dirty, 4);
++  CHECK(shapes.shape(clean).nan == 0);
++  CHECK(shapes.shape(dirty).nan == 100);
++  // A slot past the end must change nothing rather than write somewhere.
++  shapes.AddNaN(PacketShapeTally::kNoSlot, 1000);
++  shapes.AddNaN(PacketShapeTally::kSlots, 1000);
++  CHECK(shapes.shape(clean).nan == 0);
++  CHECK(shapes.shape(dirty).nan == 100);
++}
++
++REX_TEST_CASE("a shape past the bound is counted, never written", "[gpu]") {
++  PacketShapeTally shapes;
++  for (u32 i = 0; i < PacketShapeTally::kSlots; ++i) {
++    REQUIRE(shapes.Note(0x4000 + 4 * i, 4, false) == i);
++  }
++  CHECK(shapes.kinds() == PacketShapeTally::kSlots);
++  CHECK(shapes.past_the_bound() == 0);
++  // Three further distinct shapes, and one already known: the known one must still be found.
++  CHECK(shapes.Note(0x4200, 4, false) == PacketShapeTally::kNoSlot);
++  CHECK(shapes.Note(0x4204, 4, false) == PacketShapeTally::kNoSlot);
++  CHECK(shapes.Note(0x4208, 4, false) == PacketShapeTally::kNoSlot);
++  CHECK(shapes.past_the_bound() == 3);
++  CHECK(shapes.Note(0x4000, 4, false) == 0);
++  CHECK(shapes.shape(0).packets == 2);
++  CHECK(shapes.past_the_bound() == 3);
++  CHECK(shapes.kinds() == PacketShapeTally::kSlots);
++}
++
++REX_TEST_CASE("a range starting below the block still counts as touching it", "[gpu]") {
++  // The call site decides this with ClipToFloatConstants, and such a base would underflow
++  // ConstantOfRegister, which is why the report guards it. Pinned here so the pair stays honest.
++  CHECK_FALSE(ClipToFloatConstants(0x3FF0, 0x20).empty());
++  CHECK_FALSE(InFloatConstantBlock(0x3FF0));
++  CHECK(ClipToFloatConstants(0x3FF0, 0x20).first_dword == 0);
++}

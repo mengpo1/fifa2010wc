@@ -1,0 +1,146 @@
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -30,6 +30,7 @@
+ #include "gpu/xenos/command_processor.h"
+ #include "gpu/xenos/constant_watch.h"
+ #include <rex/gpu/emitter_journal.h>
++#include <rex/gpu/source_claim.h>
+ #include "gpu/xenos/xenos_graphics_driver_base.h"
+ #include "gpu/xenos/physical_memory.h"
+ #include <rex/xenos/texture.h>
+@@ -551,6 +552,30 @@
+   return emitters;
+ }
+ 
++/** How the emitted payloads compared with what the probe read from the source buffers. */
++struct ClaimOutcomeCounts final {
++  u64 no_claim = 0;
++  u64 before = 0;
++  u64 after = 0;
++  u64 both = 0;
++  u64 mismatch = 0;
++
++  void Note(rex::gpu::ClaimMatch what) noexcept {
++    switch (what) {
++      case rex::gpu::ClaimMatch::kNoClaim:  ++no_claim; break;
++      case rex::gpu::ClaimMatch::kBefore:   ++before;   break;
++      case rex::gpu::ClaimMatch::kAfter:    ++after;    break;
++      case rex::gpu::ClaimMatch::kBoth:     ++both;     break;
++      case rex::gpu::ClaimMatch::kMismatch: ++mismatch; break;
++    }
++  }
++};
++
++ClaimOutcomeCounts& ClaimOutcomes() {
++  static ClaimOutcomeCounts counts;
++  return counts;
++}
++
+ /**
+  * Where the packets now executing came from. Thread local, not a member: the command processor has
+  * one thread of its own, and a thread local is correct even if that ever stops being true.
+@@ -734,6 +759,75 @@
+                   shape.base_index, shape.registers, shape.reservers_past_the_bound);
+     }
+   }
++  // Whether the words the GPU consumed are the words the probe read (D-025, J4-18, mandate C).
++  // The table is keyed by content, not by recency, so a match does not depend on the GPU keeping
++  // up with the thread that writes -- which is exactly what defeated the reservation journal.
++  const ClaimOutcomeCounts& outcomes = ClaimOutcomes();
++  REXGPU_INFO(
++      "source claims at {}: payloads compared -- {} matched the source before the call, {} after "
++      "it, {} both, {} mismatched a shape that had claims, {} had no claim at all",
++      rex::gpu::SourceClaims::InstanceTag(), outcomes.before, outcomes.after, outcomes.both,
++      outcomes.mismatch, outcomes.no_claim);
++  {
++    static rex::gpu::SourceClaimTable claims;
++    rex::gpu::SourceClaims::CopyInto(claims);
++    REXGPU_INFO(
++        "source claims: {} shapes of {}, {} shapes past the bound, {} runs past the bound; {} "
++        "published, {} compared, {} matched, {} mismatched, {} without a claim",
++        claims.shapes(), rex::gpu::SourceClaimTable::kShapes, claims.shapes_past_the_bound(),
++        claims.fingerprints_past_the_bound(), claims.published(), claims.compared(),
++        claims.matched(), claims.mismatched(), claims.no_claim());
++    // The owner's third check, answered by a count rather than by a caveat: a run of one repeated
++    // value has the same fingerprint wherever it is read, so a match on it shows that the words
++    // agree and not which buffer the payload came from.
++    REXGPU_INFO(
++        "source claims: of the matches, {} are on a run holding more than one distinct value and "
++        "discriminate between buffers; {} are on a uniform run and show agreement of content only",
++        claims.matched_discriminating(), claims.matched_uniform());
++    // The fifth check: a payload consumed before its shape had any claim is not a payload from
++    // somewhere else, and must not be read as one.
++    REXGPU_INFO(
++        "source claims: {} payloads were compared before their shape had any claim, and {} when "
++        "the shape table was already full -- neither is evidence against a source",
++        claims.compared_before_any_claim(), claims.compared_without_a_slot());
++    for (u32 slot = 0; slot < claims.shapes(); ++slot) {
++      const rex::gpu::SourceClaimTable::Shape& shape = claims.shape(slot);
++      const bool base_is_a_constant = rex::gpu::InFloatConstantBlock(shape.base_index);
++      REXGPU_INFO(
++          "source claim: base {:04x}{}, {} registers: {} distinct runs of words read from +{:#010x}"
++          "{}, {} published, {} matched, {} mismatched, {} compared before any claim, {} runs past "
++          "the bound; readable through the virtual path: {}",
++          shape.base_index,
++          base_is_a_constant
++              ? std::format(" = c{}", rex::gpu::ConstantOfRegister(shape.base_index))
++              : std::string(" below the block"),
++          shape.registers, shape.known_count, shape.first_source_address,
++          shape.any_clipped ? " (some reads clipped at the end of physical memory)" : "",
++          shape.published, shape.matched, shape.mismatched, shape.compared_with_no_claims,
++          shape.fingerprints_past_the_bound, shape.any_virtually_readable
++              ? (shape.any_not_virtually_readable ? "sometimes" : "yes")
++              : "no");
++      for (u32 i = 0; i < shape.known_count; ++i) {
++        const rex::gpu::SourceClaimTable::Known& known = shape.known[i];
++        // An accessible physical address is not a valid allocation, so this line says what was
++        // read and never that the read was legitimate.
++        REXGPU_INFO(
++            "source claim: base {:04x}, {} registers, run {} read {}: {} words, {} published, {} "
++            "matched a payload; {} canonical quiet NaN, {} other NaN, {} infinities, {} finite, "
++            "{} zero, {} distinct values{}; first word {:08x}; a match on this run {}",
++            shape.base_index, shape.registers, i,
++            known.from_before && known.from_after ? "before and after the call"
++                                                  : (known.from_before ? "before the call"
++                                                                       : "after the call"),
++            known.words, known.times_published, known.times_matched, known.census.canonical_nan,
++            known.census.other_nan, known.census.infinity, known.census.finite, known.census.zero,
++            known.census.distinct_values,
++            known.census.distinct_past_the_bound ? " or more" : "", known.print.first_word,
++            known.discriminating() ? "discriminates between buffers"
++                                   : "shows agreement of content only, the run being uniform");
++      }
++    }
++  }
+   const rex::gpu::ConstantLoadWatch& watch = ConstantWatch();
+   REXGPU_INFO(
+       "constants c64-c191 in the memory they come from: {} writes, {} dwords, {} NaN, {} "
+@@ -1304,8 +1398,17 @@
+     }
+   }
+   u64 nan_in_this_packet = 0;
++  // The fingerprint of what is actually emitted (D-025, J4-18, mandate C). The probe publishes the
++  // fingerprint of the words it read from the source buffer, and this compares the two. A match is
++  // a correspondence of **data**: this exact run of words, in this order, was read from that
++  // buffer. Shape and address agreement cannot say that, and section 62 is what taught the
++  // difference.
++  rex::gpu::Fingerprint payload;
+   for (u32 m = 0; m < count; m++) {
+     u32 reg_data = reader->ReadAndSwap<u32>();
++    if (touches_constants) {
++      payload.Add(reg_data);
++    }
+     u32 target_index = write_one_reg ? base_index : base_index + m;
+     if (touches_constants && rex::gpu::InFloatConstantBlock(target_index) &&
+         rex::gpu::ShapeOf(reg_data) == rex::gpu::FloatShape::kNaN) {
+@@ -1321,6 +1424,10 @@
+   }
+   Emitters().AddNaN(emitter_slot, nan_in_this_packet);
+   if (touches_constants) {
++    ClaimOutcomes().Note(rex::gpu::SourceClaims::Compare(
++        base_index, count, rex::gpu::PrintOf(payload), payload.words()));
++  }
++  if (touches_constants) {
+     // Reported from here as well: the range path reports on its own, but a scene fed only by these
+     // scalar packets would otherwise produce no line, and silence from an instrument cannot be
+     // told from an instrument that does not work. ReportConstantWrites is gated on the clock.

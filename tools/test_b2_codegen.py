@@ -46,8 +46,8 @@ t1 = load(os.path.join(HERE, "test_b1_extract.py"), "test_b1_extract")
 b1 = t1.b1
 b2 = load(B2_TOOL, "b2_codegen")
 b2_compare = load(os.path.join(HERE, "address_compare.py"), "address_compare")
-B2 = b2.make_profile(b1, b2_compare,
-                     load(os.path.join(HERE, "private_project.py"), "private_project"))
+b2_project = load(os.path.join(HERE, "private_project.py"), "private_project")
+B2 = b2.make_profile(b1, b2_compare, b2_project)
 SENTINEL = t1.SENTINEL
 
 # The fake `rexglue codegen`. It records its arguments, working folder, core size limit and
@@ -662,6 +662,17 @@ class ArbitrationTest(B2Fixture):
         with open(path, "w") as f:
             f.write(text)
 
+    def test_the_table_base_of_derogation_g4_is_the_one_setting_allowed(self):
+        """G-4: the test copy may carry its function_table_base line set to the value the
+        project pins. prepare then reads one consumed setting, state `set`, and no conflict;
+        any other value is neither form of the copy and stops B2."""
+        pinned = f"function_table_base = 0x{b2_project.TABLE_BASE_J3:X}\n"
+        self.config("default.toml", pinned + TEST_CONFIG["default.toml"])
+        self.assertEqual(self.tool("prepare"), 0)
+        self.assertIn("table_base_settings 1, ", self.output)
+        self.assertIn("table_base_state set", self.output)
+        self.assertNotIn("table-base-conflict", self.output)
+
     def test_a_table_base_in_any_consumed_configuration_blocks_run(self):
         """F-a: a value set in an include, even an indirect one, is a conflict; a 0 in the
         manifest does not undo it (MergeScalar keeps a non-zero value) and is counted too.
@@ -702,6 +713,41 @@ class ArbitrationTest(B2Fixture):
                               ignore_errors=True)
                 self.write_manifest()
         self.assertEqual(self.tool("prepare"), 0, self.output)
+
+    def test_the_autofix_overlay_is_counted_and_checked(self):
+        """D-025: an overlay named last in a binary's includes, config/autofix/<module>.toml,
+        holding only [functions] entries of name, size, end and parent, is consumed and
+        counted; anything else in it, or an overlay named for another binary, blocks run."""
+        overlay = '[functions]\n0x82100300 = { name = "sub_82100300" }\n' \
+                  '0x82100400 = { size = 0x40 }\n'
+        self.config("autofix/fifadllzf.toml", overlay)
+        self.config("autofix/default.toml", '[functions]\n0x82000300 = { end = 0x82000340 }\n')
+        self.write_text(self.manifest, read_text(self.manifest).replace(
+            'includes = ["config/fifadllzf.toml"]',
+            'includes = ["config/fifadllzf.toml", "config/autofix/fifadllzf.toml"]', 1))
+        self.assertEqual(self.tool("prepare"), 0, self.output)
+        self.assertIn("autofix_files 1, autofix_entries 2", self.output)
+        self.assertNotIn("0x821", self.output)
+        cases = (
+            ("another key", '[functions]\n0x82100300 = { name = "sub_82100300", x = 1 }\n'),
+            ("a wrong name", '[functions]\n0x82100300 = { name = "sub_82100304" }\n'),
+            ("a setting", "function_table_base = 0x8C100000\n"),
+        )
+        for name, text in cases:
+            with self.subTest(name=name):
+                self.config("autofix/fifadllzf.toml", text)
+                self.assertEqual(self.tool("run"), 1)
+                self.assertIn("finding autofix-invalid", self.output)
+                self.assertEqual(self.run_dirs(), [])
+                self.assertNotIn("0x821", self.output)
+                self.assert_shareable(self.output)
+        self.config("autofix/fifadllzf.toml", overlay)
+        # The overlay of the entrypoint, named by the module.
+        self.write_text(self.manifest, read_text(self.manifest).replace(
+            '"config/autofix/fifadllzf.toml"', '"config/autofix/default.toml"', 1))
+        self.assertEqual(self.tool("run"), 1)
+        self.assertIn("finding autofix-invalid", self.output)
+        self.assertEqual(self.run_dirs(), [])
 
     def test_g3_is_checked_at_each_prepare(self):
         """G-3: the kept original is there and consumed by nothing, and default.toml is it

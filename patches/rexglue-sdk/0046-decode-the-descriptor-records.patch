@@ -1,0 +1,225 @@
+--- a/include/rex/gpu/descriptor_watch.h
++++ b/include/rex/gpu/descriptor_watch.h
+@@ -87,8 +87,94 @@
+     return registers == 0 ? 0u : (((registers - 1u) & 0x3FFFu) << 16) | (base_register_index() & 0x7FFFu);
+   }
+   [[nodiscard]] constexpr u32 declared_bytes() const noexcept { return registers * 4u; }
++  /**
++   * The last constant the block writes. The index is in constants and the count in registers, so a
++   * count of 48 from c0 writes c0 to c11 -- the units differ and conflating them was part of what
++   * made the first decode unreadable.
++   */
++  [[nodiscard]] constexpr u32 last_constant() const noexcept {
++    return registers == 0 ? first_constant : first_constant + (registers + 3u) / 4u - 1u;
++  }
++  /** Whole constants only when the count is a multiple of four; worth knowing when it is not. */
++  [[nodiscard]] constexpr bool covers_whole_constants() const noexcept {
++    return (registers % 4u) == 0;
++  }
++};
++
++/**
++ * Decoding one eight-byte record, and the walk's own rules.
++ *
++ * These were wrong in the first measurement, and the GPU-side join is what showed it. They are
++ * here now rather than in the probe, because the part that was wrong is the part that has to be
++ * tested -- a walk living only in a probe is a walk no suite can reach.
++ *
++ * Read off sub_827399C0 in the generated code:
++ *
++ *   lhz  r28,2(r26)      the declared count, a u16 at +2
++ *   lhz  r30,0(r26)      the first constant's index, a u16 at +0
++ *   cmplwi r28,0
++ *   beq  0x82739afc      a count of zero jumps to the EPILOGUE, so it ends the walk
++ *   lwz  r10,0(r26+4)    the source offset, a u32 at +4
++ *   addi r26,r26+4,4     the stride is eight bytes
++ *   ...
++ *   cmplw cr6,r26,r25 ; blt  the loop runs while the cursor is below table + 20 + length
++ *
++ * Units, which the first decode conflated. The index is in **constants**; the count is in
++ * **registers**, that is in dwords, four to a constant. The emitter uses both that way: the packet's
++ * register count is `count - 1` and the memcpy's size is `count * 4` bytes.
++ */
++struct DescriptorRecordBytes final {
++  /** The big-endian dword at +0: index in the high half, count in the low half. */
++  u32 index_and_count = 0;
++  /** The big-endian dword at +4. */
++  u32 source_offset = 0;
+ };
+ 
++[[nodiscard]] constexpr DescriptorRecord DecodeDescriptorRecord(
++    const DescriptorRecordBytes& bytes) noexcept {
++  DescriptorRecord record;
++  record.first_constant = bytes.index_and_count >> 16;
++  record.registers = bytes.index_and_count & 0xFFFFU;
++  record.source_offset = bytes.source_offset;
++  return record;
++}
++
++/** A count of zero is the table's terminator, not a record to skip. */
++[[nodiscard]] constexpr bool IsDescriptorTerminator(const DescriptorRecord& record) noexcept {
++  return record.registers == 0;
++}
++
++/** Eight bytes a record, from the generated code's `addi r26,r11,4` after `addi r11,r26,4`. */
++inline constexpr u32 kDescriptorRecordBytes = 8;
++/** Records begin twenty bytes into the table, and its length sits at +16. */
++inline constexpr u32 kDescriptorRecordsOffset = 20;
++inline constexpr u32 kDescriptorLengthOffset = 16;
++
++/**
++ * The address the emitter actually copies from.
++ *
++ * It is **not** the offset plus the base. The first measurement read that sum and probed addresses
++ * the title could not read, which the page check refused -- correctly, and that refusal is what
++ * exposed this. Taken instruction by instruction:
++ *
++ *   r31 = offset + base
++ *   r11 = (r31 >> 20) & 0xFFF        rlwinm r11,r31,12,20,31
++ *   r8  = r11 + 512                  addi   r8,r11,512
++ *   r10 = r8 & 0x1000                rlwinm r10,r8,0,19,19
++ *   r11 = r31 & 0x1FFFFFFF           clrlwi r11,r31,3
++ *   src = (r10 + r11) - 0x40000000   add ; addis r30,r11,-16384
++ */
++[[nodiscard]] constexpr u32 TranslateDescriptorSource(u32 source_offset, u32 base) noexcept {
++  const u32 sum = source_offset + base;
++  const u32 window = ((sum >> 20) & 0xFFFU) + 512U;
++  return ((window & 0x1000U) + (sum & 0x1FFFFFFFU)) - 0x40000000U;
++}
++
++/** How many records a table of this declared length holds, at most. */
++[[nodiscard]] constexpr u32 DescriptorRecordCapacity(u32 table_length) noexcept {
++  return table_length / kDescriptorRecordBytes;
++}
++
+ /**
+  * How many words of a declared range may actually be read, given an explicit bound.
+  *
+--- a/tests/unit/gpu/descriptor_watch_test.cpp
++++ b/tests/unit/gpu/descriptor_watch_test.cpp
+@@ -8,6 +8,8 @@
+  */
+ #include "rex_test.h"
+ 
++#include <utility>
++
+ #include <rex/types.h>
+ 
+ #include <rex/gpu/descriptor_watch.h>
+@@ -234,3 +236,116 @@
+   CHECK(clip.words == 1024);
+   CHECK(clip.declaration_exceeds_bound);
+ }
++
++// The decode of the records, which the first measurement got wrong in two ways. The GPU-side join
++// is what exposed it, and these are the cases that would have caught each one.
++
++using rex::gpu::DecodeDescriptorRecord;
++using rex::gpu::DescriptorRecordBytes;
++using rex::gpu::DescriptorRecordCapacity;
++using rex::gpu::IsDescriptorTerminator;
++using rex::gpu::TranslateDescriptorSource;
++using rex::gpu::kDescriptorLengthOffset;
++using rex::gpu::kDescriptorRecordBytes;
++using rex::gpu::kDescriptorRecordsOffset;
++
++REX_TEST_CASE("a record decodes index from the high half and count from the low", "[gpu]") {
++  // lhz r30,0(r26) is the index and lhz r28,2(r26) the count, so a big-endian dword at +0 carries
++  // the index above the count.
++  const DescriptorRecord r = DecodeDescriptorRecord({0x0040'00F0U, 0x1CU});
++  CHECK(r.first_constant == 64);
++  CHECK(r.registers == 240);
++  CHECK(r.source_offset == 0x1C);
++  CHECK(r.base_register_index() == 0x4100);
++}
++
++REX_TEST_CASE("a declared count of zero terminates the walk, it does not skip a record", "[gpu]") {
++  // `cmplwi r28,0; beq 0x82739afc` jumps to the epilogue, not to the loop test at 0x82739af4.
++  // Continuing past it read records beyond the terminator, which is where the first measurement's
++  // implausible counts and apparently negative offsets came from.
++  CHECK(IsDescriptorTerminator(DecodeDescriptorRecord({0x0000'0000U, 0})));
++  CHECK(IsDescriptorTerminator(DecodeDescriptorRecord({0x0040'0000U, 0x1CU})));  // an index, no count
++  CHECK_FALSE(IsDescriptorTerminator(DecodeDescriptorRecord({0x0000'0001U, 0})));
++  CHECK_FALSE(IsDescriptorTerminator(DecodeDescriptorRecord({0x0040'00F0U, 0x1CU})));
++}
++
++REX_TEST_CASE("a walk stops at the terminator and visits nothing after it", "[gpu]") {
++  // The shape of the real walk, with the terminator in the middle. A walk that treated it as a
++  // skip would reach the third record, whose values are deliberately absurd.
++  const DescriptorRecordBytes table[4] = {
++      {0x0000'0030U, 0x1CU},          // c0, 48 registers
++      {0x0000'0000U, 0x0U},           // the terminator
++      {0xDEAD'BEEFU, 0xFFFF'0300U},   // never to be read
++      {0x0000'0010U, 0x0U},
++  };
++  u32 visited = 0;
++  for (u32 i = 0; i < 4; ++i) {
++    const DescriptorRecord r = DecodeDescriptorRecord(table[i]);
++    if (IsDescriptorTerminator(r)) {
++      break;
++    }
++    ++visited;
++    CHECK(r.registers == 48);
++  }
++  CHECK(visited == 1);
++}
++
++REX_TEST_CASE("the source address is the translated one, not the sum", "[gpu]") {
++  // Instruction by instruction from the generated code. The first measurement probed the sum and
++  // the page check refused to read it, which is what exposed the error.
++  const auto expected = [](u32 offset, u32 base) {
++    const u32 sum = offset + base;
++    const u32 window = ((sum >> 20) & 0xFFFU) + 512U;
++    return ((window & 0x1000U) + (sum & 0x1FFFFFFFU)) - 0x40000000U;
++  };
++  for (const auto& pair : {std::pair<u32, u32>{0x1CU, 0x4000'0000U},
++                           {0xFFFF'0300U, 0x4000'0000U},
++                           {0xFFFE'0300U, 0x8200'0000U},
++                           {0x0U, 0xC000'0000U},
++                           {0x1000U, 0x0U}}) {
++    CHECK(TranslateDescriptorSource(pair.first, pair.second) ==
++          expected(pair.first, pair.second));
++  }
++  // And it really is not the sum, which is the whole point.
++  CHECK(TranslateDescriptorSource(0x1CU, 0x4000'0000U) != 0x1CU + 0x4000'0000U);
++}
++
++REX_TEST_CASE("the index is in constants and the count in registers", "[gpu]") {
++  // The units the first decode conflated. A count of 48 from c0 writes c0 to c11: four registers
++  // make one constant, and the emitter uses both that way -- count - 1 in the packet header, and
++  // count * 4 bytes in the memcpy.
++  const DescriptorRecord forty_eight{0, 48, 0};
++  CHECK(forty_eight.declared_bytes() == 192);
++  CHECK(forty_eight.last_constant() == 11);
++  CHECK(forty_eight.covers_whole_constants());
++
++  const DescriptorRecord from_c64{64, 240, 0};
++  CHECK(from_c64.last_constant() == 123);   // c64 to c123, the span section 59 measured
++  CHECK(from_c64.declared_bytes() == 960);
++
++  // A count that is not a multiple of four does not cover whole constants, and the first
++  // measurement reported several such counts -- 83, 147, 305 -- which was itself a sign the decode
++  // was wrong, since the emitter uploads constants.
++  const DescriptorRecord odd{0, 83, 0};
++  CHECK_FALSE(odd.covers_whole_constants());
++  CHECK(odd.last_constant() == 20);
++}
++
++REX_TEST_CASE("the table's own geometry is the one the guest code uses", "[gpu]") {
++  CHECK(kDescriptorRecordBytes == 8);
++  CHECK(kDescriptorRecordsOffset == 20);
++  CHECK(kDescriptorLengthOffset == 16);
++  CHECK(DescriptorRecordCapacity(0) == 0);
++  CHECK(DescriptorRecordCapacity(8) == 1);
++  CHECK(DescriptorRecordCapacity(64) == 8);
++  CHECK(DescriptorRecordCapacity(7) == 0);   // a length below one record holds none
++}
++
++REX_TEST_CASE("a measured descriptor can be joined to an emitted packet shape", "[gpu]") {
++  // Rule 4, and what refuted the first decode: the header a record implies must be a shape the GPU
++  // side actually saw. 48 registers from c0 gives 0x002F4000, which section 58 measured 456,696
++  // times; the first measurement's 96, 83, 160 and 147 matched nothing at all.
++  CHECK(DescriptorRecord{0, 48, 0}.packet_header() == 0x002F4000U);
++  CHECK(DescriptorRecord{0, 1008, 0}.packet_header() == 0x03EF4000U);
++  CHECK(DescriptorRecord{0, 1024, 0}.packet_header() == 0x03FF4000U);
++}
