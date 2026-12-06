@@ -53,6 +53,7 @@
 | D-042 | `vector_math = fast` crée des NaN que la console n'avait pas : constat mesuré, arbitrage de régénération réservé au porteur | **Constat** (2026-12-06), arbitrage **en attente** |
 | D-043 | Arbitrages de sortie du mode nuit : essai de mesure physique autorisé, journal des réservations désactivé sélectivement, régénération en mode exact reportée | **Acceptée** (2026-12-06) |
 | D-044 | Fiabilisation des mesures : tables du producteur et du consommateur séparées par le typage, recensement indépendant de la jointure, phases, et match automatique écarté au profit d'une phase de pause | **Acceptée** (2026-12-06) après l'essai inexploitable du §73 |
+| D-045 | Protocole statique contre dynamique en cinq phases : séparer les nouvelles écritures, la réutilisation des valeurs antérieures et le débit, parce qu'une pause ne démontre rien à elle seule | **Acceptée** (2026-12-06) |
 
 ---
 
@@ -1689,3 +1690,67 @@ la navigation manuelle est conservée et la phase 4 devient un ralenti de replay
 Le prochain essai est **la dernière tentative de cette approche instrumentale**. Si les mesures
 demeurent inexploitées, l'autorisation à soumettre en priorité est celle de l'essai comparatif en
 mode exact du §71. Les corrections d'instruments ne sont pas à multiplier indéfiniment.
+
+## D-045 — Protocole statique contre dynamique, et ce qu'une pause ne démontre pas
+
+**Décidée le 2026-12-06 par le porteur**, mandat J4-23.
+
+### La réserve qui la motive
+
+> La persistance des NaN pendant une pause ne démontre pas leur indépendance vis-à-vis de
+> l'animation.
+
+Elle est juste, et elle m'aurait fait conclure à faux. Des constantes qui tiennent encore un motif
+de NaN pendant une pause ne montrent qu'une chose : **personne ne les a réécrites**. Le recensement
+des mots, seul, ne distingue pas une valeur fraîchement produite d'une valeur simplement survivante.
+
+### Ce qui est décidé et fait
+
+| Mesuré par phase | Ce que cela distingue |
+|---|---|
+| lectures, et l'intervalle de tics hôtes couvert | les **nouvelles écritures**, et un **débit** plutôt qu'un total |
+| part des lectures rendant la **même suite de mots** que la lecture précédente de leur forme | la **réutilisation** des valeurs antérieures |
+| comptes de mots finis, NaN canoniques, autres NaN | ce que les mots **sont** |
+
+Mesuré sur dix mille lectures de chaque sorte : une phase figée et une phase en mouvement portent le
+**même recensement** — même compte de NaN canoniques, même compte de mots — et se séparent à 99 %
+contre 0 % de réutilisation. Un cas de test fixe cela, parce que lire les seuls comptes de mots
+rendrait les deux phases indiscernables.
+
+Pour le nombre par image, la mesure donne les lectures par seconde de chaque phase et l'instrument
+d'échange donne les images par seconde des mêmes secondes. **Les deux instruments ne sont pas
+joints** ; le quotient est à la charge du lecteur, et je ne prétends pas l'avoir établi.
+
+### Les cinq phases
+
+| Phase | Scène | Statut |
+|---|---|---|
+| 1 | menu principal | référence, aucun joueur dessiné |
+| 2 | coup d'envoi avant engagement | joueurs présents, mouvement minimal |
+| 3 | match CPU contre CPU | **existence à vérifier pendant l'essai** — manette laissée au centre de la sélection des camps, en Kick Off, d'après une discussion de 2010 citée par le porteur |
+| 4 | pause, ou replay figé si la pause masque le terrain | **inconnu des deux côtés** : nul ne sait si la pause conserve les joueurs à l'écran |
+| 5 | reprise du mouvement | retour au régime de la phase 3 |
+
+Le porteur réalise personnellement la navigation, la sélection des camps et les changements de
+phase. Un seul lancement, dix minutes maximum, arrêt compris.
+
+### Les trois saturations
+
+Consignées **une ligne par table**, nommées : recensement des sources (256 formes), revendications
+(64), comparaisons (512). Une saturation n'invalide que les conclusions qui en dépendent. Le
+recensement des sources reste exploitable même si la jointure échoue — tenu par le typage, pas par
+l'intention (D-044).
+
+### Ce que l'essai ne pourra pas dire
+
+- Qu'une corrélation entre phase et contamination soit une causalité : une phase diffère d'une autre
+  par bien plus que l'animation.
+- Que la bande c64–c223 soit concernée, si ses formes n'entrent toujours pas dans les tables.
+- Quoi que ce soit d'une phase comptant trop peu de lectures — leur nombre est rapporté à côté des
+  comptes pour cette raison.
+
+### La suite, déjà arbitrée
+
+Aucune nouvelle modification importante des instruments. Si cet essai ne permet toujours pas de
+progresser, l'autorisation à soumettre est celle de la régénération comparative en mode exact du
+§71.
