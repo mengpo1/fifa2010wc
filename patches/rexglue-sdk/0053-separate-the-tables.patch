@@ -1,0 +1,1209 @@
+--- a/include/rex/gpu/source_census.h
++++ b/include/rex/gpu/source_census.h
+@@ -0,0 +1,342 @@
++/**
++ * @file        include/rex/gpu/source_census.h
++ *
++ * @brief       What the source buffers hold, measured independently of any join.
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#pragma once
++
++#include <array>
++
++#include <rex/types.h>
++
++#include <rex/gpu/physical_read.h>
++
++/**
++ * The trial of 2026-12-06 produced nothing usable, and the reason was a defect of this design
++ * rather than anything about the title: one table served both the probe, which publishes, and the
++ * command processor, which compares. `Compare` opened a shape on demand so that a payload consumed
++ * before publication could be counted against its shape -- and the command processor compares ten
++ * million times against three million publications, so it filled all sixty-four slots before the
++ * probe could publish anything. Fifty-eight of the sixty-four held no run at all, and 320 696
++ * shapes went past the bound.
++ *
++ * A fix for one of the owner's checks had destroyed the capability another one required.
++ *
++ * The structure here makes that impossible rather than unlikely:
++ *
++ *   - **The source census belongs to the producer.** Only the probe writes it. The consumer has no
++ *     function that can allocate in it. So the consumer cannot exhaust it, whatever its volume.
++ *   - **It accumulates over every read** instead of keeping the first run's census, so it does not
++ *     depend on how many distinct fingerprints are retained, nor on whether any join succeeds.
++ *     Fingerprint retention saturating leaves the census intact.
++ *   - **The comparison tally belongs to the consumer** and is a separate table with its own bound.
++ *
++ * So a saturation invalidates only what depends on it: running out of fingerprint slots costs the
++ * join, and costs the census nothing.
++ *
++ * ### Phases
++ *
++ * The owner's question is not only what the buffers hold but **whether it depends on what the
++ * animation engine is doing**: are the constants contaminated the same way when nothing moves as
++ * when the players run? So both tables count per phase as well as in total. The phase is a small
++ * integer the probe advances on an external marker, and a measurement is only comparable across
++ * phases when each phase has enough reads of its own -- which the per phase read counts say.
++ */
++namespace rex::gpu {
++
++/** Adds one census into another, so a measurement can accumulate over many reads. */
++constexpr void AddCensus(WordCensus& into, const WordCensus& from) noexcept {
++  if (into.words == 0 && from.words != 0) {
++    into.first_value = from.first_value;
++  }
++  if (!into.any_non_finite && from.any_non_finite) {
++    into.any_non_finite = true;
++    into.first_non_finite_word = from.first_non_finite_word;
++  }
++  into.words += from.words;
++  into.canonical_nan += from.canonical_nan;
++  into.other_nan += from.other_nan;
++  into.infinity += from.infinity;
++  into.finite += from.finite;
++  into.zero += from.zero;
++  // The distinct count of a sum is not the sum of the counts. The largest seen in one read is a
++  // bound from below and is reported as such; the flag says when even that is a bound.
++  if (from.distinct_values > into.distinct_values) {
++    into.distinct_values = from.distinct_values;
++  }
++  into.distinct_past_the_bound = into.distinct_past_the_bound || from.distinct_past_the_bound;
++}
++
++/**
++ * What the probe read, per shape, accumulated. **Written only by the producer.**
++ *
++ * There is deliberately no method here that a consumer could call to open a shape.
++ */
++class SourceCensusTable final {
++ public:
++  /**
++   * Sized from what the trial of 2026-12-06 measured: the probe read 3 106 531 records in 120 s of
++   * match, and the shapes it produced are the descriptor table's, which the earlier readings put
++   * at nine to a few dozen kinds. 256 is well past that, and the overflow is counted because a
++   * bound that is never checked is a result that cannot be trusted.
++   */
++  static constexpr u32 kShapes = 256;
++  static constexpr u32 kNoSlot = ~0U;
++  /** How many phases can be told apart. Phase 0 is whatever runs before the first marker. */
++  static constexpr u32 kPhases = 8;
++
++  /** What one phase saw, so a static phase and a moving one can be compared. */
++  struct Phase final {
++    u64 reads = 0;
++    WordCensus before{};
++    WordCensus after{};
++  };
++
++  struct Shape final {
++    u32 base_index = 0;
++    u32 registers = 0;
++    u64 reads = 0;            /**< How many times this shape's source was read. */
++    u64 reads_that_changed = 0; /**< Reads where the call rewrote its own source. */
++    u64 reads_clipped = 0;
++    u64 reads_virtually_readable = 0;
++    u64 reads_not_virtually_readable = 0;
++    u32 first_source_address = 0;
++    WordCensus before{};      /**< Accumulated over every read, before the call. */
++    WordCensus after{};       /**< And after it. */
++
++    /** True when every word ever read for this shape was finite or zero. */
++    [[nodiscard]] constexpr bool only_numbers() const noexcept {
++      return before.words != 0 && before.canonical_nan == 0 && before.other_nan == 0 &&
++             before.infinity == 0;
++    }
++  };
++
++  /** Sets the phase later reads are counted in. Clamped, so a bad marker cannot write out of range. */
++  void SetPhase(u32 phase) noexcept { phase_ = phase < kPhases ? phase : kPhases - 1; }
++  [[nodiscard]] constexpr u32 phase() const noexcept { return phase_; }
++  [[nodiscard]] constexpr const Phase& phase_totals(u32 phase) const noexcept {
++    return phases_[phase < kPhases ? phase : kPhases - 1];
++  }
++
++  /** Records one read. The only way anything enters this table, and the probe is its only caller. */
++  void NoteRead(u32 base_index, u32 registers, u32 source_address, bool clipped,
++                bool virtually_readable, const WordCensus& before, const WordCensus& after,
++                bool changed) noexcept {
++    Phase& current = phases_[phase_];
++    ++current.reads;
++    AddCensus(current.before, before);
++    AddCensus(current.after, after);
++    ++reads_;
++    const u32 slot = SlotFor(base_index, registers);
++    if (slot == kNoSlot) {
++      ++shapes_past_the_bound_;
++      return;
++    }
++    Shape& shape = shapes_[slot];
++    ++shape.reads;
++    if (shape.first_source_address == 0) {
++      shape.first_source_address = source_address;
++    }
++    if (clipped) {
++      ++shape.reads_clipped;
++    }
++    if (virtually_readable) {
++      ++shape.reads_virtually_readable;
++    } else {
++      ++shape.reads_not_virtually_readable;
++    }
++    if (changed) {
++      ++shape.reads_that_changed;
++    }
++    AddCensus(shape.before, before);
++    AddCensus(shape.after, after);
++  }
++
++  [[nodiscard]] constexpr u32 shapes() const noexcept { return shapes_seen_; }
++  [[nodiscard]] constexpr const Shape& shape(u32 slot) const noexcept { return shapes_[slot]; }
++  [[nodiscard]] constexpr u64 reads() const noexcept { return reads_; }
++  [[nodiscard]] constexpr u64 shapes_past_the_bound() const noexcept {
++    return shapes_past_the_bound_;
++  }
++  /** Every shape's words, summed: the measurement that survives any join failure. */
++  [[nodiscard]] constexpr WordCensus total_before() const noexcept {
++    WordCensus out{};
++    for (u32 slot = 0; slot < shapes_seen_; ++slot) {
++      AddCensus(out, shapes_[slot].before);
++    }
++    return out;
++  }
++
++ private:
++  [[nodiscard]] u32 Find(u32 base_index, u32 registers) const noexcept {
++    for (u32 slot = 0; slot < shapes_seen_; ++slot) {
++      if (shapes_[slot].base_index == base_index && shapes_[slot].registers == registers) {
++        return slot;
++      }
++    }
++    return kNoSlot;
++  }
++
++  [[nodiscard]] u32 SlotFor(u32 base_index, u32 registers) noexcept {
++    const u32 found = Find(base_index, registers);
++    if (found != kNoSlot) {
++      return found;
++    }
++    if (shapes_seen_ >= kShapes) {
++      return kNoSlot;
++    }
++    const u32 slot = shapes_seen_++;
++    shapes_[slot] = Shape{};
++    shapes_[slot].base_index = base_index;
++    shapes_[slot].registers = registers;
++    return slot;
++  }
++
++  std::array<Shape, kShapes> shapes_{};
++  std::array<Phase, kPhases> phases_{};
++  u32 shapes_seen_ = 0;
++  u32 phase_ = 0;
++  u64 reads_ = 0;
++  u64 shapes_past_the_bound_ = 0;
++};
++
++/**
++ * What the consumer found when it compared, per shape. **Written only by the consumer.**
++ *
++ * Separate storage, separate bound. The command processor compared 10 457 843 times in the trial of
++ * 2026-12-06 and saw more distinct shapes than the producer does, so this is the larger table.
++ */
++class ComparisonTable final {
++ public:
++  static constexpr u32 kShapes = 512;
++  static constexpr u32 kNoSlot = ~0U;
++  static constexpr u32 kPhases = 8;
++
++  /** What one phase compared. */
++  struct Phase final {
++    u64 compared = 0;
++    u64 matched_discriminating = 0;
++    u64 matched_uniform = 0;
++    u64 mismatched = 0;
++    u64 no_claim = 0;
++  };
++
++  struct Shape final {
++    u32 base_index = 0;
++    u32 registers = 0;
++    u64 compared = 0;
++    u64 matched_discriminating = 0; /**< On a run of more than one distinct value. */
++    u64 matched_uniform = 0;        /**< On a repeated value: content agreement only. */
++    u64 mismatched = 0;
++    u64 no_claim = 0;               /**< The producer published nothing for this shape. */
++  };
++
++  void SetPhase(u32 phase) noexcept { phase_ = phase < kPhases ? phase : kPhases - 1; }
++  [[nodiscard]] constexpr u32 phase() const noexcept { return phase_; }
++  [[nodiscard]] constexpr const Phase& phase_totals(u32 phase) const noexcept {
++    return phases_[phase < kPhases ? phase : kPhases - 1];
++  }
++
++  /**
++   * Counts one comparison.
++   *
++   * The global and per phase counters are updated **first and always**, so they total every
++   * comparison whatever the shape table does. Only the per shape breakdown can be incomplete, and
++   * shapes_past_the_bound says by how much. A load case caught the earlier order, where a
++   * saturated table left the global totals short of the comparisons actually made.
++   */
++  void Note(u32 base_index, u32 registers, ClaimMatch what, bool discriminating) noexcept {
++    ++compared_;
++    Phase& current = phases_[phase_];
++    ++current.compared;
++    switch (what) {
++      case ClaimMatch::kNoClaim:
++        ++current.no_claim;
++        ++no_claim_;
++        break;
++      case ClaimMatch::kMismatch:
++        ++current.mismatched;
++        ++mismatched_;
++        break;
++      case ClaimMatch::kBefore:
++      case ClaimMatch::kAfter:
++      case ClaimMatch::kBoth:
++        if (discriminating) {
++          ++current.matched_discriminating;
++          ++matched_discriminating_;
++        } else {
++          ++current.matched_uniform;
++          ++matched_uniform_;
++        }
++        break;
++    }
++    const u32 slot = SlotFor(base_index, registers);
++    if (slot == kNoSlot) {
++      ++shapes_past_the_bound_;
++      return;
++    }
++    Shape& shape = shapes_[slot];
++    ++shape.compared;
++    switch (what) {
++      case ClaimMatch::kNoClaim:  ++shape.no_claim;  break;
++      case ClaimMatch::kMismatch: ++shape.mismatched; break;
++      case ClaimMatch::kBefore:
++      case ClaimMatch::kAfter:
++      case ClaimMatch::kBoth:
++        if (discriminating) {
++          ++shape.matched_discriminating;
++        } else {
++          ++shape.matched_uniform;
++        }
++        break;
++    }
++  }
++
++  [[nodiscard]] constexpr u32 shapes() const noexcept { return shapes_seen_; }
++  [[nodiscard]] constexpr const Shape& shape(u32 slot) const noexcept { return shapes_[slot]; }
++  [[nodiscard]] constexpr u64 compared() const noexcept { return compared_; }
++  [[nodiscard]] constexpr u64 matched_discriminating() const noexcept {
++    return matched_discriminating_;
++  }
++  [[nodiscard]] constexpr u64 matched_uniform() const noexcept { return matched_uniform_; }
++  [[nodiscard]] constexpr u64 mismatched() const noexcept { return mismatched_; }
++  [[nodiscard]] constexpr u64 no_claim() const noexcept { return no_claim_; }
++  [[nodiscard]] constexpr u64 shapes_past_the_bound() const noexcept {
++    return shapes_past_the_bound_;
++  }
++
++ private:
++  [[nodiscard]] u32 SlotFor(u32 base_index, u32 registers) noexcept {
++    for (u32 slot = 0; slot < shapes_seen_; ++slot) {
++      if (shapes_[slot].base_index == base_index && shapes_[slot].registers == registers) {
++        return slot;
++      }
++    }
++    if (shapes_seen_ >= kShapes) {
++      return kNoSlot;
++    }
++    const u32 slot = shapes_seen_++;
++    shapes_[slot] = Shape{};
++    shapes_[slot].base_index = base_index;
++    shapes_[slot].registers = registers;
++    return slot;
++  }
++
++  std::array<Shape, kShapes> shapes_{};
++  std::array<Phase, kPhases> phases_{};
++  u32 shapes_seen_ = 0;
++  u32 phase_ = 0;
++  u64 compared_ = 0;
++  u64 matched_discriminating_ = 0;
++  u64 matched_uniform_ = 0;
++  u64 mismatched_ = 0;
++  u64 no_claim_ = 0;
++  u64 shapes_past_the_bound_ = 0;
++};
++
++}  // namespace rex::gpu
+--- a/include/rex/gpu/physical_read.h
++++ b/include/rex/gpu/physical_read.h
+@@ -275,6 +275,13 @@
+   kMismatch,     /**< A claim exists for this shape and no fingerprint matches. */
+ };
+ 
++/** What a comparison found, and whether the run it matched can discriminate at all. */
++struct CompareResult final {
++  ClaimMatch match{};
++  /** True only when the matched run held more than one distinct value. */
++  bool discriminating = false;
++};
++
+ /**
+  * The claims, keyed by shape and looked up **by content**.
+  *
+@@ -329,12 +336,6 @@
+     u64 published = 0;
+     u64 matched = 0;
+     u64 mismatched = 0;
+-    /**
+-     * Payloads compared while this shape had no claim at all -- consumed before the probe had
+-     * published anything for it. Without this they would be indistinguishable from payloads that
+-     * came from somewhere else, and "no claim" would read as "not from this source".
+-     */
+-    u64 compared_with_no_claims = 0;
+     u64 fingerprints_past_the_bound = 0;
+     u32 first_source_address = 0;
+     bool any_clipped = false;
+@@ -372,22 +373,27 @@
+   }
+ 
+   /** Whether this payload is a run of words the probe read from this shape's source. */
+-  [[nodiscard]] ClaimMatch Compare(u32 base_index, u32 registers, const RunPrint& print,
+-                                   u32 words) noexcept {
++  /**
++   * Looks a payload up. **Opens nothing.**
++   *
++   * The previous version opened the shape on demand so that a payload consumed before publication
++   * could be counted against it. That was the defect of the trial of 2026-12-06: the consumer
++   * compares ten million times against three million publications, so it filled every slot before
++   * the producer could publish, and fifty-eight of sixty-four shapes held no run at all. The
++   * counting it was there for now happens in ComparisonTable, which the consumer owns.
++   */
++  [[nodiscard]] CompareResult Compare(u32 base_index, u32 registers, const RunPrint& print,
++                                      u32 words) noexcept {
+     ++compared_;
+-    // The slot is opened on demand, so a payload consumed before the probe published anything for
+-    // its shape is counted against that shape instead of vanishing into a global total.
+-    const u32 slot = SlotFor(base_index, registers);
++    const u32 slot = FindSlot(base_index, registers);
+     if (slot == kNoSlot) {
+       ++no_claim_;
+-      ++compared_without_a_slot_;
+-      return ClaimMatch::kNoClaim;
++      return CompareResult{ClaimMatch::kNoClaim, false};
+     }
+     Shape& shape = shapes_[slot];
+     if (shape.known_count == 0) {
+       ++no_claim_;
+-      ++shape.compared_with_no_claims;
+-      return ClaimMatch::kNoClaim;
++      return CompareResult{ClaimMatch::kNoClaim, false};
+     }
+     for (Known& known : shape.known) {
+       // All five quantities, not the hash alone. A collision would have to carry the word count,
+@@ -403,14 +409,16 @@
+       } else {
+         ++matched_uniform_;
+       }
++      const bool discriminating = known.discriminating();
+       if (known.from_before && known.from_after) {
+-        return ClaimMatch::kBoth;
++        return CompareResult{ClaimMatch::kBoth, discriminating};
+       }
+-      return known.from_before ? ClaimMatch::kBefore : ClaimMatch::kAfter;
++      return CompareResult{known.from_before ? ClaimMatch::kBefore : ClaimMatch::kAfter,
++                           discriminating};
+     }
+     ++shape.mismatched;
+     ++mismatched_;
+-    return ClaimMatch::kMismatch;
++    return CompareResult{ClaimMatch::kMismatch, false};
+   }
+ 
+   /** How many words this shape's claims were hashed over, or zero when there are none. */
+@@ -443,10 +451,6 @@
+   }
+   /** Matches on a run of one repeated value, which shows agreement and not provenance. */
+   [[nodiscard]] constexpr u64 matched_uniform() const noexcept { return matched_uniform_; }
+-  /** Comparisons made when the shape table was already full, so no shape could be opened. */
+-  [[nodiscard]] constexpr u64 compared_without_a_slot() const noexcept {
+-    return compared_without_a_slot_;
+-  }
+   /** Every shape's count of fingerprints that did not fit, summed. */
+   [[nodiscard]] constexpr u64 fingerprints_past_the_bound() const noexcept {
+     u64 total = 0;
+@@ -455,14 +459,6 @@
+     }
+     return total;
+   }
+-  /** Payloads consumed before their shape had any claim, summed. */
+-  [[nodiscard]] constexpr u64 compared_before_any_claim() const noexcept {
+-    u64 total = 0;
+-    for (u32 slot = 0; slot < shapes_seen_; ++slot) {
+-      total += shapes_[slot].compared_with_no_claims;
+-    }
+-    return total;
+-  }
+ 
+  private:
+   void Remember(Shape& shape, const RunPrint& print, u32 words, const WordCensus& census,
+@@ -533,7 +529,6 @@
+   u64 shapes_past_the_bound_ = 0;
+   u64 matched_discriminating_ = 0;
+   u64 matched_uniform_ = 0;
+-  u64 compared_without_a_slot_ = 0;
+ };
+ 
+ }  // namespace rex::gpu
+--- a/include/rex/gpu/source_claim.h
++++ b/include/rex/gpu/source_claim.h
+@@ -14,6 +14,7 @@
+ #include <rex/types.h>
+ 
+ #include <rex/gpu/physical_read.h>
++#include <rex/gpu/source_census.h>
+ 
+ /**
+  * The probe reads the source buffers on the title's thread; the command processor consumes the
+@@ -33,8 +34,9 @@
+   static void Publish(const SourceClaim& claim);
+ 
+   /** Compares a payload against the claims for its shape. Called from the GPU thread. */
+-  [[nodiscard]] static ClaimMatch Compare(u32 base_index, u32 registers, const RunPrint& print,
+-                                          u32 words);
++  /** Looks a payload up. Opens nothing: see SourceClaimTable::Compare. */
++  [[nodiscard]] static CompareResult Compare(u32 base_index, u32 registers, const RunPrint& print,
++                                             u32 words);
+ 
+   /** How many words a claim for this shape covers, so the caller hashes the same prefix. */
+   [[nodiscard]] static u32 WordsNeeded(u32 base_index, u32 registers);
+@@ -42,6 +44,25 @@
+   /** A copy of the table, for a report that must not hold the lock while it formats. */
+   static void CopyInto(SourceClaimTable& out);
+ 
++  /**
++   * Records one source read in the **producer's own** census, which no consumer can allocate in.
++   * This is the measurement that survives whatever the join does: it accumulates over every read
++   * and does not depend on fingerprint retention.
++   */
++  static void NoteRead(u32 base_index, u32 registers, u32 source_address, bool clipped,
++                       bool virtually_readable, const WordCensus& before, const WordCensus& after,
++                       bool changed);
++
++  /** Records one comparison in the **consumer's own** tally, which is a separate table. */
++  static void NoteComparison(u32 base_index, u32 registers, ClaimMatch what, bool discriminating);
++
++  /** Advances the phase both tables count in, so a static phase and a moving one can be compared. */
++  static void SetPhase(u32 phase);
++  [[nodiscard]] static u32 Phase();
++
++  static void CopyInto(SourceCensusTable& out);
++  static void CopyInto(ComparisonTable& out);
++
+   /** The address of the table. Equal on both sides exactly when there is one of them. */
+   [[nodiscard]] static const void* InstanceTag();
+ 
+--- a/src/base/source_claim.cpp
++++ b/src/base/source_claim.cpp
+@@ -17,6 +17,14 @@
+ 
+ std::mutex g_lock;
+ SourceClaimTable g_claims;
++/**
++ * Two more tables, and they are separate on purpose (D-025, J4-22 point A). One table served both
++ * sides in the trial of 2026-12-06 and the consumer exhausted it before the producer could publish.
++ * The census belongs to the probe, the tally to the command processor, and neither has a function
++ * that allocates in the other.
++ */
++SourceCensusTable g_census;
++ComparisonTable g_comparisons;
+ 
+ }  // namespace
+ 
+@@ -25,8 +33,8 @@
+   g_claims.Publish(claim);
+ }
+ 
+-ClaimMatch SourceClaims::Compare(u32 base_index, u32 registers, const RunPrint& print,
+-                                 u32 words) {
++CompareResult SourceClaims::Compare(u32 base_index, u32 registers, const RunPrint& print,
++                                    u32 words) {
+   const std::lock_guard<std::mutex> held(g_lock);
+   return g_claims.Compare(base_index, registers, print, words);
+ }
+@@ -41,6 +49,41 @@
+   out = g_claims;
+ }
+ 
++void SourceClaims::NoteRead(u32 base_index, u32 registers, u32 source_address, bool clipped,
++                            bool virtually_readable, const WordCensus& before,
++                            const WordCensus& after, bool changed) {
++  const std::lock_guard<std::mutex> held(g_lock);
++  g_census.NoteRead(base_index, registers, source_address, clipped, virtually_readable, before,
++                    after, changed);
++}
++
++void SourceClaims::NoteComparison(u32 base_index, u32 registers, ClaimMatch what,
++                                  bool discriminating) {
++  const std::lock_guard<std::mutex> held(g_lock);
++  g_comparisons.Note(base_index, registers, what, discriminating);
++}
++
++void SourceClaims::SetPhase(u32 phase) {
++  const std::lock_guard<std::mutex> held(g_lock);
++  g_census.SetPhase(phase);
++  g_comparisons.SetPhase(phase);
++}
++
++u32 SourceClaims::Phase() {
++  const std::lock_guard<std::mutex> held(g_lock);
++  return g_census.phase();
++}
++
++void SourceClaims::CopyInto(SourceCensusTable& out) {
++  const std::lock_guard<std::mutex> held(g_lock);
++  out = g_census;
++}
++
++void SourceClaims::CopyInto(ComparisonTable& out) {
++  const std::lock_guard<std::mutex> held(g_lock);
++  out = g_comparisons;
++}
++
+ const void* SourceClaims::InstanceTag() {
+   return static_cast<const void*>(&g_claims);
+ }
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -31,6 +31,7 @@
+ #include "gpu/xenos/constant_watch.h"
+ #include <rex/gpu/emitter_journal.h>
+ #include <rex/gpu/source_claim.h>
++#include <rex/gpu/source_census.h>
+ #include "gpu/xenos/xenos_graphics_driver_base.h"
+ #include "gpu/xenos/physical_memory.h"
+ #include <rex/xenos/texture.h>
+@@ -793,26 +794,24 @@
+         "source claims: of the matches, {} are on a run holding more than one distinct value and "
+         "discriminate between buffers; {} are on a uniform run and show agreement of content only",
+         claims.matched_discriminating(), claims.matched_uniform());
+-    // The fifth check: a payload consumed before its shape had any claim is not a payload from
+-    // somewhere else, and must not be read as one.
+-    REXGPU_INFO(
+-        "source claims: {} payloads were compared before their shape had any claim, and {} when "
+-        "the shape table was already full -- neither is evidence against a source",
+-        claims.compared_before_any_claim(), claims.compared_without_a_slot());
++    // The fifth check -- a payload consumed before its shape had any claim is not a payload from
++    // somewhere else -- is now counted in the consumer's own table, which the lines below report
++    // per shape and per phase. The lookup no longer opens a shape here, because that is what made
++    // the trial of 2026-12-06 unusable.
+     for (u32 slot = 0; slot < claims.shapes(); ++slot) {
+       const rex::gpu::SourceClaimTable::Shape& shape = claims.shape(slot);
+       const bool base_is_a_constant = rex::gpu::InFloatConstantBlock(shape.base_index);
+       REXGPU_INFO(
+           "source claim: base {:04x}{}, {} registers: {} distinct runs of words read from +{:#010x}"
+-          "{}, {} published, {} matched, {} mismatched, {} compared before any claim, {} runs past "
+-          "the bound; readable through the virtual path: {}",
++          "{}, {} published, {} matched, {} mismatched, {} runs past the bound; readable through "
++          "the virtual path: {}",
+           shape.base_index,
+           base_is_a_constant
+               ? std::format(" = c{}", rex::gpu::ConstantOfRegister(shape.base_index))
+               : std::string(" below the block"),
+           shape.registers, shape.known_count, shape.first_source_address,
+           shape.any_clipped ? " (some reads clipped at the end of physical memory)" : "",
+-          shape.published, shape.matched, shape.mismatched, shape.compared_with_no_claims,
++          shape.published, shape.matched, shape.mismatched,
+           shape.fingerprints_past_the_bound, shape.any_virtually_readable
+               ? (shape.any_not_virtually_readable ? "sometimes" : "yes")
+               : "no");
+@@ -837,6 +836,65 @@
+       }
+     }
+   }
++  // The two tables, reported apart (D-025, J4-22 point A). The census belongs to the probe and
++  // survives whatever the join does; the tally belongs to this side. A saturation of one says
++  // nothing about the other, which is the whole point of their being separate.
++  {
++    static rex::gpu::SourceCensusTable census;
++    static rex::gpu::ComparisonTable tally;
++    rex::gpu::SourceClaims::CopyInto(census);
++    rex::gpu::SourceClaims::CopyInto(tally);
++    const rex::gpu::WordCensus whole = census.total_before();
++    REXGPU_INFO(
++        "source census (the producer's own table, {} of {} shapes, {} past the bound): {} reads, "
++        "{} words -- {} canonical quiet NaN, {} other NaN, {} infinities, {} finite, {} zero",
++        census.shapes(), rex::gpu::SourceCensusTable::kShapes, census.shapes_past_the_bound(),
++        census.reads(), whole.words, whole.canonical_nan, whole.other_nan, whole.infinity,
++        whole.finite, whole.zero);
++    REXGPU_INFO(
++        "comparison tally (the consumer's own table, {} of {} shapes, {} past the bound): {} "
++        "compared, {} matched a run of several values, {} matched a uniform run, {} mismatched, "
++        "{} without a claim",
++        tally.shapes(), rex::gpu::ComparisonTable::kShapes, tally.shapes_past_the_bound(),
++        tally.compared(), tally.matched_discriminating(), tally.matched_uniform(),
++        tally.mismatched(), tally.no_claim());
++    // Per phase, which is what the owner's question turns on: does the contamination follow what
++    // the animation engine is doing? A phase with few reads of its own compares with nothing.
++    for (u32 phase = 0; phase < rex::gpu::SourceCensusTable::kPhases; ++phase) {
++      const rex::gpu::SourceCensusTable::Phase& read = census.phase_totals(phase);
++      const rex::gpu::ComparisonTable::Phase& done = tally.phase_totals(phase);
++      if (read.reads == 0 && done.compared == 0) {
++        continue;
++      }
++      REXGPU_INFO(
++          "phase {}: {} source reads of {} words -- {} canonical quiet NaN, {} other NaN, {} "
++          "infinities, {} finite, {} zero; {} payloads compared, {} matched several values, {} "
++          "matched a uniform run, {} mismatched, {} without a claim",
++          phase, read.reads, read.before.words, read.before.canonical_nan, read.before.other_nan,
++          read.before.infinity, read.before.finite, read.before.zero, done.compared,
++          done.matched_discriminating, done.matched_uniform, done.mismatched, done.no_claim);
++    }
++    for (u32 slot = 0; slot < census.shapes(); ++slot) {
++      const rex::gpu::SourceCensusTable::Shape& shape = census.shape(slot);
++      if (shape.reads == 0) {
++        continue;
++      }
++      const bool base_is_a_constant = rex::gpu::InFloatConstantBlock(shape.base_index);
++      REXGPU_INFO(
++          "source census: base {:04x}{}, {} registers: {} reads from +{:#010x}, {} words -- {} "
++          "canonical quiet NaN, {} other NaN, {} infinities, {} finite, {} zero; {} reads changed "
++          "by the call, {} clipped; readable through the virtual path {} of {} reads; only "
++          "numbers: {}",
++          shape.base_index,
++          base_is_a_constant
++              ? std::format(" = c{}", rex::gpu::ConstantOfRegister(shape.base_index))
++              : std::string(" below the block"),
++          shape.registers, shape.reads, shape.first_source_address, shape.before.words,
++          shape.before.canonical_nan, shape.before.other_nan, shape.before.infinity,
++          shape.before.finite, shape.before.zero, shape.reads_that_changed, shape.reads_clipped,
++          shape.reads_virtually_readable, shape.reads, shape.only_numbers() ? "yes" : "no");
++    }
++  }
+   const rex::gpu::ConstantLoadWatch& watch = ConstantWatch();
+   REXGPU_INFO(
+       "constants c64-c191 in the memory they come from: {} writes, {} dwords, {} NaN, {} "
+@@ -1439,8 +1497,12 @@
+   }
+   Emitters().AddNaN(emitter_slot, nan_in_this_packet);
+   if (touches_constants) {
+-    ClaimOutcomes().Note(rex::gpu::SourceClaims::Compare(
+-        base_index, count, rex::gpu::PrintOf(payload), payload.words()));
++    // The lookup opens nothing in the producer's tables; the outcome is counted in the consumer's
++    // own tally (D-025, J4-22 point A).
++    const rex::gpu::CompareResult found = rex::gpu::SourceClaims::Compare(
++        base_index, count, rex::gpu::PrintOf(payload), payload.words());
++    ClaimOutcomes().Note(found.match);
++    rex::gpu::SourceClaims::NoteComparison(base_index, count, found.match, found.discriminating);
+   }
+   if (touches_constants) {
+     // Reported from here as well: the range path reports on its own, but a scene fed only by these
+--- a/tests/unit/gpu/physical_read_test.cpp
++++ b/tests/unit/gpu/physical_read_test.cpp
+@@ -276,8 +276,8 @@
+   const RunPrint before = FingerprintOf({kQuietNaN, kQuietNaN, kOne});
+   const RunPrint after = FingerprintOf({kOne, kOne, kOne});
+   table.Publish(Claim(0x4100, 3, 3, before, after));
+-  CHECK(table.Compare(0x4100, 3, before, 3) == ClaimMatch::kBefore);
+-  CHECK(table.Compare(0x4100, 3, after, 3) == ClaimMatch::kAfter);
++  CHECK(table.Compare(0x4100, 3, before, 3).match == ClaimMatch::kBefore);
++  CHECK(table.Compare(0x4100, 3, after, 3).match == ClaimMatch::kAfter);
+   CHECK(table.matched() == 2U);
+ }
+ 
+@@ -285,14 +285,14 @@
+   SourceClaimTable table;
+   const RunPrint same = FingerprintOf({kQuietNaN, kQuietNaN});
+   table.Publish(Claim(0x4100, 2, 2, same, same));
+-  CHECK(table.Compare(0x4100, 2, same, 2) == ClaimMatch::kBoth);
++  CHECK(table.Compare(0x4100, 2, same, 2).match == ClaimMatch::kBoth);
+ }
+ 
+ REX_TEST_CASE("a payload with no claim for its shape is not a mismatch", "[gpu]") {
+   SourceClaimTable table;
+   table.Publish(Claim(0x4100, 3, 3, Made(111, 3), Made(222, 3)));
+   // A different shape entirely: nothing was published, so nothing is claimed either way.
+-  CHECK(table.Compare(0x4130, 560, Made(111, 560), 560) == ClaimMatch::kNoClaim);
++  CHECK(table.Compare(0x4130, 560, Made(111, 560), 560).match == ClaimMatch::kNoClaim);
+   CHECK(table.no_claim() == 1U);
+   CHECK(table.mismatched() == 0U);
+ }
+@@ -300,7 +300,7 @@
+ REX_TEST_CASE("a claim that exists and does not match is a mismatch, not a near miss", "[gpu]") {
+   SourceClaimTable table;
+   table.Publish(Claim(0x4100, 3, 3, Made(111, 3), Made(222, 3)));
+-  CHECK(table.Compare(0x4100, 3, Made(333, 3), 3) == ClaimMatch::kMismatch);
++  CHECK(table.Compare(0x4100, 3, Made(333, 3), 3).match == ClaimMatch::kMismatch);
+   CHECK(table.mismatched() == 1U);
+   CHECK(table.matched() == 0U);
+ }
+@@ -311,10 +311,10 @@
+   // The source read was clipped to two words although the packet declares sixteen.
+   table.Publish(Claim(0x4100, 16, 2, over_two, over_two));
+   // A payload hashed over sixteen words cannot be compared with it.
+-  CHECK(table.Compare(0x4100, 16, over_two, 16) == ClaimMatch::kMismatch);
++  CHECK(table.Compare(0x4100, 16, over_two, 16).match == ClaimMatch::kMismatch);
+   // Hashed over the two the claim covers, it matches, and the caller is told how many to use.
+   CHECK(table.words_needed(0x4100, 16) == 2U);
+-  CHECK(table.Compare(0x4100, 16, over_two, 2) == ClaimMatch::kBoth);
++  CHECK(table.Compare(0x4100, 16, over_two, 2).match == ClaimMatch::kBoth);
+ }
+ 
+ REX_TEST_CASE("a payload matches whenever the probe ever read those words, not only recently",
+@@ -328,8 +328,8 @@
+   for (u32 i = 0; i < 5000; ++i) {
+     table.Publish(Claim(0x4100, 2, 2, later, later));
+   }
+-  CHECK(table.Compare(0x4100, 2, first, 2) == ClaimMatch::kBoth);
+-  CHECK(table.Compare(0x4100, 2, later, 2) == ClaimMatch::kBoth);
++  CHECK(table.Compare(0x4100, 2, first, 2).match == ClaimMatch::kBoth);
++  CHECK(table.Compare(0x4100, 2, later, 2).match == ClaimMatch::kBoth);
+   // Publishing the same words again is counted, not duplicated.
+   CHECK(table.shape(0).known_count == 2U);
+   CHECK(table.published() == 5001U);
+@@ -345,7 +345,7 @@
+   table.Publish(Claim(0x4100, 2, 2, Made(9999, 2), Made(9999, 2)));
+   CHECK(table.shape(0).fingerprints_past_the_bound == 1U);
+   // And the one past the bound is honestly a mismatch rather than a silent pass.
+-  CHECK(table.Compare(0x4100, 2, Made(9999, 2), 2) == ClaimMatch::kMismatch);
++  CHECK(table.Compare(0x4100, 2, Made(9999, 2), 2).match == ClaimMatch::kMismatch);
+ }
+ 
+ REX_TEST_CASE("a source the call rewrote is remembered in both states", "[gpu]") {
+@@ -354,8 +354,8 @@
+   const RunPrint after = FingerprintOf({kOne, kOne});
+   table.Publish(Claim(0x4100, 2, 2, before, after));
+   CHECK(table.shape(0).known_count == 2U);
+-  CHECK(table.Compare(0x4100, 2, before, 2) == ClaimMatch::kBefore);
+-  CHECK(table.Compare(0x4100, 2, after, 2) == ClaimMatch::kAfter);
++  CHECK(table.Compare(0x4100, 2, before, 2).match == ClaimMatch::kBefore);
++  CHECK(table.Compare(0x4100, 2, after, 2).match == ClaimMatch::kAfter);
+ }
+ 
+ REX_TEST_CASE("the virtual readability of the source is recorded on both sides of the question",
+@@ -401,8 +401,8 @@
+ REX_TEST_CASE("the same base with a different count is a different shape", "[gpu]") {
+   SourceClaimTable table;
+   table.Publish(Claim(0x4100, 4, 4, Made(111, 4), Made(111, 4)));
+-  CHECK(table.Compare(0x4100, 8, Made(111, 4), 4) == ClaimMatch::kNoClaim);
+-  CHECK(table.Compare(0x4100, 4, Made(111, 4), 4) == ClaimMatch::kBoth);
++  CHECK(table.Compare(0x4100, 8, Made(111, 4), 4).match == ClaimMatch::kNoClaim);
++  CHECK(table.Compare(0x4100, 4, Made(111, 4), 4).match == ClaimMatch::kBoth);
+ }
+ 
+ // ---------------------------------------------------------------------------------------------
+@@ -454,9 +454,11 @@
+   claim.census_after = claim.census_before;
+   table.Publish(claim);
+ 
+-  CHECK(table.Compare(0x4100, 4, uniform, 4) == ClaimMatch::kBoth);
++  const rex::gpu::CompareResult found = table.Compare(0x4100, 4, uniform, 4);
++  CHECK(found.match == ClaimMatch::kBoth);
+   // Four copies of one value have this fingerprint wherever they are read, so the match
+-  // discriminates nothing and the table must say so.
++  // discriminates nothing, and the result says so to its caller as well as the table.
++  CHECK_FALSE(found.discriminating);
+   CHECK(table.matched_uniform() == 1U);
+   CHECK(table.matched_discriminating() == 0U);
+   CHECK_FALSE(table.shape(0).known[0].discriminating());
+@@ -470,7 +472,9 @@
+   claim.census_after = claim.census_before;
+   table.Publish(claim);
+ 
+-  CHECK(table.Compare(0x4100, 4, varied, 4) == ClaimMatch::kBoth);
++  const rex::gpu::CompareResult found = table.Compare(0x4100, 4, varied, 4);
++  CHECK(found.match == ClaimMatch::kBoth);
++  CHECK(found.discriminating);
+   CHECK(table.matched_discriminating() == 1U);
+   CHECK(table.matched_uniform() == 0U);
+   CHECK(table.shape(0).known[0].discriminating());
+@@ -480,21 +484,22 @@
+               "[gpu]") {
+   SourceClaimTable table;
+   // The GPU consumes two packets of this shape before the probe has published anything.
+-  CHECK(table.Compare(0x4130, 560, Made(111, 560), 560) == ClaimMatch::kNoClaim);
+-  CHECK(table.Compare(0x4130, 560, Made(222, 560), 560) == ClaimMatch::kNoClaim);
++  CHECK(table.Compare(0x4130, 560, Made(111, 560), 560).match == ClaimMatch::kNoClaim);
++  CHECK(table.Compare(0x4130, 560, Made(222, 560), 560).match == ClaimMatch::kNoClaim);
+   // The shape exists now, with no claims and two comparisons recorded against it.
+-  REQUIRE(table.shapes() == 1U);
+-  CHECK(table.shape(0).base_index == 0x4130U);
+-  CHECK(table.shape(0).known_count == 0U);
+-  CHECK(table.shape(0).compared_with_no_claims == 2U);
+-  CHECK(table.compared_before_any_claim() == 2U);
++  // The lookup opens nothing now, so the shape does not exist until the producer publishes. The
++  // counting this case was written for moved to ComparisonTable, which the consumer owns, and
++  // tests/unit/gpu/source_census_load_test.cpp covers it there -- because the version that opened
++  // the shape here is exactly what made the trial of 2026-12-06 unusable.
++  CHECK(table.shapes() == 0U);
++  CHECK(table.no_claim() == 2U);
+   CHECK(table.mismatched() == 0U);  // not a mismatch: nothing was claimed to mismatch
+ 
+-  // A claim arriving later does not erase the record of what preceded it.
++  // A claim arriving later is found, and the two earlier comparisons are not retrospectively
++  // turned into mismatches.
+   table.Publish(Claim(0x4130, 560, 560, Made(111, 560), Made(111, 560)));
+-  CHECK(table.compared_before_any_claim() == 2U);
+-  CHECK(table.Compare(0x4130, 560, Made(111, 560), 560) == ClaimMatch::kBoth);
+-  CHECK(table.shape(0).compared_with_no_claims == 2U);
++  CHECK(table.Compare(0x4130, 560, Made(111, 560), 560).match == ClaimMatch::kBoth);
++  CHECK(table.mismatched() == 0U);
+ }
+ 
+ REX_TEST_CASE("a comparison made when the shape table is full is counted apart", "[gpu]") {
+@@ -503,10 +508,9 @@
+     table.Publish(Claim(0x4000 + i, 4, 4, Made(i + 1, 4), Made(i + 1, 4)));
+   }
+   CHECK(table.shapes() == SourceClaimTable::kShapes);
+-  // No slot can be opened for this one, so the comparison is not evidence about anything.
+-  CHECK(table.Compare(0x5000, 4, Made(777, 4), 4) == ClaimMatch::kNoClaim);
+-  CHECK(table.compared_without_a_slot() == 1U);
+-  CHECK(table.compared_before_any_claim() == 0U);
++  // Nothing was published for this shape, so the lookup finds nothing and claims nothing.
++  CHECK(table.Compare(0x5000, 4, Made(777, 4), 4).match == ClaimMatch::kNoClaim);
++  CHECK(table.no_claim() == 1U);
+ }
+ 
+ REX_TEST_CASE("both saturations are reportable as totals", "[gpu]") {
+@@ -535,26 +539,26 @@
+   table.Publish(claim);
+ 
+   // The genuine run matches.
+-  CHECK(table.Compare(0x4100, 3, real, 3) == ClaimMatch::kBoth);
++  CHECK(table.Compare(0x4100, 3, real, 3).match == ClaimMatch::kBoth);
+ 
+   // Now the case a single hash could not survive: a different run whose first hash happens to
+   // equal the real one. Four other quantities disagree, so it is a mismatch.
+   RunPrint forged = real;
+   forged.second ^= 1ULL;
+   CHECK_FALSE(forged == real);
+-  CHECK(table.Compare(0x4100, 3, forged, 3) == ClaimMatch::kMismatch);
++  CHECK(table.Compare(0x4100, 3, forged, 3).match == ClaimMatch::kMismatch);
+ 
+   RunPrint wrong_first = real;
+   wrong_first.first_word ^= 1U;
+-  CHECK(table.Compare(0x4100, 3, wrong_first, 3) == ClaimMatch::kMismatch);
++  CHECK(table.Compare(0x4100, 3, wrong_first, 3).match == ClaimMatch::kMismatch);
+ 
+   RunPrint wrong_last = real;
+   wrong_last.last_word ^= 1U;
+-  CHECK(table.Compare(0x4100, 3, wrong_last, 3) == ClaimMatch::kMismatch);
++  CHECK(table.Compare(0x4100, 3, wrong_last, 3).match == ClaimMatch::kMismatch);
+ 
+   RunPrint wrong_count = real;
+   wrong_count.words = 2;
+-  CHECK(table.Compare(0x4100, 3, wrong_count, 2) == ClaimMatch::kMismatch);
++  CHECK(table.Compare(0x4100, 3, wrong_count, 2).match == ClaimMatch::kMismatch);
+ }
+ 
+ REX_TEST_CASE("the two hashes of a run do not move together", "[gpu]") {
+--- a/tests/unit/gpu/source_census_load_test.cpp
++++ b/tests/unit/gpu/source_census_load_test.cpp
+@@ -0,0 +1,289 @@
++/**
++ * @file        tests/unit/gpu/source_census_load_test.cpp
++ *
++ * @brief       The tables under the load the trial of 2026-12-06 actually measured.
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#include "rex_test.h"
++
++#include <atomic>
++#include <chrono>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#include <rex/types.h>
++
++#include <rex/gpu/source_census.h>
++
++/**
++ * The trial of 2026-12-06 produced nothing usable because one table served the probe and the
++ * command processor at once: ten million comparisons against three million publications, and the
++ * consumer filled every slot before the producer could publish. Fifty-eight of sixty-four shapes
++ * held no run at all.
++ *
++ * The suite had not caught it because every earlier case used a handful of entries. These cases run
++ * the volumes the trial measured:
++ *
++ *   10 457 843 comparisons  -> 10 000 000 here
++ *    3 109 228 publications ->  3 000 000 here
++ *   comparisons arriving before the first publication
++ *   a wide spread of shapes, repeated and distinct fingerprints, clean and contaminated words
++ *   both sides running at once on their own threads
++ *
++ * The load is heavy for a suite -- a few seconds -- and that is the price of a case that can fail
++ * for the reason the trial failed.
++ */
++using rex::gpu::AddCensus;
++using rex::gpu::ClaimMatch;
++using rex::gpu::ComparisonTable;
++using rex::gpu::SourceCensusTable;
++using rex::gpu::WordCensus;
++
++namespace {
++
++constexpr u64 kComparisons = 10'000'000;
++constexpr u64 kPublications = 3'000'000;
++/** More distinct shapes than the consumer's table can hold, so the bound is actually exercised. */
++constexpr u32 kConsumerShapes = 700;
++/** Fewer than the producer's table holds, as the descriptor table's kinds are few. */
++constexpr u32 kProducerShapes = 40;
++
++WordCensus Clean(u64 words) {
++  WordCensus census{};
++  census.words = words;
++  census.finite = words;
++  census.distinct_values = 4;
++  census.first_value = 0x3F800000U;
++  return census;
++}
++
++WordCensus Contaminated(u64 words) {
++  WordCensus census{};
++  census.words = words;
++  census.canonical_nan = words;
++  census.distinct_values = 1;
++  census.first_value = 0x7FC00000U;
++  census.any_non_finite = true;
++  return census;
++}
++
++/** A deterministic generator, so a failure repeats. */
++struct Lcg {
++  u64 state = 0x9E3779B97F4A7C15ULL;
++  u32 next() {
++    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
++    return static_cast<u32>(state >> 33);
++  }
++};
++
++}  // namespace
++
++REX_TEST_CASE("the consumer cannot exhaust the capacity reserved for the producer", "[gpu][load]") {
++  SourceCensusTable census;
++  ComparisonTable tally;
++
++  // The consumer runs first and alone, as it did in the trial: ten million comparisons over seven
++  // hundred distinct shapes, before the producer has published a single thing.
++  Lcg rng;
++  for (u64 i = 0; i < kComparisons; ++i) {
++    const u32 shape = rng.next() % kConsumerShapes;
++    tally.Note(0x4000 + shape, 16 + (shape % 64) * 16, ClaimMatch::kNoClaim, false);
++  }
++  CHECK(tally.compared() == kComparisons);
++  CHECK(tally.no_claim() == kComparisons);
++  // Its own table is saturated, which is honest and expected: seven hundred shapes into five
++  // hundred and twelve slots.
++  CHECK(tally.shapes() == ComparisonTable::kShapes);
++  CHECK(tally.shapes_past_the_bound() > 0);
++
++  // And the producer's table is **untouched**. This is the property the trial lacked.
++  CHECK(census.shapes() == 0U);
++  CHECK(census.reads() == 0U);
++  CHECK(census.shapes_past_the_bound() == 0U);
++
++  // The producer now publishes, and every one of its shapes gets a slot.
++  for (u32 shape = 0; shape < kProducerShapes; ++shape) {
++    census.NoteRead(0x4000 + shape * 4, 16 + shape * 4, 0xC0001000U + shape * 0x100, false, false,
++                    Clean(16), Clean(16), false);
++  }
++  CHECK(census.shapes() == kProducerShapes);
++  CHECK(census.shapes_past_the_bound() == 0U);
++  CHECK(census.reads() == kProducerShapes);
++}
++
++REX_TEST_CASE("the census accumulates over three million reads and keeps its own counts",
++              "[gpu][load]") {
++  SourceCensusTable census;
++  Lcg rng;
++  u64 clean_reads = 0;
++  u64 dirty_reads = 0;
++  for (u64 i = 0; i < kPublications; ++i) {
++    const u32 shape = rng.next() % kProducerShapes;
++    const bool dirty = (rng.next() & 7U) == 0U;  // one read in eight is contaminated
++    if (dirty) {
++      ++dirty_reads;
++      census.NoteRead(0x4100 + shape * 4, 16 + shape * 16, 0xC0002000U, false, false,
++                      Contaminated(16), Contaminated(16), false);
++    } else {
++      ++clean_reads;
++      census.NoteRead(0x4100 + shape * 4, 16 + shape * 16, 0xC0002000U, false, false, Clean(16),
++                      Clean(16), false);
++    }
++  }
++  CHECK(census.reads() == kPublications);
++  CHECK(census.shapes() == kProducerShapes);
++  CHECK(census.shapes_past_the_bound() == 0U);
++  const WordCensus whole = census.total_before();
++  CHECK(whole.words == kPublications * 16);
++  CHECK(whole.canonical_nan == dirty_reads * 16);
++  CHECK(whole.finite == clean_reads * 16);
++  CHECK(whole.other_nan == 0U);
++  CHECK(whole.infinity == 0U);
++  // The measurement that matters survives on its own: it needed no fingerprint and no join.
++  CHECK(whole.canonical_nan > 0U);
++}
++
++REX_TEST_CASE("a static phase and a moving one are told apart", "[gpu][load]") {
++  SourceCensusTable census;
++  ComparisonTable tally;
++  // Phase 1: a hundred thousand reads of clean words, as a scene where nothing moves might give.
++  census.SetPhase(1);
++  tally.SetPhase(1);
++  for (u64 i = 0; i < 100'000; ++i) {
++    census.NoteRead(0x4100, 432, 0xC0003000U, false, false, Clean(16), Clean(16), false);
++    tally.Note(0x4100, 432, ClaimMatch::kNoClaim, false);
++  }
++  // Phase 2: the same count, contaminated.
++  census.SetPhase(2);
++  tally.SetPhase(2);
++  for (u64 i = 0; i < 100'000; ++i) {
++    census.NoteRead(0x4100, 432, 0xC0003000U, false, false, Contaminated(16), Contaminated(16),
++                    false);
++    tally.Note(0x4100, 432, ClaimMatch::kMismatch, false);
++  }
++  CHECK(census.phase_totals(1).reads == 100'000U);
++  CHECK(census.phase_totals(2).reads == 100'000U);
++  CHECK(census.phase_totals(1).before.canonical_nan == 0U);
++  CHECK(census.phase_totals(2).before.canonical_nan == 100'000U * 16U);
++  CHECK(census.phase_totals(1).before.finite == 100'000U * 16U);
++  CHECK(census.phase_totals(2).before.finite == 0U);
++  CHECK(tally.phase_totals(1).no_claim == 100'000U);
++  CHECK(tally.phase_totals(2).mismatched == 100'000U);
++  // Phase 0 saw nothing, and says so rather than borrowing from its neighbours.
++  CHECK(census.phase_totals(0).reads == 0U);
++  // A phase out of range is clamped rather than writing past the end.
++  census.SetPhase(99);
++  CHECK(census.phase() == SourceCensusTable::kPhases - 1);
++}
++
++REX_TEST_CASE("both sides running at once keep their own counts", "[gpu][load]") {
++  // The real arrangement: the probe publishes on the title's thread while the command processor
++  // compares on its own, through one lock, as the singleton does.
++  std::mutex lock;
++  SourceCensusTable census;
++  ComparisonTable tally;
++  constexpr u64 kEach = 400'000;
++  std::atomic<bool> go{false};
++
++  std::thread producer([&] {
++    while (!go.load(std::memory_order_acquire)) {
++    }
++    Lcg rng;
++    for (u64 i = 0; i < kEach; ++i) {
++      const u32 shape = rng.next() % kProducerShapes;
++      const std::lock_guard<std::mutex> held(lock);
++      census.NoteRead(0x4100 + shape * 4, 16, 0xC0004000U, false, false, Clean(16), Clean(16),
++                      false);
++    }
++  });
++  std::thread consumer([&] {
++    while (!go.load(std::memory_order_acquire)) {
++    }
++    Lcg rng{0x1234567890ABCDEFULL};
++    for (u64 i = 0; i < kEach; ++i) {
++      const u32 shape = rng.next() % kConsumerShapes;
++      const std::lock_guard<std::mutex> held(lock);
++      tally.Note(0x4000 + shape, 16, ClaimMatch::kNoClaim, false);
++    }
++  });
++  go.store(true, std::memory_order_release);
++  producer.join();
++  consumer.join();
++
++  CHECK(census.reads() == kEach);
++  CHECK(tally.compared() == kEach);
++  CHECK(census.shapes() == kProducerShapes);
++  CHECK(census.shapes_past_the_bound() == 0U);
++  CHECK(census.total_before().words == kEach * 16);
++}
++
++REX_TEST_CASE("the cost of the tables is bounded and measured", "[gpu][load]") {
++  // Memory: fixed arrays, so the figure is exact and not a guess.
++  constexpr size_t census_bytes = sizeof(SourceCensusTable);
++  constexpr size_t tally_bytes = sizeof(ComparisonTable);
++  CHECK(census_bytes < 256u * 1024u);
++  CHECK(tally_bytes < 256u * 1024u);
++
++  // Time: a million of each, which at the trial's rates is about twenty seconds of play.
++  SourceCensusTable census;
++  ComparisonTable tally;
++  const auto start = std::chrono::steady_clock::now();
++  Lcg rng;
++  for (u64 i = 0; i < 1'000'000; ++i) {
++    census.NoteRead(0x4100 + (rng.next() % kProducerShapes) * 4, 16, 0xC0005000U, false, false,
++                    Clean(16), Clean(16), false);
++    tally.Note(0x4000 + (rng.next() % 256), 16, ClaimMatch::kNoClaim, false);
++  }
++  const double seconds =
++      std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++  // Generous: the point is that it is bounded, not that it is fast on any particular machine.
++  CHECK(seconds < 30.0);
++  CHECK(census.reads() == 1'000'000U);
++  CHECK(tally.compared() == 1'000'000U);
++}
++
++/**
++ * The separation is a property of the types, not of anyone's discipline. These are compile time
++ * checks: if a door for the consumer were ever added to the producer's table, the suite would stop
++ * building rather than start failing a run later.
++ *
++ * Checked by hand against the defect of 2026-12-06: reintroducing a `ConsumerOpensAShape` on the
++ * census let ten million comparisons fill its 256 slots and push 6 342 093 shapes past the bound,
++ * and with the real header the same programme does not compile.
++ */
++namespace {
++
++template <typename T>
++concept ConsumerCanOpenAShape = requires(T table) {
++  table.Note(0x4100U, 432U, ClaimMatch::kNoClaim, false);
++};
++
++template <typename T>
++concept ProducerCanRecordARead = requires(T table, WordCensus census) {
++  table.NoteRead(0x4100U, 432U, 0xC0001000U, false, false, census, census, false);
++};
++
++static_assert(!ConsumerCanOpenAShape<SourceCensusTable>,
++              "the consumer must have no way to allocate in the producer's census");
++static_assert(!ProducerCanRecordARead<ComparisonTable>,
++              "the producer must have no way to allocate in the consumer's tally");
++static_assert(ProducerCanRecordARead<SourceCensusTable>, "the producer writes its own census");
++static_assert(ConsumerCanOpenAShape<ComparisonTable>, "the consumer writes its own tally");
++
++}  // namespace
++
++REX_TEST_CASE("the two tables are separate by their types, and the capacities are the measured ones",
++              "[gpu][load]") {
++  // The static_asserts above carry the separation. This case is what a reader sees in the report.
++  CHECK(SourceCensusTable::kShapes == 256U);
++  CHECK(ComparisonTable::kShapes == 512U);
++  CHECK(SourceCensusTable::kPhases == ComparisonTable::kPhases);
++  // Fixed storage, so the memory is exact rather than estimated.
++  CHECK(sizeof(SourceCensusTable) > 0U);
++  CHECK(sizeof(ComparisonTable) > 0U);
++}
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -40,6 +40,7 @@
+   gpu/descriptor_watch_test.cpp
+   gpu/emitter_join_test.cpp
+   gpu/physical_read_test.cpp
++  gpu/source_census_load_test.cpp
+   gpu/dxbc_operand_test.cpp
+   gpu/present_policy_test.cpp
+   gpu/vblank_pacing_test.cpp

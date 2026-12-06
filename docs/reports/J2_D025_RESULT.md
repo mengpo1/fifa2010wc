@@ -5835,3 +5835,121 @@ mesurés. Ce serait un résultat, et il faudra le dire tel quel.
 | représentativité et couverture | J4-19, contrôle 6 | **traité.** La couverture est passée à **tous** les appels, et `calls` contre `measured` reste rapporté |
 | collisions d'empreintes | J4-21, point A implicite | **traité.** Cinq quantités doivent concorder — le hachage, un second hachage sur une autre base, le compte de mots, le premier et le dernier mot. Test de rupture : en ne comparant que le hachage, quatre assertions tombent |
 | coût des instruments | J4-19, contrôle 7 | **traité et mesuré.** 6,4 ms par seconde de la charge réelle, sur deux fils, 0,64 % |
+
+## 73. L'essai du 6 décembre, et le défaut d'instrument qui l'a rendu inexploitable
+
+Essai autorisé et exécuté le 2026-12-06, 09:19 à 09:25. Seize contrôles passés, aucun échec, 362 s
+sur les 600 autorisées, 120 s de match collectées après le signalement du coup d'envoi, aucun
+plantage, aucune ressource résiduelle.
+
+### 73.1 Ce que l'essai a établi, et qui tient
+
+Trois mesures, complètes et non saturées :
+
+| Mesure | Résultat |
+|---|---|
+| Couverture de la sonde | **5 045 535 appels, 5 045 535 mesurés** — 100 % |
+| Lectures hors mémoire physique | **0** |
+| Lectures tronquées en fin de mémoire | **0** |
+| Sources modifiées par l'appel | **0** — `sub_827399C0` ne réécrit pas sa source |
+| Sources lisibles par le chemin **virtuel** | **0 sur 3 106 531** |
+
+Ce dernier chiffre règle le §62 : **le chemin virtuel refuse la totalité des tampons sources, le
+chemin physique les lit tous.** L'instrument du mandat B était le bon et sa convention était juste.
+
+### 73.2 Le défaut, et il est de moi
+
+```
+64 shapes of 64,  320 696 shapes past the bound,  116 055 runs past the bound
+8 262 170 charges utiles comparées avant que leur forme ait une réclamation
+2 037 003 comparées alors que la table était pleine
+0 matched,  158 670 mismatched
+```
+
+**58 des 64 emplacements contenaient zéro suite de mots.** Seules 6 formes avaient une réclamation.
+
+La cause est ma correction du contrôle 5 de J4-19. J'avais fait en sorte que `Compare` **ouvre la
+forme à la demande**, pour qu'une charge utile consommée avant publication soit comptée contre sa
+forme plutôt que de disparaître dans un total global. Mais le processeur de commandes compare
+10 457 843 fois contre 3 109 228 publications de la sonde : il a rempli les 64 emplacements avant
+que la sonde puisse publier quoi que ce soit. `base 4100` — c64, la bande contaminée — a bien reçu
+des emplacements, **vides**.
+
+Ma correction d'un contrôle a détruit la capacité qu'un autre exigeait. Les deux mécanismes se
+disputaient la même table, et la suite ne l'avait pas vu parce que chaque cas antérieur employait
+une poignée d'entrées.
+
+### 73.3 Ce qui n'est donc pas conclu
+
+Rien sur les émetteurs. Rien sur les tampons de la bande c64–c223. Les 55 suites effectivement
+publiées sont intégralement propres — 0 NaN canonique, 0 autre NaN, 0 infini, 380 finis, 676 zéros —
+mais ce sont de petites formes d'environ dix-neuf mots, **pas** les formes contaminées. La troisième
+réserve du §72 s'applique telle quelle.
+
+### 73.4 La correction, et pourquoi elle ne peut pas se reproduire
+
+Trois tables, avec des stockages et des bornes séparés :
+
+| Table | Propriétaire | Capacité | Taille mesurée |
+|---|---|---|---|
+| `SourceCensusTable` | la sonde **seule** | 256 formes, 8 phases | 52 440 octets |
+| `SourceClaimTable` | la sonde **seule** | 64 formes, 24 empreintes | inchangée |
+| `ComparisonTable` | le processeur **seul** | 512 formes, 8 phases | 24 952 octets |
+
+Et `Compare` **n'ouvre plus rien** : il consulte. Le comptage pour lequel il ouvrait vit dans la
+table du consommateur, qui a sa propre borne.
+
+Le recensement **accumule sur chaque lecture** au lieu de retenir la première suite, donc il ne
+dépend plus ni de la conservation des empreintes ni de la réussite de la jointure. Une saturation
+des empreintes coûte la jointure et **rien** au recensement : c'est l'exigence du mandat A, qu'une
+saturation n'invalide que ce qui en dépend.
+
+**La garantie est tenue par le typage, pas par la discipline.** Deux `static_assert` vérifient qu'il
+n'existe aucune fonction par laquelle le consommateur pourrait allouer dans la table du producteur,
+ni l'inverse. Si quelqu'un ouvrait cette porte, la suite cesserait de **construire**.
+
+Test de rupture, dans sa forme la plus forte :
+
+| | Résultat |
+|---|---|
+| Défaut réintroduit (une porte rendue au consommateur) | table du producteur remplie à 256 formes, **6 342 093 au-delà** — propriété **BROKEN** |
+| En-tête réel | le même programme **ne compile pas** |
+
+### 73.5 Les six cas à charge réelle
+
+`tests/unit/gpu/source_census_load_test.cpp` fait tourner les volumes que l'essai a mesurés :
+**10 000 000 de comparaisons contre 3 000 000 de publications**, les comparaisons arrivant avant
+toute publication, 700 formes distinctes contre 512 emplacements, empreintes répétées et distinctes,
+données propres et contaminées, les deux côtés sur leurs propres fils à travers le verrou réel.
+
+Un de ces cas a trouvé une incohérence que je n'avais pas vue : les compteurs globaux n'étaient pas
+complets quand la table se saturait. Les totaux globaux et par phase sont maintenant mis à jour
+**d'abord et toujours**, et seule la ventilation par forme peut être incomplète — ce que
+`shapes_past_the_bound` dit.
+
+Et deux compteurs que `Compare` ne nourrissait plus ont été **supprimés** plutôt que laissés
+lisibles : un compteur qu'on peut lire sans qu'il soit alimenté est pire qu'absent.
+
+### 73.6 Les phases, et la question qu'elles tranchent
+
+Le mandat C demande de corréler l'activité du moteur d'animation à la contamination. Les deux tables
+comptent donc **par phase**, et la sonde suit un chiffre que le harnais écrit, relu à son tic d'une
+seconde.
+
+Quatre phases sont prévues, et la quatrième est celle qui décide :
+
+| Phase | Scène | Animation |
+|---|---|---|
+| 1 | menu principal | aucun joueur dessiné — référence |
+| 2 | match, joueur immobile | les vingt-et-un autres s'animent |
+| 3 | match, en sprint | animation maximale |
+| **4** | **match en pause** | **joueurs dessinés, animation arrêtée** |
+
+Un match automatique ne donnerait pas de phase statique : **même quand le porteur reste immobile,
+les vingt-et-un autres joueurs s'animent.** La pause, elle, arrête le moteur en laissant les joueurs
+à l'écran. Si la contamination cesse alors, elle suit l'animation ; si elle persiste, elle ne la suit
+pas. Reste à savoir si la pause du titre fige réellement les joueurs à l'écran, ce que seul le
+porteur peut dire.
+
+Et une phase sans assez de lectures ne se compare à rien : le rapport donne le nombre de lectures de
+chaque phase à côté de ses comptes.

@@ -265,6 +265,13 @@ llvmPackages_20.stdenv.mkDerivation {
     # output rather than re-implemented in a test; and the reservation join of 0047 and 0048 turned
     # off behind one constant, its code and its cases kept (D-025, J4-21 arbitrations A1 and A3).
     ../patches/rexglue-sdk/0052-emission-test-and-selective-disabling.patch
+    # 0053: the source census and the comparison tally become two tables with separate storage and
+    # separate bounds, and the lookup opens nothing -- so the consumer cannot exhaust the capacity
+    # reserved for the producer, which is what made the trial of 2026-12-06 unusable. The census
+    # accumulates over every read and survives any saturation of the fingerprints or failure of the
+    # join, and both tables count per phase so a static scene and a moving one can be compared
+    # (D-025, J4-22; the load cases run ten million comparisons against three million publications).
+    ../patches/rexglue-sdk/0053-separate-the-tables.patch
   ];
 
   nativeBuildInputs = [

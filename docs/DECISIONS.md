@@ -52,6 +52,7 @@
 | D-041 | Remontée vers le producteur : recherche générale des émetteurs suspendue, priorité à l'inspection physique des tampons sources de `sub_827399C0` | **Acceptée** (2026-12-05) après l'échec mesuré de la jointure du §65 |
 | D-042 | `vector_math = fast` crée des NaN que la console n'avait pas : constat mesuré, arbitrage de régénération réservé au porteur | **Constat** (2026-12-06), arbitrage **en attente** |
 | D-043 | Arbitrages de sortie du mode nuit : essai de mesure physique autorisé, journal des réservations désactivé sélectivement, régénération en mode exact reportée | **Acceptée** (2026-12-06) |
+| D-044 | Fiabilisation des mesures : tables du producteur et du consommateur séparées par le typage, recensement indépendant de la jointure, phases, et match automatique écarté au profit d'une phase de pause | **Acceptée** (2026-12-06) après l'essai inexploitable du §73 |
 
 ---
 
@@ -1652,3 +1653,39 @@ l'absence des joueurs n'est **pas** établie.
 Aucune régénération du code invité. Aucune correction spéculative. Le protocole comparatif du §71
 est un document : aucune génération n'est faite ni préparée, et l'autorisation sera demandée après
 les résultats de l'essai de mesure physique.
+
+## D-044 — Fiabilisation des mesures et phases
+
+**Décidée le 2026-12-06 par le porteur**, après l'essai du §73.
+
+### Ce qui la motive
+
+L'essai autorisé a réussi tous ses contrôles et n'a rien produit d'exploitable, et la cause était un
+défaut de mon instrument, pas une propriété du titre : une table servait la sonde et le processeur de
+commandes à la fois, et le consommateur — dix millions de comparaisons contre trois millions de
+publications — l'a remplie avant que le producteur publie. Cinquante-huit emplacements sur
+soixante-quatre étaient vides.
+
+### Ce qui est décidé et fait
+
+| | |
+|---|---|
+| Séparation | trois tables, stockages et bornes distincts ; `Compare` **n'ouvre plus rien** |
+| Garantie | tenue par le **typage** : deux `static_assert` vérifient qu'aucune fonction ne permet au consommateur d'allouer chez le producteur. Défaut réintroduit : 6 342 093 formes au-delà de la borne et propriété **BROKEN** ; en-tête réel : **ne compile pas** |
+| Indépendance | le recensement accumule sur chaque lecture et ne dépend ni des empreintes ni de la jointure ; une saturation n'invalide que ce qui en dépend |
+| Capacités | 256 formes pour le producteur, 512 pour le consommateur, tirées des volumes mesurés (52 440 et 24 952 octets, fixes) |
+| Validation | six cas à charge réelle — 10 000 000 de comparaisons, 3 000 000 de publications, accès concurrents, données propres et contaminées |
+| Phases | les deux tables comptent par phase, pour corréler l'activité du moteur d'animation à la contamination |
+
+### Le match automatique, écarté avec sa raison
+
+Il ne donnerait **pas** de phase statique : même quand le porteur reste immobile, les vingt-et-un
+autres joueurs s'animent. La **pause** du match arrête le moteur en laissant les joueurs à l'écran,
+et c'est elle qui tranche la question. Si le titre n'offre pas une pause qui les conserve à l'écran,
+la navigation manuelle est conservée et la phase 4 devient un ralenti de replay.
+
+### La stratégie du porteur
+
+Le prochain essai est **la dernière tentative de cette approche instrumentale**. Si les mesures
+demeurent inexploitées, l'autorisation à soumettre en priorité est celle de l'essai comparatif en
+mode exact du §71. Les corrections d'instruments ne sont pas à multiplier indéfiniment.
