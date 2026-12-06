@@ -272,6 +272,12 @@ llvmPackages_20.stdenv.mkDerivation {
     # join, and both tables count per phase so a static scene and a moving one can be compared
     # (D-025, J4-22; the load cases run ten million comparisons against three million publications).
     ../patches/rexglue-sdk/0053-separate-the-tables.patch
+    # 0054: a phase separates new writes, reuse of the previous values and the rate, because words
+    # that are still not numbers during a pause show only that nobody overwrote them. Each phase
+    # carries its reads, the share of them that returned the same run as that shape's previous read,
+    # and the span of host ticks it covered; and the three tables' saturations are reported one line
+    # each (D-025, J4-23).
+    ../patches/rexglue-sdk/0054-new-writes-reuse-and-rate.patch
   ];
 
   nativeBuildInputs = [

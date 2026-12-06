@@ -1,0 +1,318 @@
+--- a/include/rex/gpu/source_census.h
++++ b/include/rex/gpu/source_census.h
+@@ -46,6 +46,22 @@
+  * when the players run? So both tables count per phase as well as in total. The phase is a small
+  * integer the probe advances on an external marker, and a measurement is only comparable across
+  * phases when each phase has enough reads of its own -- which the per phase read counts say.
++ *
++ * ### Three things a paused phase must not be allowed to confuse (J4-23)
++ *
++ * **Words that are still not numbers do not show that the animation engine is irrelevant.** If
++ * nothing is written during a pause, the constants holding NaN says only that nobody overwrote
++ * them. So each phase separates:
++ *
++ *   - **new writes** -- how many reads happened at all, and over what span of time, so a rate can
++ *     be compared rather than a total;
++ *   - **reuse of the previous values** -- how many reads returned the very same run of words as the
++ *     previous read of that shape, which is what a frozen scene looks like from here;
++ *   - **what the renderer was actually doing** -- the reads per second of each phase, to be read
++ *     against the frame rate the swap instrument reports for the same seconds.
++ *
++ * A phase with no reads proves nothing. A phase whose reads all repeat the previous run proves
++ * nothing about the producer either: it shows the data standing still.
+  */
+ namespace rex::gpu {
+ 
+@@ -93,8 +109,21 @@
+   /** What one phase saw, so a static phase and a moving one can be compared. */
+   struct Phase final {
+     u64 reads = 0;
++    /** Reads that returned the same run of words as the previous read of that shape. */
++    u64 reads_same_as_previous = 0;
++    u64 first_tick = 0; /**< Host tick of the first read, so a rate can be formed. */
++    u64 last_tick = 0;
+     WordCensus before{};
+     WordCensus after{};
++
++    /** Host ticks the phase spanned, or zero when it saw fewer than two reads. */
++    [[nodiscard]] constexpr u64 ticks() const noexcept {
++      return last_tick > first_tick ? last_tick - first_tick : 0;
++    }
++    /** The share of reads that returned the previous run again, in hundredths. */
++    [[nodiscard]] constexpr u64 reuse_per_cent() const noexcept {
++      return reads == 0 ? 0 : reads_same_as_previous * 100 / reads;
++    }
+   };
+ 
+   struct Shape final {
+@@ -106,6 +135,9 @@
+     u64 reads_virtually_readable = 0;
+     u64 reads_not_virtually_readable = 0;
+     u32 first_source_address = 0;
++    /** Reads that returned the same run of words as this shape's previous read. */
++    u64 reads_same_as_previous = 0;
++    RunPrint previous{};      /**< The last run read, to tell a new write from a reuse. */
+     WordCensus before{};      /**< Accumulated over every read, before the call. */
+     WordCensus after{};       /**< And after it. */
+ 
+@@ -126,9 +158,13 @@
+   /** Records one read. The only way anything enters this table, and the probe is its only caller. */
+   void NoteRead(u32 base_index, u32 registers, u32 source_address, bool clipped,
+                 bool virtually_readable, const WordCensus& before, const WordCensus& after,
+-                bool changed) noexcept {
++                bool changed, const RunPrint& print, u64 tick) noexcept {
+     Phase& current = phases_[phase_];
+     ++current.reads;
++    if (current.first_tick == 0) {
++      current.first_tick = tick;
++    }
++    current.last_tick = tick;
+     AddCensus(current.before, before);
+     AddCensus(current.after, after);
+     ++reads_;
+@@ -153,6 +189,14 @@
+     if (changed) {
+       ++shape.reads_that_changed;
+     }
++    // A new write or the same words again. This is what keeps a paused phase from being read as
++    // evidence: a run that repeats shows the data standing still, not the producer at work.
++    if (shape.reads > 1 && shape.previous == print) {
++      ++shape.reads_same_as_previous;
++      ++current.reads_same_as_previous;
++      ++reads_same_as_previous_;
++    }
++    shape.previous = print;
+     AddCensus(shape.before, before);
+     AddCensus(shape.after, after);
+   }
+@@ -160,6 +204,10 @@
+   [[nodiscard]] constexpr u32 shapes() const noexcept { return shapes_seen_; }
+   [[nodiscard]] constexpr const Shape& shape(u32 slot) const noexcept { return shapes_[slot]; }
+   [[nodiscard]] constexpr u64 reads() const noexcept { return reads_; }
++  /** Reads that returned the same run of words as the previous read of their shape. */
++  [[nodiscard]] constexpr u64 reads_same_as_previous() const noexcept {
++    return reads_same_as_previous_;
++  }
+   [[nodiscard]] constexpr u64 shapes_past_the_bound() const noexcept {
+     return shapes_past_the_bound_;
+   }
+@@ -202,6 +250,7 @@
+   u32 shapes_seen_ = 0;
+   u32 phase_ = 0;
+   u64 reads_ = 0;
++  u64 reads_same_as_previous_ = 0;
+   u64 shapes_past_the_bound_ = 0;
+ };
+ 
+--- a/include/rex/gpu/source_claim.h
++++ b/include/rex/gpu/source_claim.h
+@@ -51,7 +51,7 @@
+    */
+   static void NoteRead(u32 base_index, u32 registers, u32 source_address, bool clipped,
+                        bool virtually_readable, const WordCensus& before, const WordCensus& after,
+-                       bool changed);
++                       bool changed, const RunPrint& print, u64 tick);
+ 
+   /** Records one comparison in the **consumer's own** tally, which is a separate table. */
+   static void NoteComparison(u32 base_index, u32 registers, ClaimMatch what, bool discriminating);
+--- a/src/base/source_claim.cpp
++++ b/src/base/source_claim.cpp
+@@ -51,10 +51,11 @@
+ 
+ void SourceClaims::NoteRead(u32 base_index, u32 registers, u32 source_address, bool clipped,
+                             bool virtually_readable, const WordCensus& before,
+-                            const WordCensus& after, bool changed) {
++                            const WordCensus& after, bool changed, const RunPrint& print,
++                            u64 tick) {
+   const std::lock_guard<std::mutex> held(g_lock);
+   g_census.NoteRead(base_index, registers, source_address, clipped, virtually_readable, before,
+-                    after, changed);
++                    after, changed, print, tick);
+ }
+ 
+ void SourceClaims::NoteComparison(u32 base_index, u32 registers, ClaimMatch what,
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -842,9 +842,20 @@
+   {
+     static rex::gpu::SourceCensusTable census;
+     static rex::gpu::ComparisonTable tally;
++    static rex::gpu::SourceClaimTable fingerprints;
+     rex::gpu::SourceClaims::CopyInto(census);
+     rex::gpu::SourceClaims::CopyInto(tally);
++    rex::gpu::SourceClaims::CopyInto(fingerprints);
+     const rex::gpu::WordCensus whole = census.total_before();
++    // The three saturations, each named, because one saturating invalidates only what depends on
++    // it (J4-23). The census is the measurement that must stay usable whatever the join does.
++    REXGPU_INFO(
++        "saturations, one line for each of the three tables: source census {} of {} shapes, {} "
++        "past the bound; source claims {} of {} shapes, {} past the bound; comparison tally {} of "
++        "{} shapes, {} past the bound",
++        census.shapes(), rex::gpu::SourceCensusTable::kShapes, census.shapes_past_the_bound(),
++        fingerprints.shapes(), rex::gpu::SourceClaimTable::kShapes,
++        fingerprints.shapes_past_the_bound(), tally.shapes(), rex::gpu::ComparisonTable::kShapes, tally.shapes_past_the_bound());
+     REXGPU_INFO(
+         "source census (the producer's own table, {} of {} shapes, {} past the bound): {} reads, "
+         "{} words -- {} canonical quiet NaN, {} other NaN, {} infinities, {} finite, {} zero",
+@@ -866,13 +877,24 @@
+       if (read.reads == 0 && done.compared == 0) {
+         continue;
+       }
++      // New writes, reuse of the previous values, and the rate -- apart, because a phase where
++      // nothing is written says nothing about the producer however its words look (J4-23).
++      const u64 ticks = read.ticks();
++      const u64 per_second =
++          ticks != 0 ? read.reads * rex::Clock::GetHostTickFrequency() / ticks : 0;
++      REXGPU_INFO(
++          "phase {}: {} source reads of {} words over {} ticks ({} reads a second) -- {} of those "
++          "reads returned the SAME run as the previous read of their shape ({}%), so that many are "
++          "reuse and not new writes",
++          phase, read.reads, read.before.words, ticks, per_second, read.reads_same_as_previous,
++          read.reuse_per_cent());
+       REXGPU_INFO(
+-          "phase {}: {} source reads of {} words -- {} canonical quiet NaN, {} other NaN, {} "
+-          "infinities, {} finite, {} zero; {} payloads compared, {} matched several values, {} "
+-          "matched a uniform run, {} mismatched, {} without a claim",
+-          phase, read.reads, read.before.words, read.before.canonical_nan, read.before.other_nan,
+-          read.before.infinity, read.before.finite, read.before.zero, done.compared,
+-          done.matched_discriminating, done.matched_uniform, done.mismatched, done.no_claim);
++          "phase {}: the words -- {} canonical quiet NaN, {} other NaN, {} infinities, {} finite, "
++          "{} zero; and {} payloads compared, {} matched several values, {} matched a uniform run, "
++          "{} mismatched, {} without a claim",
++          phase, read.before.canonical_nan, read.before.other_nan, read.before.infinity,
++          read.before.finite, read.before.zero, done.compared, done.matched_discriminating,
++          done.matched_uniform, done.mismatched, done.no_claim);
+     }
+     for (u32 slot = 0; slot < census.shapes(); ++slot) {
+       const rex::gpu::SourceCensusTable::Shape& shape = census.shape(slot);
+--- a/tests/unit/gpu/source_census_load_test.cpp
++++ b/tests/unit/gpu/source_census_load_test.cpp
+@@ -72,6 +72,17 @@
+   return census;
+ }
+ 
++/** A run print that differs for every index, so a read counts as a new write. */
++rex::gpu::RunPrint Run(u64 index) {
++  rex::gpu::RunPrint print{};
++  print.hash = index + 1;
++  print.second = print.hash * 3 + 1;
++  print.words = 16;
++  print.first_word = static_cast<u32>(index);
++  print.last_word = 1;
++  return print;
++}
++
+ /** A deterministic generator, so a failure repeats. */
+ struct Lcg {
+   u64 state = 0x9E3779B97F4A7C15ULL;
+@@ -109,7 +120,7 @@
+   // The producer now publishes, and every one of its shapes gets a slot.
+   for (u32 shape = 0; shape < kProducerShapes; ++shape) {
+     census.NoteRead(0x4000 + shape * 4, 16 + shape * 4, 0xC0001000U + shape * 0x100, false, false,
+-                    Clean(16), Clean(16), false);
++                    Clean(16), Clean(16), false, Run(shape), shape);
+   }
+   CHECK(census.shapes() == kProducerShapes);
+   CHECK(census.shapes_past_the_bound() == 0U);
+@@ -128,11 +139,11 @@
+     if (dirty) {
+       ++dirty_reads;
+       census.NoteRead(0x4100 + shape * 4, 16 + shape * 16, 0xC0002000U, false, false,
+-                      Contaminated(16), Contaminated(16), false);
++                      Contaminated(16), Contaminated(16), false, Run(i), i);
+     } else {
+       ++clean_reads;
+       census.NoteRead(0x4100 + shape * 4, 16 + shape * 16, 0xC0002000U, false, false, Clean(16),
+-                      Clean(16), false);
++                      Clean(16), false, Run(i), i);
+     }
+   }
+   CHECK(census.reads() == kPublications);
+@@ -155,15 +166,14 @@
+   census.SetPhase(1);
+   tally.SetPhase(1);
+   for (u64 i = 0; i < 100'000; ++i) {
+-    census.NoteRead(0x4100, 432, 0xC0003000U, false, false, Clean(16), Clean(16), false);
++    census.NoteRead(0x4100, 432, 0xC0003000U, false, false, Clean(16), Clean(16), false, Run(i), i);
+     tally.Note(0x4100, 432, ClaimMatch::kNoClaim, false);
+   }
+   // Phase 2: the same count, contaminated.
+   census.SetPhase(2);
+   tally.SetPhase(2);
+   for (u64 i = 0; i < 100'000; ++i) {
+-    census.NoteRead(0x4100, 432, 0xC0003000U, false, false, Contaminated(16), Contaminated(16),
+-                    false);
++    census.NoteRead(0x4100, 432, 0xC0003000U, false, false, Contaminated(16), Contaminated(16), false, Run(i), i);
+     tally.Note(0x4100, 432, ClaimMatch::kMismatch, false);
+   }
+   CHECK(census.phase_totals(1).reads == 100'000U);
+@@ -197,8 +207,7 @@
+     for (u64 i = 0; i < kEach; ++i) {
+       const u32 shape = rng.next() % kProducerShapes;
+       const std::lock_guard<std::mutex> held(lock);
+-      census.NoteRead(0x4100 + shape * 4, 16, 0xC0004000U, false, false, Clean(16), Clean(16),
+-                      false);
++      census.NoteRead(0x4100 + shape * 4, 16, 0xC0004000U, false, false, Clean(16), Clean(16), false, Run(i), i);
+     }
+   });
+   std::thread consumer([&] {
+@@ -236,7 +245,7 @@
+   Lcg rng;
+   for (u64 i = 0; i < 1'000'000; ++i) {
+     census.NoteRead(0x4100 + (rng.next() % kProducerShapes) * 4, 16, 0xC0005000U, false, false,
+-                    Clean(16), Clean(16), false);
++                    Clean(16), Clean(16), false, Run(i), i);
+     tally.Note(0x4000 + (rng.next() % 256), 16, ClaimMatch::kNoClaim, false);
+   }
+   const double seconds =
+@@ -265,7 +274,8 @@
+ 
+ template <typename T>
+ concept ProducerCanRecordARead = requires(T table, WordCensus census) {
+-  table.NoteRead(0x4100U, 432U, 0xC0001000U, false, false, census, census, false);
++  table.NoteRead(0x4100U, 432U, 0xC0001000U, false, false, census, census, false,
++                 rex::gpu::RunPrint{}, 0U);
+ };
+ 
+ static_assert(!ConsumerCanOpenAShape<SourceCensusTable>,
+@@ -287,3 +297,40 @@
+   CHECK(sizeof(SourceCensusTable) > 0U);
+   CHECK(sizeof(ComparisonTable) > 0U);
+ }
++
++REX_TEST_CASE("a frozen phase and a moving one show the same words and are told apart anyway",
++              "[gpu][load]") {
++  // The owner's point, J4-23: words that are still not numbers during a pause show only that
++  // nobody overwrote them. Both phases below hold exactly the same census, and only the reuse
++  // count separates them.
++  SourceCensusTable census;
++  census.SetPhase(4);  // the match paused: the same run read again and again
++  for (u64 i = 0; i < 10'000; ++i) {
++    census.NoteRead(0x4100, 432, 0xC0003000U, false, false, Contaminated(16), Contaminated(16),
++                    false, Run(7), 1'000 + i * 10);
++  }
++  census.SetPhase(5);  // movement resumed: a new run every time
++  for (u64 i = 0; i < 10'000; ++i) {
++    census.NoteRead(0x4100, 432, 0xC0003000U, false, false, Contaminated(16), Contaminated(16),
++                    false, Run(1'000 + i), 200'000 + i * 10);
++  }
++
++  // The words are identical, so reading them alone would make the two phases indistinguishable.
++  CHECK(census.phase_totals(4).before.canonical_nan ==
++        census.phase_totals(5).before.canonical_nan);
++  CHECK(census.phase_totals(4).before.words == census.phase_totals(5).before.words);
++
++  // The reuse count is what separates them.
++  CHECK(census.phase_totals(4).reads_same_as_previous == 9'999U);
++  CHECK(census.phase_totals(5).reads_same_as_previous == 0U);
++  CHECK(census.phase_totals(4).reuse_per_cent() == 99U);
++  CHECK(census.phase_totals(5).reuse_per_cent() == 0U);
++
++  // And each phase carries the span of host ticks it covered, so a rate can be formed rather than
++  // a total compared with a total.
++  CHECK(census.phase_totals(4).ticks() == 9'999U * 10U);
++  CHECK(census.phase_totals(5).ticks() == 9'999U * 10U);
++  // A phase that saw nothing reports no span rather than a misleading zero rate.
++  CHECK(census.phase_totals(1).reads == 0U);
++  CHECK(census.phase_totals(1).ticks() == 0U);
++}

@@ -5953,3 +5953,84 @@ porteur peut dire.
 
 Et une phase sans assez de lectures ne se compare à rien : le rapport donne le nombre de lectures de
 chaque phase à côté de ses comptes.
+
+## 74. Le protocole statique contre dynamique, et la réserve qui le gouverne
+
+Mandat J4-23. Cinq phases validées par le porteur, et une réserve qui change ce que la mesure peut
+dire.
+
+### 74.1 La réserve, et comment l'instrument la porte
+
+> **La persistance des NaN pendant une pause ne démontre pas leur indépendance vis-à-vis de
+> l'animation.**
+
+C'est exact, et cela aurait pu me faire conclure à faux. Si rien n'est réécrit pendant la pause, des
+constantes qui tiennent du NaN ne disent qu'une chose : personne ne les a écrasées. Chaque phase
+sépare donc **trois** choses :
+
+| Mesuré | Ce que cela distingue |
+|---|---|
+| lectures, et l'intervalle de tics hôtes couvert | les **nouvelles écritures**, et un **débit** plutôt qu'un total |
+| part des lectures rendant la **même suite de mots** que la précédente lecture de leur forme | la **réutilisation** des valeurs antérieures |
+| les comptes de mots non finis | ce que les mots **sont** |
+
+La démonstration, mesurée :
+
+```
+phase 4 : 10 lectures,  9 identiques à la précédente (90 %), 90 tics
+phase 5 : 10 lectures,  0 identique                  ( 0 %), 90 tics
+les deux phases montrent les mêmes mots : 160 NaN canoniques chacune
+```
+
+**Lire les seuls comptes de mots rendrait ces deux phases indiscernables.** Un cas de test le fixe
+sur dix mille lectures de chaque sorte : recensements identiques, 99 % contre 0 % de réutilisation.
+
+Donc une phase 4 montrant des NaN persistants **avec** une réutilisation proche de 100 % ne
+démontrera rien, et le rapport le dira ainsi.
+
+Pour le nombre par image, la mesure donne les lectures par seconde de chaque phase ; l'instrument
+d'échange (correctif 0015) donne les images par seconde des mêmes secondes. Le quotient est à faire
+à la lecture : je n'ai pas joint les deux instruments, et je ne prétends pas qu'ils le sont.
+
+### 74.2 Les cinq phases
+
+| Phase | Scène | Ce qu'on en attend |
+|---|---|---|
+| 1 | menu principal | aucun joueur dessiné, référence |
+| 2 | coup d'envoi avant engagement | joueurs sur le terrain, mouvement minimal |
+| 3 | match CPU contre CPU, **si disponible** | animation soutenue sans intervention |
+| 4 | pause, ou replay figé si la pause masque le terrain | moteur arrêté, joueurs à l'écran |
+| 5 | reprise du mouvement | retour au régime de la phase 3 |
+
+L'existence du mode CPU contre CPU vient d'une discussion de 2010 citée par le porteur — manette
+laissée au centre de la sélection des camps, en Kick Off — et **reste à vérifier pendant l'essai**.
+Si elle n'existe pas, la phase 3 devient « match joué par le porteur » et sera consignée comme
+telle. De même, nul ne sait encore si la pause du titre conserve les joueurs et le terrain : la
+phase 4 devient alors un replay figé.
+
+### 74.3 Les trois saturations, séparément
+
+Une ligne par table, nommée, parce qu'une saturation n'invalide que ce qui en dépend :
+
+```
+saturations, one line for each of the three tables:
+  source census    N of 256 shapes, M past the bound
+  source claims    N of  64 shapes, M past the bound
+  comparison tally N of 512 shapes, M past the bound
+```
+
+Et le recensement des sources reste exploitable quoi qu'il arrive à la jointure : ce n'est pas une
+intention, c'est tenu par le typage (§73.4).
+
+### 74.4 Ce que l'essai ne pourra pas dire
+
+- Qu'une corrélation entre phase et contamination soit une causalité. Une phase diffère d'une autre
+  par bien plus que l'animation.
+- Que la bande c64–c223 soit concernée, si les formes contaminées n'entrent toujours pas dans les
+  tables — les trois compteurs de saturation en décideront.
+- Quoi que ce soit, si une phase n'a pas assez de lectures propres. Le nombre de lectures de chaque
+  phase est rapporté à côté de ses comptes pour cette raison.
+
+Et la décision du porteur, consignée : **cet essai est la dernière tentative de cette approche
+instrumentale.** S'il ne permet pas de progresser, l'autorisation à soumettre est celle de la
+régénération comparative en mode exact du §71.
