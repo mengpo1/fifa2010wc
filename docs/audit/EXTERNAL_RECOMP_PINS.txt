@@ -1,0 +1,9 @@
+# Pinned commits, external recompilation projects
+# Read on 2026-12-06 by the D-025 study (J4-24). No script or binary from these trees is run.
+fifa-world-cup-2010-recompiled       498d18ae09175d4991b24b633a9a5f2e0e1cc73e  2026-10-26T12:28:34+02:00  https://github.com/CalinGraphics/fifa-world-cup-2010-recompiled
+Fifa_World_Cup_2010_PC_Port          7ca2bea8675ccc4dda4b911938a0110a32a5ac27  2026-11-04T12:17:13+01:00  https://github.com/RamiChaaben8/Fifa_World_Cup_2010_PC_Port
+FIFA10Recomp                         e90adb06b0713a864493c4f223bea86e84b3fde2  2026-11-29T21:20:14-06:00  https://github.com/Chrs2324/FIFA10Recomp
+fifa09-recomp                        4dba1063d742911a81c81aa53347e463c2dc75d5  2026-10-23T00:41:42+03:00  https://github.com/ChunchunQ/fifa09-recomp
+Top-Spin-4-Recomp                    85ff236bcd4bd119c7ea0ece87a5f8efc5ba1f93  2026-11-07T06:58:25+01:00  https://github.com/shaneomac1337/Top-Spin-4-Recomp
+rexglue-sdk                          0834472ee354e10b90555019c89a921dc14369f0  2026-12-05T16:42:45-05:00  https://github.com/rexglue/rexglue-sdk
+smt-nine-recomp                      79c1439d8a398096eb72456517dec68baac51b06  2026-11-17T05:35:54-05:00  https://github.com/gymzatan/smt-nine-recomp
