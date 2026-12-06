@@ -6034,3 +6034,51 @@ intention, c'est tenu par le typage (§73.4).
 Et la décision du porteur, consignée : **cet essai est la dernière tentative de cette approche
 instrumentale.** S'il ne permet pas de progresser, l'autorisation à soumettre est celle de la
 régénération comparative en mode exact du §71.
+
+### 74.5 Une CI qui a échoué sans dire pourquoi, et ce que j'en ai fait
+
+Le contrôle n°1 du mandat J4-19 est d'attendre la réussite de la CI du dernier commit. Deux commits,
+deux conclusions :
+
+| Commit | Contenu | CI |
+|---|---|---|
+| `5d68d70` | le correctif 0054 et cette section | **échec** à `nix flake check`, 33 min |
+| `0ae2adf` | `5d68d70` plus la seule section D-045 de `docs/DECISIONS.md` | **succès**, 21 min |
+
+Le second porte le code du premier à l'identique. Un échec puis un succès sur le même code signifie
+que l'échec n'est pas déterministe — ce n'est pas une raison de le qualifier de passager et de
+passer à autre chose.
+
+**Je n'ai pas pu lire la cause.** Le téléchargement des journaux répond `Must have admin rights to
+Repository`, l'artefact de preuves répond `Requires authentication`, et l'annotation ne dit que
+« Process completed with exit code 1 ». Aucune preuve directe n'est à ma portée.
+
+**Ce que la mesure locale donne.** `nix flake check -L` passe en entier, et le journal de ctest donne
+les durées :
+
+| Cas | Durée locale (débogage, huit cœurs au repos) | Échéance |
+|---|---|---|
+| `le consommateur ne peut épuiser la capacité du producteur` | **9,33 s**, le plus lent des 2 460 | 60 s |
+| `le coût des tables est borné` | 0,87 s | 60 s, et un seuil interne de 30 s |
+
+Mon premier soupçon était le seuil interne de 30 s. **Il est faible** : 34 fois la durée mesurée.
+Le soupçon sérieux est l'échéance ctest de 60 s commune à tous les tests unitaires, face à un cas
+qui prend 9,33 s ici — les volumes que le porteur a exigés. Sur un exécutant partagé à deux cœurs,
+en build de débogage, lancé en parallèle du reste, 6,4 fois n'est pas une marge ; et l'essai qui a
+échoué a duré 33 min contre 21, donc son exécutant était lent. **Cela reste une hypothèse.**
+
+**Correctif 0055.** Les volumes ne bougent pas : ils sont l'exigence du porteur. Ce qui change :
+
+- les cas marqués `[load]` sont découverts à part, avec **leur propre échéance** de 900 s ;
+- le coût en temps est **rapporté et non plus asserté**. Un seuil d'horloge murale fait dépendre le
+  verdict de la charge de la machine, et une suite qui échoue pour cette raison ne dit plus rien du
+  code. Reste asserté ce qui est déterministe : la mémoire, en tableaux fixes, et les comptes.
+
+Vérifié : 2 449 tests, 0 échec, et **chacun des six cas de charge enregistré exactement une fois** —
+si l'exclusion avait manqué, ils auraient été enregistrés deux fois et le total serait de 2 455.
+
+Deux limites consignées. Le chiffre du coût est émis par le cas mais ctest ne montre la sortie des
+tests réussis qu'en mode détaillé : il est lisible en lançant le cas seul, pas dans le journal de la
+CI. Et l'hôte mis en scène n'a **pas** été reconstruit : 0055 ne touche que `tests/`, donc le code
+exécuté est le même qu'au commit validé par la CI, et je préfère ne pas perturber une mise en scène
+dont les contrôles passent à la veille de l'essai autorisé.

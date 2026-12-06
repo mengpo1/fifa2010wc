@@ -278,6 +278,12 @@ llvmPackages_20.stdenv.mkDerivation {
     # and the span of host ticks it covered; and the three tables' saturations are reported one line
     # each (D-025, J4-23).
     ../patches/rexglue-sdk/0054-new-writes-reuse-and-rate.patch
+    # 0055: the load cases get a deadline they can meet, and the cost of the tables is reported
+    # instead of asserted. Their volumes are the owner's requirement and are untouched; what
+    # changes is that a shared runner slow enough to miss a sixty second ctest deadline, or a wall
+    # clock threshold inside the case, can no longer fail the suite for a reason that says nothing
+    # about the code (D-025, J4-23).
+    ../patches/rexglue-sdk/0055-a-deadline-the-load-cases-can-meet.patch
   ];
 
   nativeBuildInputs = [
