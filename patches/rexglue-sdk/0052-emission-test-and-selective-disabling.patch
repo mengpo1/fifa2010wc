@@ -1,0 +1,262 @@
+--- a/tests/unit/codegen/vector_math_emission_test.cpp
++++ b/tests/unit/codegen/vector_math_emission_test.cpp
+@@ -0,0 +1,219 @@
++/**
++ * @file        tests/unit/codegen/vector_math_emission_test.cpp
++ *
++ * @brief       What the code generator actually writes for a vector float instruction.
++ *
++ * @copyright   Copyright (c) 2026 fifa2010wc project
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#include "rex_test.h"
++#include "temp_folder.h"
++#include "ppc_words.h"
++
++#include <filesystem>
++#include <fstream>
++#include <initializer_list>
++#include <iterator>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "codegen/codegen_context.h"
++#include "codegen/codegen_writer.h"
++#include "codegen/module_stub.h"
++
++/**
++ * Report section 67 rests on two claims about this generator: that `vector_math` defaults to fast,
++ * and that fast emits host SSE arithmetic while exact emits the bit exact Xenon function. Those
++ * claims were read in src/codegen/builder/vector.cpp.
++ *
++ * Reading is not running, and the first version of the measurement made that mistake: a case in
++ * tests/unit/ppc/vector_math_divergence_test.cpp re-implemented the unpack rule inside the test and
++ * then asserted on its own re-implementation, which verifies nothing about the SDK. The owner
++ * caught it. These cases run the generator instead and look at the text it writes.
++ *
++ * The encodings come from thirdparty/disasm/ppc-dis.c:
++ *
++ *   vrsqrtefp     VX(4, 330)        -> 0x1000014A   | vD << 21 | vB << 11
++ *   vmaddfp       VXA(4, 46)        -> 0x1000002E   | vD << 21 | vA << 16 | vC << 11 | vB << 6
++ *   vmsum3fp128   VX128(5, 400)     -> 0x14000190
++ *   vupkd3d128    VX128_3(6, 2032)  -> 0x180007F0
++ *
++ * A wrong encoding cannot make a case pass: the expected emission simply would not appear and the
++ * case would fail.
++ */
++namespace fs = std::filesystem;
++using namespace rex::codegen;
++
++namespace {
++
++using rex::test::Encode;
++
++constexpr u32 kBase = 0x82000000;
++constexpr u32 kBlr = 0x4E800020;
++
++/** vrsqrtefp v1, v2 -- the instruction a vector normalisation uses. */
++constexpr u32 kVrsqrtefp = 0x1000014A | (1u << 21) | (2u << 11);
++/** vmaddfp v1, v2, v3, v4 -- the fused multiply add. */
++constexpr u32 kVmaddfp = 0x1000002E | (1u << 21) | (2u << 16) | (3u << 11) | (4u << 6);
++/** vnmsubfp v1, v2, v3, v4. */
++constexpr u32 kVnmsubfp = 0x1000002F | (1u << 21) | (2u << 16) | (3u << 11) | (4u << 6);
++/** vmsum3fp128 -- the three element dot product. Its emission does not depend on its registers. */
++constexpr u32 kVmsum3fp128 = 0x14000190;
++/** vupkd3d128 -- the unpack whose minimum field yields the quiet NaN. */
++constexpr u32 kVupkd3d128 = 0x180007F0;
++
++std::string Emit(std::string_view name, std::initializer_list<u32> words,
++                 const VectorMathConfig& math) {
++  const rex::test::TempFolder folder(std::string("rexglue_vm_emit_") + std::string(name) + "_");
++  const fs::path& root = folder.path;
++  const std::vector<u8> data = Encode(words);
++  StubModule module;
++  module.Load(kBase, data.data(), data.size());
++
++  RecompilerConfig config;
++  config.project_name = "testproj";
++  config.out_directory_path = "generated";
++  config.vector_math = math;
++  CodegenContext ctx = CodegenContext::Create(BinaryView::FromModule(module), std::move(config));
++  ctx.SetConfigDir(root);
++  ctx.GetAnalysisState().format = "xex";
++  ctx.GetAnalysisState().load_address = kBase;
++  ctx.GetAnalysisState().entry_point = kBase;
++  ctx.GetAnalysisState().image_size = static_cast<u32>(data.size());
++  const u32 size = static_cast<u32>(data.size());
++  auto* node = ctx.graph.AddFunction(kBase, size, FunctionAuthority::kDiscovered, true);
++  REQUIRE(node != nullptr);
++  node->Discover({{kBase, size}}, {}, {});
++  node->Seal();
++
++  CodegenWriter writer(ctx);
++  REQUIRE(writer.Write(false));
++  std::ifstream in(root / "generated" / "testproj_recomp.0.cpp", std::ios::binary);
++  return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
++}
++
++bool Has(const std::string& text, std::string_view needle) {
++  return text.find(needle) != std::string::npos;
++}
++
++}  // namespace
++
++REX_TEST_CASE("vector_math defaults to fast for every instruction it covers", "[codegen][vector]") {
++  // The default of the struct itself, which is what a configuration without a [vector_math] table
++  // leaves in place. Report section 67 names this as the reason the current generation is fast.
++  const VectorMathConfig fresh;
++  CHECK(fresh.vmaddfp == VectorMath::kFast);
++  CHECK(fresh.vnmsubfp == VectorMath::kFast);
++  CHECK(fresh.vmsum3fp128 == VectorMath::kFast);
++  CHECK(fresh.vmsum4fp128 == VectorMath::kFast);
++  CHECK(fresh.vrefp == VectorMath::kFast);
++  CHECK(fresh.vrsqrtefp == VectorMath::kFast);
++  CHECK(fresh.vexptefp == VectorMath::kFast);
++  CHECK(fresh.fres == VectorMath::kFast);
++  CHECK(fresh.frsqrte == VectorMath::kFast);
++}
++
++REX_TEST_CASE("vrsqrtefp is emitted as a host division by a host square root by default",
++              "[codegen][vector]") {
++  const std::string code = Emit("rsqrt_fast", {kVrsqrtefp, kBlr}, VectorMathConfig{});
++  CHECK(Has(code, "simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_sqrt_ps("));
++  CHECK_FALSE(Has(code, "ReciprocalSqrtEstimate"));
++  // And the flush mode is set from the guest's NJ bit, which is why the divergence measurement had
++  // to set the host control word too.
++  CHECK(Has(code, "ctx.fpscr.SetFlushMode(ctx.vscr.nj);"));
++}
++
++REX_TEST_CASE("vrsqrtefp is emitted as the bit exact Xenon estimate when asked", "[codegen][vector]") {
++  VectorMathConfig math;
++  math.vrsqrtefp = VectorMath::kExact;
++  const std::string code = Emit("rsqrt_exact", {kVrsqrtefp, kBlr}, math);
++  CHECK(Has(code, "rex::ppc::simd::ReciprocalSqrtEstimate("));
++  CHECK_FALSE(Has(code, "simde_mm_sqrt_ps("));
++}
++
++REX_TEST_CASE("vmaddfp is emitted as a host multiply then a host add by default",
++              "[codegen][vector]") {
++  // Two roundings where the Xenon fuses into one. Section 67.6 measured that this never crosses
++  // zero on the 1 - x*x shape, which is a negative result and not a reason to leave it unchecked.
++  const std::string code = Emit("madd_fast", {kVmaddfp, kBlr}, VectorMathConfig{});
++  CHECK(Has(code, "simde_mm_add_ps(simde_mm_mul_ps("));
++  CHECK_FALSE(Has(code, "rex::ppc::simd::MultiplyAdd("));
++}
++
++REX_TEST_CASE("vmaddfp and vnmsubfp are emitted as the single rounding forms when asked",
++              "[codegen][vector]") {
++  VectorMathConfig math;
++  math.vmaddfp = VectorMath::kExact;
++  math.vnmsubfp = VectorMath::kExact;
++  const std::string madd = Emit("madd_exact", {kVmaddfp, kBlr}, math);
++  CHECK(Has(madd, "rex::ppc::simd::MultiplyAdd("));
++  const std::string nmsub = Emit("nmsub_exact", {kVnmsubfp, kBlr}, math);
++  CHECK(Has(nmsub, "rex::ppc::simd::NegativeMultiplySubtract("));
++}
++
++REX_TEST_CASE("vmsum3fp128 is emitted as the host dot product by default", "[codegen][vector]") {
++  // The instruction report section 67.2 measured: 3 070 of these are in the generated guest code,
++  // every one of them in this form.
++  const std::string code = Emit("msum3_fast", {kVmsum3fp128, kBlr}, VectorMathConfig{});
++  CHECK(Has(code, "simde_mm_dp_ps("));
++  CHECK(Has(code, "0xEF"));
++  CHECK_FALSE(Has(code, "rex::ppc::simd::DotProduct3("));
++}
++
++REX_TEST_CASE("vmsum3fp128 is emitted as the bit exact dot product when asked", "[codegen][vector]") {
++  VectorMathConfig math;
++  math.vmsum3fp128 = VectorMath::kExact;
++  const std::string code = Emit("msum3_exact", {kVmsum3fp128, kBlr}, math);
++  CHECK(Has(code, "rex::ppc::simd::DotProduct3("));
++  CHECK_FALSE(Has(code, "simde_mm_dp_ps("));
++}
++
++REX_TEST_CASE("vupkd3d128 emits the quiet NaN for a field at its minimum", "[codegen][vector]") {
++  // The rule report section 67.4 rests on, now read from the generator's output instead of being
++  // re-implemented in a test. The unpack format comes from a field of the instruction, so several
++  // encodings are emitted and the rule has to appear for at least one of them; the formats that
++  // carry it are the SHORT and NORM ones.
++  std::vector<u32> words;
++  for (u32 field = 0; field < 32; ++field) {
++    words.push_back(kVupkd3d128 | (field << 11));
++    words.push_back(kVupkd3d128 | (field << 16));
++  }
++  words.push_back(kBlr);
++  const rex::test::TempFolder folder("rexglue_vm_emit_unpack_");
++  const fs::path& root = folder.path;
++  // Encode only takes an initializer list, so the sweep writes its own big endian bytes.
++  std::vector<u8> data;
++  data.reserve(words.size() * 4);
++  for (const u32 word : words) {
++    data.push_back(static_cast<u8>(word >> 24));
++    data.push_back(static_cast<u8>(word >> 16));
++    data.push_back(static_cast<u8>(word >> 8));
++    data.push_back(static_cast<u8>(word));
++  }
++  StubModule module;
++  module.Load(kBase, data.data(), data.size());
++  RecompilerConfig config;
++  config.project_name = "testproj";
++  config.out_directory_path = "generated";
++  CodegenContext ctx = CodegenContext::Create(BinaryView::FromModule(module), std::move(config));
++  ctx.SetConfigDir(root);
++  ctx.GetAnalysisState().format = "xex";
++  ctx.GetAnalysisState().load_address = kBase;
++  ctx.GetAnalysisState().entry_point = kBase;
++  ctx.GetAnalysisState().image_size = static_cast<u32>(data.size());
++  const u32 size = static_cast<u32>(data.size());
++  auto* node = ctx.graph.AddFunction(kBase, size, FunctionAuthority::kDiscovered, true);
++  REQUIRE(node != nullptr);
++  node->Discover({{kBase, size}}, {}, {});
++  node->Seal();
++  CodegenWriter writer(ctx);
++  REQUIRE(writer.Write(false));
++  std::ifstream in(root / "generated" / "testproj_recomp.0.cpp", std::ios::binary);
++  const std::string code{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
++  CHECK(Has(code, "0x7FC00000"));
++  // And the sentinel the pack reserves for a NaN, which the unpack turns back into that quiet NaN.
++  CHECK(Has(code, "-32768"));
++}
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -552,6 +552,12 @@
+   return emitters;
+ }
+ 
++/**
++ * Whether the reservation join of patches 0047 and 0048 runs. Off: see the comment at its use.
++ * Everything it needs stays compiled and tested, so turning it back on is this one line.
++ */
++constexpr bool kReservationJoinEnabled = false;
++
+ /** How the emitted payloads compared with what the probe read from the source buffers. */
+ struct ClaimOutcomeCounts final {
+   u64 no_claim = 0;
+@@ -710,6 +716,9 @@
+   // the two differ there are two journals, every lookup is a miss, and the zeros below are the
+   // instrument's and not the title's -- which is why the number is printed rather than assumed.
+   const rex::gpu::JournalCounters journal = rex::gpu::EmitterJoin::Counters();
++  REXGPU_INFO("reservation join: {}", kReservationJoinEnabled
++                                          ? "on"
++                                          : "off, so the numbers below are not a measurement");
+   REXGPU_INFO(
+       "reservation journal at {}: {} reservations noted ({} of nothing), {} evictions, full: {}, "
+       "{} flushes, windows noted {:#04x}, windows looked up {:#04x}",
+@@ -1392,7 +1401,13 @@
+                                    t_packet_address_known ? t_executing.kind
+                                                           : rex::gpu::BufferKind::kUnknown,
+                                    t_packet_address_known ? t_packet_address : 0);
+-    if (t_packet_address_known && Emitters().ShouldAttribute(emitter_slot)) {
++    // The reservation join is off (D-025, A3 of the J4-21 arbitrations). Report section 65.1
++    // measured why: sub_827337C8 is not the allocator of the constant stream -- 99 % of its
++    // traffic is a shader upload per draw -- so this lookup cost 0.8 ms a second and 2.6 million
++    // lock acquisitions a trial to produce nothing. The code and its twenty cases stay; flip this
++    // one constant to put it back the day the real allocator is found.
++    if (kReservationJoinEnabled && t_packet_address_known &&
++        Emitters().ShouldAttribute(emitter_slot)) {
+       Emitters().NoteAttribution(emitter_slot,
+                                  rex::gpu::EmitterJoin::Attribute(t_packet_address));
+     }

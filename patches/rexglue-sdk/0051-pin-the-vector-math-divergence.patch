@@ -1,6 +1,6 @@
 --- a/tests/unit/ppc/vector_math_divergence_test.cpp
 +++ b/tests/unit/ppc/vector_math_divergence_test.cpp
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,212 @@
 +/**
 + * @file        tests/unit/ppc/vector_math_divergence_test.cpp
 + *
@@ -166,7 +166,8 @@
 +  CHECK(differ > 0);
 +}
 +
-+REX_TEST_CASE("a pack and unpack round trip canonicalises any NaN to 0x7FC00000", "[ppc]") {
++REX_TEST_CASE("the pack turns any NaN into the sentinel the unpack reads back as a quiet NaN",
++              "[ppc]") {
 +  const FlushToZero flush;
 +  // Read in include/rex/ppc/vmx.h: PackInteger returns the lane's nan_field for any NaN, whatever
 +  // its sign and payload, and vupkd3d128 turns that field back into 0x7FC00000. So a NaN that
@@ -183,12 +184,17 @@
 +    const u64 packed = rex::ppc::simd::detail::PackElements<1>(source, saturated);
 +    CHECK((packed & 0xFFFFU) == 0x8000U);
 +    CHECK(((packed >> 16) & 0xFFFFU) == 0x8000U);
-+    // And the unpack's rule, which the code generator writes inline: a field at its minimum gives
-+    // the quiet NaN.
-+    const i16 field = static_cast<i16>(packed & 0xFFFFU);
-+    const u32 unpacked = field == -32768 ? kQuietNaN : 0x40400000U + static_cast<u32>(field);
-+    CHECK(unpacked == kQuietNaN);
++    // The field is the sentinel, and that is all this case may assert.
++    CHECK(static_cast<i16>(packed & 0xFFFFU) == -32768);
 +  }
++  // **The limit of this case, and it was a defect of its first version.** It had gone on to
++  // re-implement the unpack's rule here -- `field == -32768 ? 0x7FC00000 : ...` -- and then
++  // asserted on its own re-implementation, which verifies nothing about the SDK. The owner caught
++  // it. The unpack is emitted inline by the code generator and is not a function this suite can
++  // call, so the other half of the round trip is checked where it belongs: by running the
++  // generator and reading what it writes, in
++  // tests/unit/codegen/vector_math_emission_test.cpp. What is asserted above is only the pack
++  // side, through the SDK's own PackElements.
 +}
 +
 +REX_TEST_CASE("the pack's range stops short of its NaN field, so saturation never forges a NaN",
@@ -217,3 +223,11 @@
    ppc/fpscr_flush_test.cpp
    ppc/vscr_register_test.cpp
    ppc/detour_test.cpp
+@@ -227,6 +228,7 @@
+   codegen/config_keys_test.cpp
+   codegen/disasm_test.cpp
+   codegen/flush_mode_test.cpp
++  codegen/vector_math_emission_test.cpp
+   codegen/funclet_sync_test.cpp
+   codegen/gap_fill_test.cpp
+   codegen/instruction_comment_test.cpp

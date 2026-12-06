@@ -261,6 +261,10 @@ llvmPackages_20.stdenv.mkDerivation {
     # two roundings never cross zero on the 1 - x*x shape, and a pack and unpack round trip
     # canonicalises any NaN. Tests only, no change of behaviour (D-025, J4-20; report section 67).
     ../patches/rexglue-sdk/0051-pin-the-vector-math-divergence.patch
+    # 0052: what the code generator actually writes for a vector float instruction, read from its
+    # output rather than re-implemented in a test; and the reservation join of 0047 and 0048 turned
+    # off behind one constant, its code and its cases kept (D-025, J4-21 arbitrations A1 and A3).
+    ../patches/rexglue-sdk/0052-emission-test-and-selective-disabling.patch
   ];
 
   nativeBuildInputs = [

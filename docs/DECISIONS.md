@@ -51,6 +51,7 @@
 | D-040 | Identification dynamique des émetteurs de la route A : jointure mesurée entre un paquet et le site qui a réservé sa place ; route B dépriorisée | **Acceptée** (2026-12-05) sur la piste 1 soumise au porteur |
 | D-041 | Remontée vers le producteur : recherche générale des émetteurs suspendue, priorité à l'inspection physique des tampons sources de `sub_827399C0` | **Acceptée** (2026-12-05) après l'échec mesuré de la jointure du §65 |
 | D-042 | `vector_math = fast` crée des NaN que la console n'avait pas : constat mesuré, arbitrage de régénération réservé au porteur | **Constat** (2026-12-06), arbitrage **en attente** |
+| D-043 | Arbitrages de sortie du mode nuit : essai de mesure physique autorisé, journal des réservations désactivé sélectivement, régénération en mode exact reportée | **Acceptée** (2026-12-06) |
 
 ---
 
@@ -1604,3 +1605,50 @@ chargé de conséquences du dossier :
 
 Ma recommandation est de faire l'essai de mesure d'abord : il est déjà prêt, il coûte dix minutes,
 et il distingue les protocoles 1 à 4 du §68 avant d'engager une régénération.
+
+## D-043 — Arbitrages de sortie du mode nuit
+
+**Décidés le 2026-12-06 par le porteur**, au vu des §67 à §69.
+
+| | Arbitrage |
+|---|---|
+| A1 | correctif 0051 **conservé** |
+| A2 | essai de mesure physique **autorisé** |
+| A3 | journal des réservations 0047–0048 **désactivé sélectivement**, sans suppression du code ni des tests |
+| A4 | autres instruments utiles **conservés** |
+| A5 | régénération en mode exact **reportée** |
+| A6 | étude de l'allocateur **reportée** |
+| A7 | navigation manuelle **maintenue** |
+
+### Ce qui est fait au titre de A3
+
+Deux constantes, une de chaque côté : `kReservationJoinEnabled` dans le processeur de commandes et
+`kPublishToJournal` dans la sonde. Les deux à faux. Le code, les vingt cas synthétiques et le
+rapport restent compilés ; seuls la publication et la recherche cessent. Et les deux rapports
+disent désormais que la jointure est **arrêtée**, pour que des zéros ne se lisent pas comme une
+mesure.
+
+Ce que cela rend : 0,8 ms par seconde et 2,6 millions de prises de verrou par essai. Ce que cela ne
+perd pas : le recensement des réservataires côté invité, qui est une mesure en soi — il a nommé les
+cinq sites qui réservent et leurs tailles, et c'est lui qui a établi que `sub_827337C8` n'est pas
+l'allocateur du flux de constantes.
+
+### Ce qui est ajouté au titre de A1, sur réserve du porteur
+
+Le test de dépaquetage de 0051 reproduisait la règle **dans le test** puis s'interrogeait lui-même.
+La réimplémentation est retirée, la limite est écrite dans le test, et l'autre moitié du
+raisonnement est désormais éprouvée en faisant **tourner le générateur de code** et en lisant ce
+qu'il écrit (correctif 0052). Voir §70.1.
+
+### Les quatre questions à ne pas confondre
+
+Le §70 les sépare : la divergence entre les deux implémentations du SDK est **acquise** ; la
+conformité au matériel Xenon n'est **pas** établie et est hors de portée ici ; l'exécution de ces
+instructions dans le chemin graphique concerné n'est **pas** établie ; leur responsabilité dans
+l'absence des joueurs n'est **pas** établie.
+
+### Ce qui reste interdit
+
+Aucune régénération du code invité. Aucune correction spéculative. Le protocole comparatif du §71
+est un document : aucune génération n'est faite ni préparée, et l'autorisation sera demandée après
+les résultats de l'essai de mesure physique.

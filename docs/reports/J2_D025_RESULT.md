@@ -5671,3 +5671,167 @@ n'est dans cette chaîne :
 `0x82739A38`, l'intérieur de `sub_827399C0`, **n'apparaît pas** : cet émetteur ne réserve pas par
 `sub_827337C8`. C'est une donnée pour le protocole 3 et une limite du journal des réservations, déjà
 consignée au §68.6.
+
+## 70. Quatre questions que la divergence vectorielle ne confond pas
+
+Mandat J4-21, point A. La divergence synthétique entre les modes rapide et exact est **un résultat
+acquis**. Elle porte sur quatre questions distinctes, et les confondre serait exactement l'erreur que
+le §65.2 a déjà coûtée.
+
+| | Question | État |
+|---|---|---|
+| 1 | Les deux implémentations du SDK divergent-elles ? | **Acquis.** Mesuré : 209 cas sur 8 000 000 où `1 - dot(v,v)` est strictement négatif en rapide et nul en exact, jamais l'inverse ; et `0xFFC00000` contre `0x7FC00000` sur les quatre entrées négatives de `vrsqrtefp`. Et désormais acquis au niveau du **générateur** : les cas de `tests/unit/codegen/vector_math_emission_test.cpp` font tourner le générateur et lisent ce qu'il écrit. |
+| 2 | Le mode exact est-il conforme au matériel Xenon ? | **Non établi, et hors de portée ici.** Je n'ai pas de Xenon. Ce que je peux dire est que `kQNaN32 = 0x7FC00000` est la valeur que l'architecture PowerPC définit pour une opération invalide, et que l'implémentation exacte reproduit l'algorithme par table des estimations. « Exact » est le nom que le SDK donne à son chemin ; ce n'est pas une mesure de conformité. |
+| 3 | Ces instructions s'exécutent-elles dans le chemin graphique concerné ? | **Non établi.** Les comptes statiques — 3 995 `vmsum*fp128`, 2 960 `vrsqrtefp` — disent qu'elles sont dans le binaire, pas qu'elles tournent dans le chemin qui remplit c64 à c223. Aucune analyse statique ne l'établira. |
+| 4 | Sont-elles responsables de l'absence des joueurs ? | **Non établi.** Même les points 1 et 3 réunis ne donneraient qu'un mécanisme plausible. Seul un essai comparatif, à paramètre unique, pourrait trancher (§71). |
+
+Les points 1 et 2 sont souvent pris l'un pour l'autre, et le §67 aurait pu glisser : dire « le mode
+rapide est faux » suppose le point 2. Ce qui est mesuré est plus étroit et suffit : les deux
+implémentations **du SDK** ne donnent pas le même résultat, et l'une des deux produit exactement les
+valeurs que les tampons contiennent.
+
+### 70.1 La limite du test de dépaquetage de 0051, et ce qui a été fait
+
+Le porteur a relevé que ce cas reproduisait la règle du dépaquetage **dans le test lui-même** :
+
+```cpp
+const u32 unpacked = field == -32768 ? kQuietNaN : 0x40400000U + static_cast<u32>(field);
+CHECK(unpacked == kQuietNaN);   // le test s'interroge lui-même
+```
+
+C'est juste, et cela ne vérifiait rien du SDK. Deux corrections :
+
+1. **La réimplémentation est retirée.** Ce cas n'assertit plus que la moitié qu'il peut réellement
+   éprouver — l'empaquetage, par `PackElements` du SDK — et la limite est écrite dans le test.
+2. **L'autre moitié est éprouvée là où elle vit.** Le dépaquetage est émis en ligne par le
+   générateur de code : ce n'est pas une fonction que la suite peut appeler. Le correctif 0052
+   fait donc **tourner le générateur** et lit le texte qu'il écrit — avec les encodages pris dans
+   `thirdparty/disasm/ppc-dis.c`, et un encodage erroné ne peut pas faire passer un cas, l'émission
+   attendue n'apparaissant simplement pas.
+
+Ce qui est désormais éprouvé par exécution, et non par lecture :
+
+- `vector_math` vaut `kFast` par défaut pour les neuf instructions.
+- `vrsqrtefp` est émis en `simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_sqrt_ps(` par défaut, et en
+  `ReciprocalSqrtEstimate(` en mode exact.
+- `vmaddfp` en `simde_mm_add_ps(simde_mm_mul_ps(` par défaut, `vnmsubfp` et lui en
+  `MultiplyAdd(` / `NegativeMultiplySubtract(` en exact.
+- `vmsum3fp128` en `simde_mm_dp_ps(` avec le masque `0xEF` par défaut, et en `DotProduct3(` en exact.
+- `vupkd3d128` écrit bien `0x7FC00000` et `-32768`.
+
+Et la limite qui reste : le point 2 du tableau ci-dessus. Rien de tout cela ne mesure le matériel.
+
+## 71. Le protocole de l'essai comparatif, préparé sans régénérer
+
+Mandat J4-21, point D. Écrit maintenant pour que l'autorisation éventuelle porte sur quelque chose
+de défini. **Aucune génération n'est faite ni préparée.**
+
+### 71.1 Ne faire varier que ce paramètre
+
+C'est la seule exigence qui compte, et elle est plus difficile qu'elle n'en a l'air : une
+régénération réécrit **tout** le code invité, donc rien ne garantit a priori que le seul changement
+soit le mode. Ce qui le garantit :
+
+| Ce qui doit rester identique | Comment c'est tenu |
+|---|---|
+| le commit de `rexglue-src` | épinglé dans `flake.lock`, non touché |
+| la liste des correctifs du SDK | la même, dans le même ordre, vérifiable par `nix eval` |
+| le manifeste de génération | **un seul fichier change**, et seulement par l'ajout d'une table `[vector_math]` |
+| l'image originale et les données du jeu | intouchées (D-007) |
+| l'hôte, la sonde, le harnais, la configuration | inchangés |
+| les conditions graphiques | inchangées (O-4 reste reportée) |
+| la navigation | manuelle, par le porteur, dans les deux essais |
+
+Et la vérification qui ferme la porte : **comparer les deux arbres générés fichier par fichier** et
+exiger que les seules différences soient les émissions des neuf instructions. Un `diff` des deux
+dossiers générés, filtré sur les lignes qui ne contiennent aucune de ces émissions, doit être vide.
+Si ce `diff` montre autre chose, la régénération n'a pas été à paramètre unique et l'essai ne
+compare rien.
+
+### 71.2 Portée minimale du changement
+
+Les trois instructions que la mesure incrimine, et elles seules :
+
+```toml
+[vector_math]
+vmsum3fp128 = "exact"
+vmsum4fp128 = "exact"
+vrsqrtefp = "exact"
+```
+
+Changer les neuf d'un coup serait moins informatif : si les joueurs apparaissent, on ne saurait pas
+lesquelles comptaient. Et le §67.6 a mesuré que `vmaddfp` et `vnmsubfp` ne retournent aucun signe
+sur la forme en cause, donc rien ne les justifie ici.
+
+### 71.3 Les mesures à comparer
+
+Dans les deux essais, aux mêmes endroits, et avec les instruments déjà en place :
+
+| Mesure | Instrument | Ce qu'on en attend si le mode est la cause |
+|---|---|---|
+| mots non numériques par région de 32 constantes | 0029–0034 | c96–c191 cesse d'être à 100,000 % |
+| valeurs distinctes rencontrées | 0049 | le recensement cesse d'être exclusivement les deux NaN canoniques |
+| formes de paquets contaminées | 0039, 0040 | la bande indexée par destination disparaît ou se réduit |
+| concordances discriminantes de contenu | 0049, 0050 | inchangé : le transport n'est pas en cause |
+| images par seconde, dessins par image | 0015, 0022 | **dégradation attendue** : le mode exact est plus lent par construction |
+| validation humaine | le porteur | les joueurs sont visibles, ou non |
+
+### 71.4 Critères de validation, décidés à l'avance
+
+- **La cause est établie** si, le reste étant identique, la bande c96–c191 cesse d'être
+  intégralement non numérique **et** le porteur voit les joueurs.
+- **La cause est écartée** si la bande reste à 100 % non numérique : le mode n'est alors pas ce qui
+  la remplit, et le §67 reste un défaut réel sans être la cause.
+- **Rien n'est conclu** si la comparaison du §71.1 montre une différence autre que les neuf
+  émissions, ou si l'essai ne tient pas son budget, ou si les compteurs de saturation ne sont pas
+  nuls.
+- Un résultat intermédiaire — la bande diminue sans disparaître — se lit comme **un** contributeur
+  parmi d'autres, et non comme la cause.
+
+### 71.5 Le retour en arrière
+
+| | |
+|---|---|
+| Avant toute génération | un jalon est pris, portant le nom du mode et la date, ce qui fait **neuf** jalons |
+| Ce que le jalon contient | le commit du dépôt, le chemin du SDK, les binaires et l'empreinte des correctifs — `tools/milestone.py` le vérifie |
+| L'arbre généré actuel | conservé sous un nom horodaté, comme les six générations précédentes déjà gardées |
+| Le retour | `tools/milestone.py restore --name <jalon>` ; les huit jalons existants ne sont pas touchés |
+
+La génération actuelle n'est donc jamais perdue, et la comparaison reste possible dans les deux sens.
+
+### 71.6 Ce que je ne fais pas
+
+Aucune génération, aucune préparation de génération, aucune modification du manifeste. Le protocole
+ci-dessus est un document. L'autorisation sera demandée **après** les résultats de l'essai de mesure
+physique, comme le mandat le prévoit — et cet essai pourrait la rendre inutile, en montrant que les
+tampons sources sont déjà contaminés en amont de tout calcul vectoriel.
+
+## 72. Les quatre réserves du porteur sur les protocoles, et l'état des réserves antérieures
+
+Mandat J4-21, point B. Les protocoles du §68 sont retenus avec ces quatre réserves, qui en
+modifient les conditions de lecture.
+
+### 72.1 Les réserves, et ce qu'elles changent
+
+| Réserve | Ce que le §68 disait | Ce qu'il faut lire désormais |
+|---|---|---|
+| Une concordance discriminante de contenu **ne prouve pas** la provenance | le protocole 1 s'ouvrait sur « la correspondance est démontrée quand `matched_discriminating` est non nul » | elle est **nécessaire et non suffisante**. Deux tampons peuvent porter la même suite de mots sans que l'un alimente l'émission. Ce qu'une concordance discriminante établit est que ces mots exacts, dans cet ordre, **existent** dans ce tampon ; la provenance demande en plus que rien d'autre ne les porte, ce que l'instrument ne mesure pas |
+| Une absence de concordance exige **couverture suffisante et absence de saturation** | le protocole 3 posait déjà la condition | elle est renforcée en condition d'**entrée** : si `calls != measured`, ou si l'un des compteurs de saturation est non nul, ou si `compared_before_any_claim` est comparable à `compared`, c'est le protocole 4 qui s'applique et **rien** n'est conclu sur l'émetteur |
+| Une concordance sur des données **uniformes** reste non discriminante | déjà compté séparément (§64.3) | et doit être **exclue du dénombrement** qui ouvre le protocole 1. Or c'est le cas qui nous attend : des tampons entièrement remplis de NaN canonique ne donneront que des concordances uniformes |
+| La stabilité du premier indice divergent **n'est pas nécessaire** | le protocole 2 en faisait sa condition de validation | une divergence instable reste une divergence. La condition devient : **la divergence existe** ; sa stabilité n'est plus qu'un indice sur sa nature. Un indice qui change d'une occurrence à l'autre désigne une donnée ; un indice stable désigne une position dans le code |
+
+La troisième réserve est la plus lourde en pratique : combinée au §65.2, elle dit que l'essai pourra
+très bien établir que les tampons sont contaminés **sans** établir qu'ils alimentent les paquets
+mesurés. Ce serait un résultat, et il faudra le dire tel quel.
+
+### 72.2 L'état des réserves antérieures sur les empreintes et les recensements
+
+| Réserve | Où | État |
+|---|---|---|
+| le recensement d'avant et celui d'après doivent correspondre à leurs empreintes respectives | J4-19, contrôle 2 | **traité.** C'était un défaut réel : le recensement n'était lu qu'avant l'appel et attaché aux deux empreintes. Il y a maintenant `census_before` et `census_after`, chacun lu de ses propres mots, et le second n'est publié que si la seconde lecture est comparable à la première. Un cas le vérifie en séparant les deux suites et en contrôlant que chacune porte ses propres comptes |
+| contenu contre attribution causale | J4-19, contrôle 3 | **traité.** `Known::discriminating()` par suite, et le rapport sépare les concordances qui discriminent de celles qui ne montrent qu'un accord de contenu |
+| saturations des deux tables | J4-19, contrôle 4 | **traité.** Par forme et en total, pour les 64 formes et les 24 empreintes par forme |
+| charges utiles consommées avant publication | J4-19, contrôle 5 | **traité.** `Compare` ouvre la forme à la demande et compte `compared_with_no_claims`, pour qu'« aucune réclamation » ne se lise pas comme « ne vient pas de cette source » |
+| représentativité et couverture | J4-19, contrôle 6 | **traité.** La couverture est passée à **tous** les appels, et `calls` contre `measured` reste rapporté |
+| collisions d'empreintes | J4-21, point A implicite | **traité.** Cinq quantités doivent concorder — le hachage, un second hachage sur une autre base, le compte de mots, le premier et le dernier mot. Test de rupture : en ne comparant que le hachage, quatre assertions tombent |
+| coût des instruments | J4-19, contrôle 7 | **traité et mesuré.** 6,4 ms par seconde de la charge réelle, sur deux fils, 0,64 % |
